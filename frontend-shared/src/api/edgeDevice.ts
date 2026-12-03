@@ -20,6 +20,7 @@ import { detailApi } from './edgeDevice/detail'
 import { deletedApi } from './edgeDevice/deleted'
 import { historyApi } from './edgeDevice/history'
 import { commandsApi } from './edgeDevice/commands'
+import { forecastApi } from './edgeDevice/forecast'
 
 export const edgeDeviceApi = {
   ...listApi,
@@ -27,9 +28,15 @@ export const edgeDeviceApi = {
   ...deletedApi,
   ...historyApi,
   ...commandsApi,
+  ...forecastApi,
 }
 
 export * from './edgeDevice/types'
+export type {
+  EnergyForecast,
+  ForecastConfidence,
+  ForecastMode,
+} from './edgeDevice/forecast'
 export { compactEdgeDeviceList } from './edgeDevice/normalize'
 // 状态词汇表：HTTP 归一化与实时层（stores/edgeDeviceLive.ts）共用同一份映射。
 export { mapStatus, STATUS_MAP } from './edgeDevice/status'

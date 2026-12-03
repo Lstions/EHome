@@ -191,6 +191,10 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 		// that performs a synchronous, acknowledged downlink.
 		registerNodeDeviceOpRoutes(v1, db, nodeMgr)
 		registerEdgeDeviceRoutes(v1, db, nodeMgr, driverRegistry)
+		// 电量预测（还要多久用完 / 还要多久充满）：GET /edge-devices/:id/energy-forecast。
+		// 只读端点，数据取自 telemetry_rollup_1m 的分钟桶（原始帧 24h@1Hz 会超
+		// MaxDecodeFrames 解不出来，理由见 handler_energy_forecast.go 顶部说明）。
+		registerEnergyForecastRoutes(v1, db)
 		registerDeviceOperationRoutes(v1, commandService, wsHub)
 		registerDriverCommandRoutes(v1, db, nodeMgr, driverRegistry)
 

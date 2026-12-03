@@ -91,6 +91,11 @@
         :realtime-loading="realtimeLoading"
       />
 
+      <!-- 电量预测（2026-12-01）：紧跟指标卡 —— 用户看完"SOC 还剩 71%"，
+           下一句想问的就是"那还能用多久"。数据来自 GET /edge-devices/:id/energy-forecast，
+           服务端基于 24 小时 rollup 历史外推；不可用时显示原因而不是 0。 -->
+      <BmsForecastCard :device-id="deviceId" :online="deviceOnline" />
+
       <!-- 诉求①：MOS 直控 + 诉求④：保护状态（BmsStatusCards）——
            fet_status / protection_status 的位语义与「未知不等于关断 / 不等于正常」的文案随卡片一起搬走；
            四态（加载 / 失败 / 空 / 数据）仍由页面 useBmsRealtime 判定后下发，卡片只负责渲染。 -->
@@ -379,6 +384,7 @@ import { useBmsRealtime } from './composables/useBmsRealtime'
 import { useBmsMosControl } from './composables/useBmsMosControl'
 import { useBmsOperations } from './composables/useBmsOperations'
 import BmsMetricsRow from './components/BmsMetricsRow.vue'
+import BmsForecastCard from './components/BmsForecastCard.vue'
 import BmsStatusCards from './components/BmsStatusCards.vue'
 import BmsCellVoltageCard from './components/BmsCellVoltageCard.vue'
 import BmsTemperatureCard from './components/BmsTemperatureCard.vue'
