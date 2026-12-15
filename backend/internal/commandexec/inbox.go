@@ -20,11 +20,17 @@ type InboxEvent struct {
 	AttemptNo                             uint32
 	Payload                               interface{}
 	VerifiedResultJSON                    string
-	// FailureDetail 是服务端在把设备的成功回传改判为失败时记录的**判定原因**
-	// （目前只有 ChannelCmdV2 的 verifier 会填）。它不进 command_executions 的
-	// final_reason（那是稳定的原因码），而是进自动化审计的 detail 与失败通知，
-	// 让用户看到"哪次回读、看到什么"，而不是一句笼统的"设备上报失败"。
+	// FailureDetail 是"命令为什么没成功"的**人可读原因**，两种来源：
+	//   · 服务端 verifier 把设备的成功回传改判为失败（回读看到什么）；
+	//   · 节点自己上报最终失败（error_code 已由 nodemgr 译成中文）。
+	// 它不进 command_executions 的 final_reason（那是稳定的原因码，保持
+	// final_failed 不变），而是进自动化审计的 detail 与失败通知，让用户看到
+	// "哪次回读、看到什么"，而不是一句笼统的"设备上报失败"。
 	FailureDetail string
+	// FailureSource 声明 FailureDetail 的来源，决定自动化 detail 的归因前缀
+	// （见 FailureCauseSource* 常量）。空值 = 服务端 verifier，既有的生产者
+	// 不传该字段，语义与历史行一致。
+	FailureSource string
 }
 
 // InboxFinalizer runs inside the same database transaction that accepts a
@@ -149,6 +155,7 @@ func (s *Service) recordInbox(ctx context.Context, event InboxEvent, finalizer I
 				Status:      to,
 				FinalReason: event.EventType,
 				Cause:       event.FailureDetail,
+				CauseSource: event.FailureSource,
 			})
 			if err != nil {
 				return err

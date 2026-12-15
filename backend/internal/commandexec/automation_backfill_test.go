@@ -148,6 +148,53 @@ func TestRecordInboxVerifierCauseLandsInAutomationDetail(t *testing.T) {
 	}
 }
 
+// TestRecordInboxNodeCauseLandsInAutomationDetail：节点自己判失败（success=false）时，
+// error_code 译文必须原样进审计 detail，且**不得**被标成"服务端回读校验未通过"。
+//
+// 缺陷形态（2026-12-15）：1005 V2_ERR_FINAL_OVERFLOW 时 verifier 根本没跑，detail
+// 却把人指向服务端判据，现场据此误判"设备没执行"，实际写步骤已经执行。
+func TestRecordInboxNodeCauseLandsInAutomationDetail(t *testing.T) {
+	s, exec, _ := setupInboxService(t, StatusDispatched)
+	ev := seedAutomationEventForCommand(t, s.Database(), exec.CommandID)
+	event := inboxEvent(exec.CommandID, "final_failed")
+	event.FailureDetail = "节点最终响应超过 128 字节上限被整条丢弃，写入步骤可能已经执行（error_code=1005 V2_ERR_FINAL_OVERFLOW）"
+	event.FailureSource = FailureCauseSourceNode
+	if _, applied, err := s.RecordInbox(context.Background(), event); err != nil || !applied {
+		t.Fatalf("RecordInbox err=%v applied=%v", err, applied)
+	}
+	got := reloadAutomationEvent(t, s.Database(), ev.ID)
+	for _, want := range []string{"1005 V2_ERR_FINAL_OVERFLOW", "写入步骤可能已经执行", "final_reason=final_failed"} {
+		if !strings.Contains(got.Detail, want) {
+			t.Fatalf("detail=%q 缺少 %q（节点错误码必须可读，否则又会落到「未记录判定原因」）", got.Detail, want)
+		}
+	}
+	if strings.Contains(got.Detail, "服务端回读校验未通过") {
+		t.Fatalf("detail=%q 不得把节点失败归因成服务端回读校验（verifier 未参与）", got.Detail)
+	}
+}
+
+// TestRecordInboxServerCauseLandsInAutomationDetail：服务端自身处理失败（如控制面
+// 副作用提交失败、事务回滚）必须带原因进 detail，且不能笼统标成回读校验未通过。
+func TestRecordInboxServerCauseLandsInAutomationDetail(t *testing.T) {
+	s, exec, _ := setupInboxService(t, StatusDispatched)
+	ev := seedAutomationEventForCommand(t, s.Database(), exec.CommandID)
+	event := inboxEvent(exec.CommandID, "final_failed")
+	event.FailureDetail = "channel 1 has malformed UART bus_config"
+	event.FailureSource = FailureCauseSourceServer
+	if _, applied, err := s.RecordInbox(context.Background(), event); err != nil || !applied {
+		t.Fatalf("RecordInbox err=%v applied=%v", err, applied)
+	}
+	got := reloadAutomationEvent(t, s.Database(), ev.ID)
+	for _, want := range []string{"服务端处理失败", "malformed UART bus_config", "final_reason=final_failed"} {
+		if !strings.Contains(got.Detail, want) {
+			t.Fatalf("detail=%q 缺少 %q（服务端失败原因必须落库）", got.Detail, want)
+		}
+	}
+	if strings.Contains(got.Detail, "服务端回读校验未通过") {
+		t.Fatalf("detail=%q 不得把服务端副作用失败归因成回读校验", got.Detail)
+	}
+}
+
 // TestRecordInboxUnknownBackfillsAutomationEventAsFailed：设备上报"未知"同样不是"已执行"。
 func TestRecordInboxUnknownBackfillsAutomationEventAsFailed(t *testing.T) {
 	s, exec, _ := setupInboxService(t, StatusVerifying)
@@ -257,12 +304,13 @@ func TestCancelBackfillsAutomationEvent(t *testing.T) {
 // 纯函数单测的价值：结果码与文案只允许有一处定义，调用点不得各自拼字符串。
 func TestAutomationTerminalOutcomeMapping(t *testing.T) {
 	cases := []struct {
-		name       string
-		status     string
-		reason     string
-		cause      string
-		wantResult string
-		wantParts  []string
+		name        string
+		status      string
+		reason      string
+		cause       string
+		causeSource string
+		wantResult  string
+		wantParts   []string
 	}{
 		{name: "succeeded", status: StatusSucceeded, reason: "final_succeeded",
 			wantResult: models.AutomationResultExecuted, wantParts: []string{"设备已确认执行成功"}},
@@ -285,10 +333,23 @@ func TestAutomationTerminalOutcomeMapping(t *testing.T) {
 			cause:      "jiabaida set_mos_policy readback mismatch: readback#1 protection_status=0x1000",
 			wantResult: models.AutomationResultFailedExecution,
 			wantParts:  []string{"服务端回读校验未通过", "readback mismatch", "final_reason=final_failed"}},
+		// 节点侧原因（error_code 译文）原样进 detail：它已经是设备侧事实，加服务端
+		// 归因前缀就是错误归因（2026-12-15 生产缺陷）。
+		{name: "node cause", status: StatusFailed, reason: "final_failed",
+			cause:       "节点最终响应超过 128 字节上限被整条丢弃，写入步骤可能已经执行（error_code=1005 V2_ERR_FINAL_OVERFLOW）",
+			causeSource: FailureCauseSourceNode,
+			wantResult:  models.AutomationResultFailedExecution,
+			wantParts:   []string{"1005 V2_ERR_FINAL_OVERFLOW", "写入步骤可能已经执行", "final_reason=final_failed"}},
+		// 服务端自身处理失败用独立前缀，不能混进回读校验归因。
+		{name: "server cause", status: StatusFailed, reason: "final_failed",
+			cause:       "channel 1 has malformed UART bus_config",
+			causeSource: FailureCauseSourceServer,
+			wantResult:  models.AutomationResultFailedExecution,
+			wantParts:   []string{"服务端处理失败", "malformed UART bus_config", "final_reason=final_failed"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			result, detail := automationTerminalOutcome(tc.status, tc.reason, tc.cause)
+			result, detail := automationTerminalOutcome(tc.status, tc.reason, tc.cause, tc.causeSource)
 			if result != tc.wantResult {
 				t.Fatalf("result=%q want %q", result, tc.wantResult)
 			}
@@ -307,7 +368,7 @@ func TestAutomationTerminalOutcomeMapping(t *testing.T) {
 // TestAutomationTerminalOutcomeClampsLongReason：超长原因必须被截断到列预算内
 // （否则 MySQL 静默截断 / PostgreSQL 直接报错，两种方言表现不同）。
 func TestAutomationTerminalOutcomeClampsLongReason(t *testing.T) {
-	_, detail := automationTerminalOutcome(StatusFailed, strings.Repeat("超长原因", 400), "")
+	_, detail := automationTerminalOutcome(StatusFailed, strings.Repeat("超长原因", 400), "", "")
 	if n := len([]rune(detail)); n > automationEventDetailColumnRunes {
 		t.Fatalf("detail runes=%d must be <= %d", n, automationEventDetailColumnRunes)
 	}

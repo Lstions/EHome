@@ -53,6 +53,23 @@ const automationEventDetailColumnRunes = 512
 // command_executions.verified_result_json，按 command_id 可查，不在本列重复。）
 const automationDetailSucceeded = "设备已确认执行成功（命令终态 SUCCEEDED）"
 
+// 失败原因的**来源**，决定自动化 detail 是否加服务端归因前缀。
+//
+// 为什么必须显式区分（2026-12-15 生产缺陷）：节点自己判失败时（如 1005
+// V2_ERR_FINAL_OVERFLOW），原因已经是设备侧事实，服务端 verifier 根本没跑。早期
+// 实现给**任何**非空 cause 都加"服务端回读校验未通过: "，把"设备执行结果不可信"
+// 错误归因成"服务端判据不认"，正是现场无法判断"到底做没做成"的原因。
+const (
+	// FailureCauseSourceVerifier 服务端回读校验把设备的成功回传改判为失败。
+	// 零值 = 该来源：既有生产者（ChannelCmdV2 verifier）与历史行不需要补字段。
+	FailureCauseSourceVerifier = ""
+	// FailureCauseSourceNode 节点自己上报的最终失败（FailureDetail 已是完整中文原因）。
+	FailureCauseSourceNode = "node"
+	// FailureCauseSourceServer 服务端处理失败（如控制面配置副作用提交失败、事务回滚），
+	// 原因来自服务端自身，既不是节点上报也不是回读校验。
+	FailureCauseSourceServer = "server"
+)
+
 // AutomationTerminalEvent 是一次"命令到达终态"的最小事实，供审计回填使用。
 type AutomationTerminalEvent struct {
 	CommandID string
@@ -61,10 +78,12 @@ type AutomationTerminalEvent struct {
 	// FinalReason 是 command_executions.final_reason 的**同一个值**（设备事件类型
 	// 或 deadline/cancel 的原因串）。原文进 detail，便于运维直接与执行记录对齐。
 	FinalReason string
-	// Cause 是服务端把设备成功回传改判为失败时的判定原因（目前由 ChannelCmdV2
-	// verifier 提供）。它比 final_reason 细一层：final_reason=final_failed 既可能
-	// 是设备真的失败，也可能是设备成功但回读对账没通过，处置完全不同。
+	// Cause 是"命令为什么没成功"的人可读原因（ChannelCmdV2 verifier 判定，或节点
+	// 回传的 error_code 译文）。它比 final_reason 细一层：final_reason=final_failed
+	// 既可能是设备真的失败，也可能是设备成功但回读对账没通过，处置完全不同。
 	Cause string
+	// CauseSource 声明 Cause 的来源（FailureCauseSource* 常量），决定 detail 的归因前缀。
+	CauseSource string
 }
 
 // AutomationEventUpdate 是回填后的自动化事件投影（WS 广播 / 通知的输入）。
@@ -126,7 +145,7 @@ func backfillAutomationEventTx(tx *gorm.DB, terminal AutomationTerminalEvent) (A
 	if tx == nil || commandID == "" || terminal.Status == "" {
 		return none, nil
 	}
-	result, detail := automationTerminalOutcome(terminal.Status, terminal.FinalReason, terminal.Cause)
+	result, detail := automationTerminalOutcome(terminal.Status, terminal.FinalReason, terminal.Cause, terminal.CauseSource)
 	var events []models.AutomationEvent
 	if err := tx.Select("id", "rule_id").
 		Where("command_id = ? AND result = ?", commandID, models.AutomationResultExecuted).
@@ -161,7 +180,7 @@ func backfillAutomationEventTx(tx *gorm.DB, terminal AutomationTerminalEvent) (A
 //
 // 纯函数（无 DB / 无时钟），供回填与单测共用 —— 结果码与文案的对应关系只在这里，
 // 不允许在调用点各自拼字符串。
-func automationTerminalOutcome(status, finalReason, cause string) (result, detail string) {
+func automationTerminalOutcome(status, finalReason, cause, causeSource string) (result, detail string) {
 	reason := strings.TrimSpace(finalReason)
 	if status == StatusSucceeded {
 		return models.AutomationResultExecuted, automationDetailSucceeded
@@ -175,7 +194,7 @@ func automationTerminalOutcome(status, finalReason, cause string) (result, detai
 	case StatusCancelled:
 		label = "命令已被取消（未下发到设备）"
 	}
-	reasonText := automationTerminalCauseText(reason, cause)
+	reasonText := automationTerminalCauseText(reason, cause, causeSource)
 	if reason == "" {
 		reason = "(空)"
 	}
@@ -189,10 +208,21 @@ func automationTerminalOutcome(status, finalReason, cause string) (result, detai
 //
 // 未识别的原因码**不丢弃**：调用方会把原文附在 detail 末尾（final_reason=...），
 // 这里只负责说明"这条码属于哪一类"，不做有损映射。
-func automationTerminalCauseText(finalReason, cause string) string {
-	// 服务端 verifier 的原始原因优先：它是唯一能区分"设备没执行"与"设备执行了
-	// 但回读对账没通过"的信息，也是用户排查时最需要看到的一句。
+func automationTerminalCauseText(finalReason, cause, causeSource string) string {
+	// 原因串优先：它是唯一能区分"设备没执行"与"设备执行了但回读对账没通过"
+	// 的信息，也是用户排查时最需要看到的一句。
+	//
+	// 归因前缀按来源区分：节点自己判失败（FailureCauseSourceNode）时原因已是设备
+	// 侧事实，不能再加服务端前缀（2026-12-15 生产缺陷：1005 被错误归因）；服务端
+	// 自身处理失败（FailureCauseSourceServer，如副作用回滚）用「服务端处理失败」，
+	// 不能笼统说成回读校验；其余（零值）仍归回读校验。
 	if trimmed := strings.TrimSpace(cause); trimmed != "" {
+		switch causeSource {
+		case FailureCauseSourceNode:
+			return clampRunes(trimmed, 240)
+		case FailureCauseSourceServer:
+			return "服务端处理失败: " + clampRunes(trimmed, 240)
+		}
 		return "服务端回读校验未通过: " + clampRunes(trimmed, 240)
 	}
 	switch {

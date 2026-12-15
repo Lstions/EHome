@@ -48,11 +48,22 @@ func (m *Manager) handleChannelCmdV2Response(deviceID string, payload []byte) {
 		eventType = "final_failed"
 	}
 	verifiedResultJSON := ""
-	// failureDetail 记录"服务端把设备成功回传改判为失败"的原因。它必须走完
+	// failureDetail 记录"命令为什么没成功"的人可读原因。它必须走完
 	// inbox → commandexec → automation 审计/通知 这条链，否则用户只能看到一句
 	// "设备未确认执行成功"，无法判断是设备没动还是回读判据不认（2026-11-25 生产
 	// 事故：设备明明已关断，页面与通知连续 5 天报失败）。
+	//
+	// failureSource 决定自动化 detail 的归因：节点自己判失败时原因是设备侧事实，
+	// 不能标成"服务端回读校验未通过"（2026-12-15 生产缺陷：1005 就是这样被错误
+	// 归因，现场只能看到「未记录判定原因」）。
 	failureDetail := ""
+	failureSource := commandexec.FailureCauseSourceVerifier
+	if !response.Success {
+		// 节点侧失败（ACK 即拒，或最终失败）：error_code 是唯一线索，必须译成人话。
+		// 1005 尤其重要 —— 写步骤其实已经执行，只是最终响应放不进 128 字节。
+		failureDetail = channelCmdV2FailureText(response.ErrorCode)
+		failureSource = commandexec.FailureCauseSourceNode
+	}
 	if response.Final {
 		if !response.Success {
 			eventType = "final_failed"
@@ -81,24 +92,38 @@ func (m *Manager) handleChannelCmdV2Response(deviceID string, payload []byte) {
 	}
 	inboxPayload := map[string]interface{}{"error_code": response.ErrorCode, "final": response.Final, "replayed": response.Replayed, "raw_response_len": len(response.RawResponse)}
 	if failureDetail != "" {
-		inboxPayload["verify_error"] = failureDetail
+		// 两种原因分字段存，不共用一个容易误读的名字：
+		//   · 节点侧：node_error 是中文原因，node_error_code 保留原始码便于现场对码；
+		//   · 服务端侧：沿用既有 verify_error（历史行按此字段排查，不改名）。
+		if failureSource == commandexec.FailureCauseSourceNode {
+			inboxPayload["node_error"] = failureDetail
+			inboxPayload["node_error_code"] = response.ErrorCode
+		} else {
+			inboxPayload["verify_error"] = failureDetail
+		}
 	}
 	updated, applied, err := m.commandExec.RecordInboxWithFinalizer(context.Background(), commandexec.InboxEvent{
 		EventID: eventID, CommandID: commandID, EventType: eventType, AttemptNo: response.Attempt, BootID: response.BootID,
 		Payload:            inboxPayload,
 		VerifiedResultJSON: verifiedResultJSON,
 		FailureDetail:      failureDetail,
+		FailureSource:      failureSource,
 	}, finalizer)
 	if err != nil && finalizer != nil {
 		// The finalizer is part of the transaction, so a failure rolls back the
 		// inbox insert and leaves the execution dispatchable as failed evidence.
 		// Record the terminal failure separately; this event has a distinct ID
 		// from the successful attempt and remains idempotent on retransmission.
-		logger.Warnf("[%s] ChannelCmdV2 control side effect rolled back command=%s: %v", deviceID, commandID, err)
+		sideEffectErr := err
+		logger.Warnf("[%s] ChannelCmdV2 control side effect rolled back command=%s: %v", deviceID, commandID, sideEffectErr)
 		failureEventID := fmt.Sprintf("v2:%s:%d:%s:%d:final_failed", commandID, response.Attempt, response.BootID, response.EventSequence)
 		updated, applied, err = m.commandExec.RecordInbox(context.Background(), commandexec.InboxEvent{
 			EventID: failureEventID, CommandID: commandID, EventType: "final_failed", AttemptNo: response.Attempt, BootID: response.BootID,
-			Payload: map[string]interface{}{"error_code": response.ErrorCode, "final": response.Final, "replayed": response.Replayed, "raw_response_len": len(response.RawResponse), "side_effect_error": err.Error()},
+			Payload: map[string]interface{}{"error_code": response.ErrorCode, "final": response.Final, "replayed": response.Replayed, "raw_response_len": len(response.RawResponse), "side_effect_error": sideEffectErr.Error()},
+			// 副作用回滚是服务端自身处理失败（不是节点侧失败，也不是回读校验）；
+			// 原因必须进入自动化 detail，不能再落回「未记录判定原因」。
+			FailureDetail: sideEffectErr.Error(),
+			FailureSource: commandexec.FailureCauseSourceServer,
 		})
 	}
 	if err != nil {
