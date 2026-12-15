@@ -1,8 +1,10 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 import { useDeviceOperationStore } from '@/stores/deviceOperation'
 import { ApiError } from '@/api/client'
+import { FINAL_FAILED_FALLBACK } from '../composables/bmsOperationModel'
 import source from '../BmsMosStatus.vue?raw'
 import BmsMosStatus from '../BmsMosStatus.vue'
 
@@ -201,6 +203,27 @@ describe('BmsMosStatus 直接开关（极性 + 确认）', () => {
     for (const sw of wrapper.findAll('.el-switch')) {
       expect(sw.attributes('disabled')).toBeDefined()
     }
+  })
+
+  it('FAILED + final_failed 使用共用中性兜底，不再归因为「设备未接受」', async () => {
+    const wrapper = mountSwitch({ fet_status: 0 })
+    store.apply({
+      command_id: 'cmd-mos-1',
+      edge_device_id: 1,
+      node_id: 'node-1',
+      action_id: 'set_mos_policy',
+      action_version: 1,
+      status: 'FAILED',
+      final_reason: 'final_failed',
+      created_at: '2026-12-15T10:00:00Z',
+      updated_at: '2026-12-15T10:00:01Z',
+    } as never)
+    await nextTick()
+
+    const result = wrapper.find('.mos-result')
+    expect(result.exists(), '失败后没有常驻结果文案').toBe(true)
+    expect(result.text()).toContain(FINAL_FAILED_FALLBACK)
+    expect(result.text()).not.toContain('设备未接受')
   })
 
   it('源码守卫：极性只在 swClosed() 里做，模板/参数不得内联取反', () => {

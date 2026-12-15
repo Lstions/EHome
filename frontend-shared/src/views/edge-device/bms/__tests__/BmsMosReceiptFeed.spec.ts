@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useDeviceOperationStore } from '@/stores/deviceOperation'
 import { useBmsMosControl } from '../composables/useBmsMosControl'
 import { useBmsOperations } from '../composables/useBmsOperations'
+import { FINAL_FAILED_FALLBACK, finalFailureText, readableFinalReason } from '../composables/bmsOperationModel'
 import type { DeviceOperation } from '@/api/deviceOperation'
 
 /**
@@ -118,6 +119,26 @@ describe('useBmsMosControl 回执/看门狗/桥接', () => {
     expect(mos.mosError.charge).toBe(reasonAfterReceipt)
   })
 
+  /**
+   * 2026-12-15 实机缺陷：写 0xE1 步骤**已执行**，但最终回执只有 final_failed
+   * （error_code=1005 最终响应溢出）。旧兜底文案「设备未接受或回读校验不一致」把
+   * 「服务端未确认」误归因为「设备拒绝」，会诱导用户重复下发 —— 在 MOS 场景里是危险的。
+   */
+  it('FAILED + final_failed：兜底文案中性化（只陈述未确认，不归因为设备拒绝）', async () => {
+    const deps = makeDeps()
+    const mos = useBmsMosControl(deps)
+
+    await mos.requestMosChange('charge', true)
+    mos.handleReceipt(makeOp({ status: 'FAILED', final_reason: 'final_failed' }))
+
+    expect(mos.mosError.charge).toBe(FINAL_FAILED_FALLBACK)
+    expect(mos.mosError.charge).toContain('未确认')
+    expect(mos.mosError.charge).toContain('可能已生效')
+    expect(mos.mosError.charge, '不得把「未确认」说成「设备未接受/回读校验不一致」').not.toContain('设备未接受')
+    // 正常成功/未知/取消文案不受影响（未新增重试逻辑，仅文案）
+    expect(mos.mosError.discharge).toBe('')
+  })
+
   it('桥接有效期：比回读更旧的帧不得覆盖（否则开关会跳回旧值）', async () => {
     const deps = makeDeps()
     const mos = useBmsMosControl(deps)
@@ -183,5 +204,42 @@ describe('useBmsOperations 跟踪登记', () => {
 
     ops.trackCommand('set_mos_policy')
     expect(followCommand).toHaveBeenCalledWith('cmd-9')
+  })
+
+  it('受控操作 FAILED 的常驻原因与 MOS 直控共用同一份中性兜底', () => {
+    const store = useDeviceOperationStore()
+    store.apply(makeOp({
+      command_id: 'cmd-10',
+      action_id: 'write_protection_parameters',
+      status: 'FAILED',
+      final_reason: 'final_failed',
+    }))
+
+    const ops = useBmsOperations({
+      deviceId: ref(7),
+      isMobileViewport: ref(false),
+      dispatch: vi.fn(async () => true),
+      clearError: vi.fn(),
+      lastError: ref(''),
+      onMosReceipt: vi.fn(),
+      followCommand: vi.fn(),
+    })
+
+    ops.trackCommand('write_protection_parameters')
+    expect(ops.opState('write_protection_parameters').phase).toBe('failed')
+    expect(ops.opState('write_protection_parameters').reason).toBe(FINAL_FAILED_FALLBACK)
+  })
+})
+
+describe('readableFinalReason / finalFailureText 文案契约', () => {
+  it('final_failed → 中性兜底；final_succeeded / 空 → 空串；其它原因原样透传', () => {
+    expect(readableFinalReason('final_failed')).toBe(FINAL_FAILED_FALLBACK)
+    expect(readableFinalReason('final_succeeded')).toBe('')
+    expect(readableFinalReason(undefined)).toBe('')
+    expect(readableFinalReason('设备拒绝执行：参数越界')).toBe('设备拒绝执行：参数越界')
+
+    expect(finalFailureText('final_failed')).toBe(FINAL_FAILED_FALLBACK)
+    expect(finalFailureText(undefined)).toBe(FINAL_FAILED_FALLBACK)
+    expect(finalFailureText('设备拒绝执行：参数越界')).toBe('设备拒绝执行：参数越界')
   })
 })

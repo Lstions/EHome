@@ -3,7 +3,7 @@ import type { Ref } from 'vue'
 import { feedback } from '@/utils/feedback'
 import type { DeviceOperation } from '@/api/deviceOperation'
 import { hexOf, num } from '../bmsFormat'
-import { OPERATION_UI, TERMINAL, readableFinalReason } from './bmsOperationModel'
+import { FINAL_FAILED_FALLBACK, OPERATION_UI, TERMINAL, finalFailureText } from './bmsOperationModel'
 
 /**
  * BMS「MOS 直控」状态域（诉求①：像电灯开关一样直接操作）。
@@ -225,9 +225,10 @@ export function useBmsMosControl(deps: BmsMosControlDeps) {
         }
         feedback.success(label + '操作成功（已回读校验）')
       } else if (op.status === 'FAILED') {
-        const reason = readableFinalReason(op.final_reason) || '设备未接受或回读校验不一致'
+        const reason = finalFailureText(op.final_reason)
         if (kind) mosError[kind] = reason
-        feedback.error(label + '操作失败：' + reason)
+        // final_failed 只代表「服务端未确认」，写入步骤可能已生效 ⇒ 不能说成「操作失败：设备拒绝」
+        feedback.error(label + (reason === FINAL_FAILED_FALLBACK ? '：' : '操作失败：') + reason)
       } else if (op.status === 'UNKNOWN') {
         if (kind) mosError[kind] = '操作结果未知；请先核对当前 MOS 状态，勿重复提交。'
         feedback.warning(label + '操作结果未知，请核对当前状态')

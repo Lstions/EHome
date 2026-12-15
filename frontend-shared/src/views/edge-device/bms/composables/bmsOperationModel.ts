@@ -101,12 +101,32 @@ export function stateDot(phase: OpPhase): string {
 export type HistoryResult = 'success' | 'failed' | 'unknown' | 'cancelled'
 export interface HistoryRow { id: string; time: string; type: string; content: string; result: HistoryResult }
 
+/**
+ * 终态失败、但服务端没有给出可读原因时的**中性**兜底文案。
+ *
+ * ⚠ 不得写成「设备未接受 / 回读校验不一致」：节点固件对批处理
+ * （channel_cmd_v2 + CMD_WRITE）跳过响应栅栏时，写步骤**可能已经执行**，
+ * 只是最终回执被判成 final_failed（如 error_code=1005 最终响应溢出）。
+ * 把「未确认」说成「设备拒绝」会诱导用户重复下发，在 MOS 直控场景里是危险的
+ * —— 见 2026-12-15 实机缺陷报告。所以这里只陈述「未确认」，并提示核对当前状态。
+ */
+export const FINAL_FAILED_FALLBACK = '未确认执行成功（可能已生效，请核对当前状态）'
+
 /** 后端 reason 里会出现 final_succeeded / final_failed 这类内部令牌，转成中文或交给回读摘要。 */
 export function readableFinalReason(reason?: string): string {
   if (!reason) return ''
-  if (reason === 'final_failed') return '设备未接受或回读校验不一致'
+  if (reason === 'final_failed') return FINAL_FAILED_FALLBACK
   if (reason === 'final_succeeded') return ''
   return reason
+}
+
+/**
+ * 失败原因的展示文案：readableFinalReason 的可读结果，缺省即用中性兜底。
+ * 受控操作（useBmsOperations）与 MOS 直控（useBmsMosControl）共用这一处，
+ * 保证两条路径的兜底文案完全一致、不会各自漂移回「设备未接受」。
+ */
+export function finalFailureText(reason?: string): string {
+  return readableFinalReason(reason) || FINAL_FAILED_FALLBACK
 }
 
 export function verifiedSummary(op: DeviceOperation): string {

@@ -6,8 +6,10 @@ import { deviceOperationApi, type DeviceOperation, type EffectiveAction } from '
 import { feedback, extractErrorMessage } from '@/utils/feedback'
 import { formatStamp } from '../bmsFormat'
 import {
+  FINAL_FAILED_FALLBACK,
   OP_GROUP_DEFS,
   OPERATION_UI,
+  finalFailureText,
   readableFinalReason,
   toOp,
   verifiedSummary,
@@ -141,7 +143,7 @@ export function useBmsOperations(deps: BmsOperationsDeps) {
       st.reason = ''
     } else if (op.status === 'FAILED') {
       setPhase(op.action_id, 'failed', '失败')
-      st.reason = readableFinalReason(op.final_reason) || '设备未接受或回读校验不一致'
+      st.reason = finalFailureText(op.final_reason)
     } else if (op.status === 'UNKNOWN') {
       setPhase(op.action_id, 'unknown', '结果未知')
       st.reason = '观察类操作无法以 ACK 判定成功；请等待设备重新上线后在设备详情页确认。'
@@ -154,7 +156,11 @@ export function useBmsOperations(deps: BmsOperationsDeps) {
     notifyOnce(op, () => {
       const name = catalogName(op.action_id)
       if (op.status === 'SUCCEEDED') feedback.success('「' + name + '」执行成功')
-      else if (op.status === 'FAILED') feedback.error('「' + name + '」失败：' + (readableFinalReason(op.final_reason) || '回读校验不一致'))
+      else if (op.status === 'FAILED') {
+        const reason = finalFailureText(op.final_reason)
+        // final_failed 只代表「服务端未确认」，写入步骤可能已生效 ⇒ 不能说成「失败：设备拒绝」
+        feedback.error('「' + name + '」' + (reason === FINAL_FAILED_FALLBACK ? reason : '失败：' + reason))
+      }
       else if (op.status === 'UNKNOWN') feedback.warning('「' + name + '」结果未知：请等待设备重新上线')
     })
   }

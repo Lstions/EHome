@@ -57,7 +57,9 @@
             />
           </div>
           <el-alert v-if="m.error" type="error" :closable="false" show-icon class="inline-alert">
-            <template #title>{{ m.name }}操作失败（回读校验不一致）</template>
+            <!-- 标题只陈述「未成功」，不预判原因：失败原因可能是「未确认（指令可能已生效）」，
+                 写成「回读校验不一致」会把「服务端未确认」误归因为「设备拒绝」，诱导重复下发。 -->
+            <template #title>{{ m.name }}操作未成功</template>
             <div class="alert-detail">{{ m.error }}</div>
           </el-alert>
         </div>

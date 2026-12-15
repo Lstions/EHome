@@ -99,6 +99,7 @@ import { Open, Lock } from '@element-plus/icons-vue'
 import { useControlAction } from '@/composables/useControlAction'
 import { useDeviceOperationStore } from '@/stores/deviceOperation'
 import type { OperationStatus } from '@/api/deviceOperation'
+import { finalFailureText } from './composables/bmsOperationModel'
 
 const props = defineProps<{
   data: Record<string, number> | null
@@ -244,7 +245,7 @@ watch(lastMosOp, (op) => {
     if (typeof verified?.value === 'number') verifiedFet.value = verified.value
   } else if (op.status === 'FAILED') {
     resultOk.value = false
-    resultText.value = `MOS 操作失败：${op.final_reason || '设备未接受或回读不一致'}`
+    resultText.value = `MOS 操作失败：${finalFailureText(op.final_reason)}`
   } else if (op.status === 'UNKNOWN') {
     resultOk.value = false
     resultText.value = 'MOS 操作结果未知；请勿重复提交，先核对当前 MOS 状态'
@@ -396,4 +397,3 @@ watch(() => props.deviceId, () => {
   .mos-switch { margin-left: 0; }
 }
 </style>
-
