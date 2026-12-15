@@ -1484,6 +1484,33 @@ fail:
 /*  UART cmd loop                                                     */
 /* ------------------------------------------------------------------ */
 
+/* 响应栅栏判据：这条命令发出前，是否必须先等上一条 UART/USB 响应收完。
+ *
+ * 为什么需要栅栏：UART/USB 的响应不带 request id，FIFO 里先到的字节会被算给
+ * 后发的那条命令。所以只要一条命令「会收到响应」，就必须等上一条 pending
+ * 响应被 rx_task 收完再发。
+ *
+ * 为什么要把 channel_cmd_v2 也算进来（2026-12-15 生产缺陷）：
+ *   ChannelCmdV2 批处理的首步常常声明 read_size == 0（只写不读，靠行空闲定
+ *   帧），旧判据 (type == CMD_SAMPLE || read_size > 0) 对它不成立，于是它会
+ *   在 1Hz 的 read_comprehensive(0x0F) 响应还在途中时直接发写帧。采样响应
+ *   混进 s_batch_rx 的批处理缓冲后，最终 raw 超过 V2_MAX_RX(128) ⇒
+ *   error_code = 1005 V2_ERR_FINAL_OVERFLOW ⇒ 服务端记 final_failed，但 0xE1
+ *   写步骤其实已经执行 —— 现场表现就是「显示失败、实际已开关」。
+ *
+ * 只看队列元素上的标量字段：plan 属于 control 槽位，借用契约不允许跨阻塞
+ * 等待持有，因此这里不做 channel_cmd_v2_borrow_plan() 探测。
+ *
+ * 非 UART/USB 总线（SPI/I2C）由 cmd_task 自己 transact，天然一问一答，
+ * 不需要栅栏。 */
+static bool uart_cmd_needs_response_fence(const bus_cmd_t *cmd)
+{
+ if (!cmd) return false;
+ if (cmd->bus_type != BUS_TYPE_UART && cmd->bus_type != BUS_TYPE_USB) return false;
+ /* V2 批处理命令即便首步 read_size == 0，也仍然按请求/响应语义发帧。 */
+ return cmd->channel_cmd_v2 || cmd->type == CMD_SAMPLE || cmd->read_size > 0;
+}
+
 static void uart_cmd_loop(bus_runtime_t *rt, QueueHandle_t sample_queue,
                           QueueHandle_t control_queue, QueueSetHandle_t queue_set,
                           const char *tag, EventBits_t suspend_bit)
@@ -1529,8 +1556,7 @@ static void uart_cmd_loop(bus_runtime_t *rt, QueueHandle_t sample_queue,
    * request/response command before rx_task has consumed the prior response. */
   /* Request/response buses: UART and the native USB endpoint both need the
    * "one outstanding response" rule, because neither carries a request id. */
-  if ((cmd.bus_type == BUS_TYPE_UART || cmd.bus_type == BUS_TYPE_USB) &&
-      (cmd.type == CMD_SAMPLE || cmd.read_size > 0)) {
+  if (uart_cmd_needs_response_fence(&cmd)) {
    if (!wait_for_uart_response_slot(rt, ch_idx, tag, &cmd)) {
     if (cmd.channel_cmd_v2) complete_control(&cmd, false, 1007, NULL, 0);
     else if (cmd.type == CMD_WRITE) queue_write_rsp(cmd.request_id, false, 1007, "configuration changed before dispatch");

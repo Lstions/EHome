@@ -208,7 +208,20 @@ static int g_bin_sem_token;
 SemaphoreHandle_t xSemaphoreCreateBinary(void) { return (SemaphoreHandle_t)1; }
 /* ⭐ 2026-10-10：bus_worker_stop() 现在会释放 fence 信号量。 */
 void vSemaphoreDelete(SemaphoreHandle_t sem) { (void)sem; }
-int xSemaphoreTake(SemaphoreHandle_t sem, uint32_t ticks) { (void)sem; (void)ticks; return 1; }
+/* ⭐ 2026-12-15：响应栅栏行为测试的钩子。
+ *
+ * wait_for_uart_response_slot() 用 pdMS_TO_TICKS(UART_RESPONSE_WAIT_MS) 做**阻塞
+ * 型** take；那一刻钩子只把上一条 pending 描述符从队列里 xQueueReceive 出队
+ * （不调用 notify_pending_done）。本次 take 返回后 fence 循环重新检查
+ * has_pending_cmd() 变假，于是放行。
+ * 末尾那次 ticks == 0 的 take 只是清理陈旧令牌，不算「等过」，故不计入。 */
+static void (*g_sem_take_hook)(void);
+static int g_blocking_takes;
+int xSemaphoreTake(SemaphoreHandle_t sem, uint32_t ticks) {
+    (void)sem;
+    if (ticks > 0 && g_sem_take_hook) { g_blocking_takes++; g_sem_take_hook(); }
+    return 1;
+}
 int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; return 1; }
 
 /* ---- Test infrastructure ---- */
@@ -234,6 +247,8 @@ static void reset_capture(void)
     memset(g_staged_error, 0, sizeof(g_staged_error));
     g_stage_last_rx_now = false;
     g_test_time_us = 1000000000;   /* base "now" */
+    g_sem_take_hook = NULL;
+    g_blocking_takes = 0;
 }
 
 /* Reset the file-static batch RX state per test (pure RAM). */
@@ -771,6 +786,162 @@ static void test_zero_read_size_uses_idle_framing(void)
           "the success path must release the waiter and plan latch");
 }
 
+/* =====================================================================
+ * Test 11 (2026-12-15 生产缺陷回归): 响应栅栏必须覆盖所有 ChannelCmdV2 命令。
+ *
+ * 现场：BMS 页「设置 MOS」显示失败，但 0xE1 写步骤其实已经生效。批处理首
+ * 步是纯写（read_size == 0），旧判据 (type == CMD_SAMPLE || read_size > 0)
+ * 对它不成立 ⇒ 它在 1Hz 的 read_comprehensive(0x0F) 响应还在途中就发了写
+ * 帧；采样响应混进 s_batch_rx 的批处理缓冲，最终 raw 超过 V2_MAX_RX(128)
+ * ⇒ error_code = 1005 V2_ERR_FINAL_OVERFLOW，服务端记 final_failed。
+ *
+ * 真值表（纯谓词，不碰队列）：只有 UART/USB 上「会收到响应」的命令才需要
+ * 栅栏；SPI/I2C 由 cmd_task 自己 transact，天然一问一答。
+ *
+ * COVERAGE（诚实边界）：本用例锁的是**判据**。uart_cmd_loop 里那一处调用点
+ * 没有可运行的用例（循环体是 while(1) 任务，需要真实队列/事件组），只能靠
+ * code review —— 变异自证：把谓词改回旧判据，本用例与 Test 12 都会红。
+ * ===================================================================== */
+static void test_response_fence_predicate_truth_table(void)
+{
+    bus_cmd_t cmd;
+
+    /* ① 批处理形态：V2 + CMD_WRITE + 首步 read_size == 0 —— 旧判据的漏网之鱼。
+     *    这正是现场「设置 MOS」那条命令的形状。 */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.bus_type = BUS_TYPE_UART;
+    cmd.type = CMD_WRITE;
+    cmd.read_size = 0;
+    cmd.channel_cmd_v2 = true;
+    CHECK(uart_cmd_needs_response_fence(&cmd),
+          "V2 batch write (read_size=0) must be fenced");
+    /* 回归守卫：旧判据在这条命令上恰好为假，否则该缺陷根本不会发生。 */
+    CHECK(!(cmd.type == CMD_SAMPLE || cmd.read_size > 0),
+          "regression guard: the OLD predicate must miss this command");
+
+    /* ② 单步 V2 写（槽位里没有 plan，worker 走普通 CMD_WRITE 分支）—— 同样要栅栏。 */
+    cmd.control_slot = CONTROL_SLOT_NONE;
+    CHECK(uart_cmd_needs_response_fence(&cmd),
+          "single-step V2 write must be fenced too");
+
+    /* ③ 旧的非 V2 纯写：本来就该放行。若这里变成 true，会让所有 TX-only 写
+     *    平白多等一条响应，属于行为回退。 */
+    cmd.channel_cmd_v2 = false;
+    CHECK(!uart_cmd_needs_response_fence(&cmd),
+          "legacy TX-only write must NOT be fenced");
+
+    /* ④ 采样（request_id=0，靠行空闲定帧）—— 必须等上一条响应。 */
+    cmd.type = CMD_SAMPLE;
+    CHECK(uart_cmd_needs_response_fence(&cmd), "CMD_SAMPLE must be fenced");
+
+    /* ⑤ 声明了长度的写 —— 必须等上一条响应。 */
+    cmd.type = CMD_WRITE;
+    cmd.read_size = 8;
+    CHECK(uart_cmd_needs_response_fence(&cmd), "write with read_size>0 must be fenced");
+
+    /* ⑥ 非 UART/USB 总线永远不需要栅栏。 */
+    cmd.bus_type = BUS_TYPE_SPI;
+    CHECK(!uart_cmd_needs_response_fence(&cmd), "SPI write must never be fenced");
+    cmd.type = CMD_SAMPLE;
+    cmd.read_size = 0;
+    CHECK(!uart_cmd_needs_response_fence(&cmd), "SPI sample must never be fenced");
+    cmd.bus_type = BUS_TYPE_I2C;
+    cmd.channel_cmd_v2 = true;
+    CHECK(!uart_cmd_needs_response_fence(&cmd), "I2C V2 command must never be fenced");
+
+    /* ⑦ USB 是 C6 的原生端点，同样按请求/响应语义发帧。 */
+    cmd.bus_type = BUS_TYPE_USB;
+    CHECK(uart_cmd_needs_response_fence(&cmd), "USB V2 command must be fenced");
+    cmd.type = CMD_WRITE;
+    cmd.channel_cmd_v2 = false;
+    CHECK(!uart_cmd_needs_response_fence(&cmd),
+          "USB legacy TX-only write must NOT be fenced");
+
+    /* ⑧ 防御：NULL 不崩。 */
+    CHECK(!uart_cmd_needs_response_fence(NULL), "NULL must be rejected");
+}
+
+/* ---- Test 12 的栅栏钩子：阻塞型 take 时仅把上一条 pending 描述符出队（不调用 notify_pending_done） ---- */
+static QueueHandle_t g_fence_pending_q;
+static void fence_hook_drain_pending(void)
+{
+    pending_cmd_t done;
+    if (g_fence_pending_q) (void)xQueueReceive(g_fence_pending_q, &done, 0);
+}
+
+/* =====================================================================
+ * Test 12 (2026-12-15): 「采样响应晚到 vs 批处理」竞态 —— 栅栏真的会等。
+ *
+ * 场景：1Hz 的 read_comprehensive(0x0F) 采样响应还在途中（pending 队列非
+ * 空），此时批处理命令（首步 read_size == 0）出队。修复前它直接发写帧，
+ * 采样字节随后混进 s_batch_rx。这里用真实 pending 队列 + 信号量钩子复现
+ * 该时序，钉死两件事：
+ *   · 阻塞型 take 必须发生（否则就是「没等」）；
+ *   · 上一条响应被消费后才放行，且挂起请求能立刻中止 fence（worker 据此
+ *     回 1007），不会死等。
+ * ===================================================================== */
+static void test_fence_waits_for_pending_sample_response(void)
+{
+    reset_capture();
+
+    QueueHandle_t pending = xQueueCreate(2, sizeof(pending_cmd_t));
+    CHECK(pending != NULL, "pending queue allocation failed");
+    QueueHandle_t queues[SCHED_MAX_CHANNELS] = {0};
+    queues[0] = pending;
+    uint32_t bus_ch[SCHED_MAX_CHANNELS] = {0};
+    bus_ch[0] = 1;
+
+    bus_runtime_t rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.pending_queues = queues;
+    rt.bus_ch = bus_ch;
+
+    /* 上一条：1Hz 采样命令的响应还在途中（CMD_SAMPLE 的 pending 描述符）。 */
+    pending_cmd_t in_flight;
+    memset(&in_flight, 0, sizeof(in_flight));
+    in_flight.read_size = 0;
+    CHECK(xQueueSend(pending, &in_flight, 0) == pdTRUE, "pending queue seed failed");
+
+    s_pending_done[0] = (SemaphoreHandle_t)1;   /* 二值信号量替身 */
+    g_fence_pending_q = pending;
+    g_sem_take_hook = fence_hook_drain_pending;
+
+    bus_cmd_t batch;
+    init_batch_cmd(&batch);   /* V2 + CMD_WRITE + read_size == 0 */
+    CHECK(uart_cmd_needs_response_fence(&batch),
+          "the batch command must be behind the fence");
+    CHECK(wait_for_uart_response_slot(&rt, 0, "TEST", &batch),
+          "the fence must release once the sample response is consumed");
+    CHECK(g_blocking_takes == 1,
+          "the batch command must block exactly once on the in-flight response");
+    CHECK(uxQueueMessagesWaiting(pending) == 0, "the pending response must be consumed");
+
+    /* 反例（旧行为）：同一个 pending 队列上的非 V2 纯写不会被栅栏拦住。 */
+    (void)xQueueSend(pending, &in_flight, 0);
+    bus_cmd_t legacy;
+    memset(&legacy, 0, sizeof(legacy));
+    legacy.bus_type = BUS_TYPE_UART;
+    legacy.type = CMD_WRITE;
+    legacy.read_size = 0;
+    legacy.channel_cmd_v2 = false;
+    CHECK(!uart_cmd_needs_response_fence(&legacy), "legacy write must not be fenced");
+
+    /* 挂起请求必须在 fence 上直接失败（worker 据此回 1007），而不是死等。 */
+    g_blocking_takes = 0;
+    g_sem_take_hook = NULL;          /* 不再有人替我们排空 pending */
+    __atomic_store_n(&s_suspend_requested, true, __ATOMIC_RELEASE);
+    CHECK(!wait_for_uart_response_slot(&rt, 0, "TEST", &batch),
+          "a suspend request must abort the fence");
+    CHECK(g_blocking_takes == 0, "an aborted fence must not block");
+    __atomic_store_n(&s_suspend_requested, false, __ATOMIC_RELEASE);
+
+    CHECK(uxQueueMessagesWaiting(pending) == 1, "the aborted fence must not consume the response");
+    vQueueDelete(pending);
+    s_pending_done[0] = NULL;
+    g_fence_pending_q = NULL;
+    g_sem_take_hook = NULL;
+}
+
 int main(void)
 {
     reset_capture();
@@ -786,6 +957,8 @@ int main(void)
     test_expected_length_does_not_absorb_sticky_bytes();
     test_declared_read_size_short_response_is_error();
     test_zero_read_size_uses_idle_framing();
+    test_response_fence_predicate_truth_table();
+    test_fence_waits_for_pending_sample_response();
 
     if (g_failures > 0) {
         fprintf(stderr, "\nbus_worker_batch_tests: %d FAILURES\n", g_failures);
