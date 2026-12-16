@@ -1,165 +1,232 @@
 <template>
-  <div class="power-flow-container">
+  <div class="rs-root">
     <!--
-      窄屏（≤768px）：**不用桌面那张 640 固有宽的 SVG**。
-      2026-10-20 生产实测：345px 卡片里塞 640×260 的图，节点坐标 x=80/320/560
-      ⇒ 右侧「负载 / 电池」两个节点直接出屏，必须横向拖动才能看到一半内容；
-      而等比缩放又会把 12/13px 的标签压到 6px 读不出来（这个死结已试过三次，见下方 CSS 注释）。
-      改用 DOM 版：上排 PV / 电网，中间逆变器，下排负载 / 电池，
-      文字是真实 DOM 文本（12~15px），宽度自适应，零横滚。
+      运行状态（原「功率流向」）—— 2026-12-16 视觉重构。
 
-      2026-10-23 用户报障（「明明电池放电，方向却指向电池」）：
-      改前这里上下各只有一个写死的「↓」，与电池的实际方向无关 —— 放电时画面
-      依然显示「能量从上往下流」，这正是用户看到的错误。现在每个连接位都是
-      **各列独立**的箭头（topArrow / bottomArrow 按该支路真实方向取值）：
-      电池放电 = 电池 → 逆变器 = 下排右列箭头朝上「↑」。
+      ⚠ 只改视觉与信息结构，**方向语义一行没动**：
+        每条支路的 dir / active / 文案全部来自 ./powerFlow.ts 的纯函数（单一事实源），
+        本组件只负责「把已经判好的结论画出来」。改版前后：
+          · 节点配色、连线箭头、读屏摘要、BMS 标注 —— 同一个 flow 对象派生；
+          · 桌面 SVG 与窄屏 DOM 两套结构 —— 共享同一批 computed，不各判一次。
+      2026-10-23 的报障（「明明电池放电，方向却指向电池」）根因就是「两套判定各写一次」，
+      这次重构没有重新引入那个形态。
+
+      视觉语言（对齐 designs/inverter-settings-2026-12-16 与 devicePageDesign.css）：
+        · 节点 = 白底圆角卡 + 语义色图标块 + 左侧强调条（活跃才有），数值 24px 等宽数字；
+        · 中心「逆变器」= 主色浅底枢纽卡，显示工作模式（驱动 workModeMap 的字母+中文）；
+        · 连线 = 语义色实线 + 终点箭头，活跃支路叠一条「能量脉冲」（尊重 prefers-reduced-motion）；
+        · 已接入未使用 = 灰色虚线；未接入 = 更淡的点线；读数矛盾 = 橙色虚线（绝不猜方向）。
     -->
-    <div v-if="isMobileViewport" class="pf-mobile" data-testid="power-flow-mobile">
-      <div class="pfm-row">
-        <div class="pfm-node" :class="{ on: pv.active }" data-branch="pv">
-          <span class="pfm-icon">☀</span>
-          <span class="pfm-label">光伏 PV</span>
-          <span class="pfm-value">{{ fmtPower(pvPower) }}</span>
+    <svg
+      v-if="!isMobileViewport"
+      class="rs-svg"
+      viewBox="0 0 920 372"
+      xmlns="http://www.w3.org/2000/svg"
+      role="img"
+      :aria-label="statusSummary"
+    >
+      <!-- 箭头头部按语义分色：方向是本组件的头号信息，箭头不能是最弱的一环 -->
+      <defs>
+        <marker
+          id="rs-arrow-flow" viewBox="0 0 10 10" markerWidth="10" markerHeight="10"
+          refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"
+        >
+          <path class="rs-marker rs-marker--flow" d="M1,1 L9,5 L1,9 Z" />
+        </marker>
+        <marker
+          id="rs-arrow-charge" viewBox="0 0 10 10" markerWidth="10" markerHeight="10"
+          refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"
+        >
+          <path class="rs-marker rs-marker--charge" d="M1,1 L9,5 L1,9 Z" />
+        </marker>
+        <marker
+          id="rs-arrow-discharge" viewBox="0 0 10 10" markerWidth="10" markerHeight="10"
+          refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"
+        >
+          <path class="rs-marker rs-marker--discharge" d="M1,1 L9,5 L1,9 Z" />
+        </marker>
+      </defs>
+
+      <!-- 连线（先画，节点卡压在上层，端头藏进卡片边） -->
+      <g class="rs-links">
+        <path
+          v-for="link in desktopLinks"
+          :key="link.key"
+          class="rs-link"
+          :class="link.cls"
+          :d="link.d"
+          :marker-end="link.marker"
+        ><title>{{ link.text }}</title></path>
+      </g>
+      <!-- 能量脉冲：叠在实线上的短虚线，只表示「有能量在动」，方向仍由箭头承担 -->
+      <g v-if="desktopPulses.length" class="rs-pulses" aria-hidden="true">
+        <path
+          v-for="link in desktopPulses"
+          :key="link.key"
+          class="rs-pulse"
+          :class="link.cls"
+          :d="link.d"
+          pathLength="100"
+        />
+      </g>
+
+      <!-- 四个支路节点 -->
+      <g
+        v-for="node in desktopNodes"
+        :key="node.key"
+        class="rs-node"
+        :data-branch="node.key"
+        :data-status="node.status"
+        :class="node.cls"
+      >
+        <rect :x="node.x" :y="node.y" width="244" height="112" rx="16" class="rs-node__card" />
+        <!-- 左侧强调条：活跃支路才有，颜色 = 该支路语义色（不靠颜色单通道，chip 与箭头同时表达方向） -->
+        <rect :x="node.x" :y="node.y + 28" width="3.5" height="56" rx="1.75" class="rs-node__bar" />
+        <rect :x="node.x + 16" :y="node.y + 18" width="36" height="36" rx="10" class="rs-node__icon-bg" />
+        <svg
+          class="rs-node__icon" :x="node.x + 24" :y="node.y + 26"
+          width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"
+        >
+          <path v-for="(d, i) in node.icon" :key="i" :d="d" />
+        </svg>
+        <text class="rs-node__label" :x="node.x + 62" :y="node.y + 41">{{ node.label }}</text>
+        <text class="rs-node__chip" :class="'is-' + node.chipTone" :x="node.x + 228" :y="node.y + 41" text-anchor="end">{{ node.chip }}</text>
+        <text class="rs-node__value" :x="node.x + 16" :y="node.y + 84">{{ node.valueNum }}<tspan class="rs-node__unit" dx="2">{{ node.valueUnit }}</tspan></text>
+        <text class="rs-node__sub" :x="node.x + 16" :y="node.y + 104">{{ node.sub }}</text>
+      </g>
+
+      <!-- 逆变器枢纽：工作模式是「谁在供电」的判定依据（gridFlow 消费它），必须露在图上 -->
+      <g class="rs-hub">
+        <rect x="360" y="101" width="200" height="170" rx="28" class="rs-hub__bg" />
+        <svg class="rs-hub__icon" x="442" y="126" width="36" height="36" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" />
+        </svg>
+        <text class="rs-hub__title" x="460" y="200" text-anchor="middle">逆变器</text>
+        <text class="rs-hub__mode" x="460" y="224" text-anchor="middle">{{ workModeLabel }}</text>
+      </g>
+    </svg>
+
+    <!--
+      窄屏（≤768px）：DOM 版。
+      为什么不用桌面那张 920 固有宽的 SVG 等比缩放：390px 视口下 scale≈0.4，
+      24px 主值实显 10px、11px 副文本实显 4px —— 图表的意义就是读数，缩到读不出等于删掉。
+      结构：上排 = 能量来源（光伏 / 电网），中间 = 逆变器枢纽，下排 = 用电与储能（负载 / 电池），
+      连接位是**每列独立**的竖向导线 + 箭头（方向仍由 flow 派生，不写死）。
+    -->
+    <div
+      v-else
+      class="rs-mobile"
+      data-testid="running-status-mobile"
+      role="group"
+      :aria-label="statusSummary"
+    >
+      <div class="rsm-row">
+        <div
+          v-for="node in mobileNodes.top"
+          :key="node.key"
+          class="rsm-node"
+          :data-branch="node.key"
+          :data-status="node.status"
+          :class="node.cls"
+        >
+          <div class="rsm-node__head">
+            <span class="rsm-node__icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path v-for="(d, i) in node.icon" :key="i" :d="d" />
+              </svg>
+            </span>
+            <span class="rsm-node__label">{{ node.label }}</span>
+          </div>
+          <div class="rsm-node__value">{{ node.valueNum }}<span class="rsm-node__unit">{{ node.valueUnit }}</span></div>
+          <span class="rsm-node__chip" :class="'is-' + node.chipTone">{{ node.chip }}</span>
         </div>
-        <div class="pfm-node" :class="{ on: grid.active }" data-branch="grid">
-          <span class="pfm-icon">🏭</span>
-          <span class="pfm-label">电网</span>
-          <span class="pfm-value">{{ fmtVolt(gridVoltage) }}</span>
-          <span class="pfm-status" :class="gridStatusClass" :data-status="grid.status">{{ grid.status }}</span>
+      </div>
+
+      <div class="rsm-wires">
+        <div
+          v-for="wire in mobileWires.top"
+          :key="wire.key"
+          class="rsm-wire"
+          :class="wire.cls"
+          :data-branch="wire.key"
+          :data-arrow="wire.arrow"
+          role="img"
+          :aria-label="wire.label"
+        >
+          <span class="rsm-wire__track" aria-hidden="true" />
+          <span class="rsm-wire__head" aria-hidden="true" />
         </div>
       </div>
-      <div class="pfm-arrow-row" role="img" :aria-label="topArrowLabel">
-        <span class="pfm-arrow" :class="arrowTone(pv)" aria-hidden="true">{{ topArrow(pv) }}</span>
-        <span class="pfm-arrow" :class="arrowTone(grid)" aria-hidden="true">{{ topArrow(grid) }}</span>
+
+      <div class="rsm-hub">
+        <span class="rsm-hub__icon">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" />
+          </svg>
+        </span>
+        <span class="rsm-hub__title">逆变器</span>
+        <span class="rsm-hub__mode">{{ workModeLabel }}</span>
       </div>
-      <div class="pfm-hub">
-        <span class="pfm-hub-icon">⚡</span>
-        <span class="pfm-hub-label">逆变器</span>
-        <span class="pfm-hub-value">{{ workModeLabel }}</span>
-      </div>
-      <div class="pfm-arrow-row" role="img" :aria-label="bottomArrowLabel">
-        <span class="pfm-arrow" :class="arrowTone(load)" aria-hidden="true">{{ bottomArrow(load) }}</span>
-        <span class="pfm-arrow" :class="arrowTone(battery)" aria-hidden="true">{{ bottomArrow(battery) }}</span>
-      </div>
-      <div class="pfm-row">
-        <div class="pfm-node" :class="{ on: load.active }" data-branch="load">
-          <span class="pfm-icon">🏠</span>
-          <span class="pfm-label">负载</span>
-          <span class="pfm-value">{{ fmtPower(loadPower) }}</span>
+
+      <div class="rsm-wires">
+        <div
+          v-for="wire in mobileWires.bottom"
+          :key="wire.key"
+          class="rsm-wire"
+          :class="wire.cls"
+          :data-branch="wire.key"
+          :data-arrow="wire.arrow"
+          role="img"
+          :aria-label="wire.label"
+        >
+          <span class="rsm-wire__track" aria-hidden="true" />
+          <span class="rsm-wire__head" aria-hidden="true" />
         </div>
-        <div class="pfm-node" :class="batteryClass" data-branch="battery">
-          <span class="pfm-icon">🔋</span>
-          <span class="pfm-label">{{ batteryLabel }}</span>
-          <span class="pfm-value">{{ fmtVolt(batteryVoltage) }} · {{ capacityPct }}%</span>
+      </div>
+
+      <div class="rsm-row">
+        <div
+          v-for="node in mobileNodes.bottom"
+          :key="node.key"
+          class="rsm-node"
+          :data-branch="node.key"
+          :data-status="node.status"
+          :class="node.cls"
+        >
+          <div class="rsm-node__head">
+            <span class="rsm-node__icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path v-for="(d, i) in node.icon" :key="i" :d="d" />
+              </svg>
+            </span>
+            <span class="rsm-node__label">{{ node.label }}</span>
+          </div>
+          <div class="rsm-node__value">{{ node.valueNum }}<span class="rsm-node__unit">{{ node.valueUnit }}</span></div>
+          <span class="rsm-node__chip" :class="'is-' + node.chipTone">{{ node.chip }}</span>
         </div>
       </div>
     </div>
 
-    <svg v-else class="power-flow-svg" viewBox="0 0 640 260" xmlns="http://www.w3.org/2000/svg"
-         role="img" :aria-label="svgAriaLabel">
-      <!--
-        箭头头部按支路语义分色（2026-10-23）：
-        改前只有一个灰色 marker，无论连线是绿/蓝/橙，箭头都是灰的 —— 方向信息里最关键的
-        「箭头」反而是最弱的一环。现在每个方向语义一个 marker，与连线同色，
-        保证「箭头指向 + 颜色」双重一致（不靠颜色单通道，方向文字在 <title> 与 aria-label 里）。
-      -->
-      <defs>
-        <marker id="pf-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-          <path d="M0,0 L6,3 L0,6 z" class="marker-fill" />
-        </marker>
-        <marker id="pf-arrow-flow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-          <path d="M0,0 L6,3 L0,6 z" class="marker-fill-flow" />
-        </marker>
-        <marker id="pf-arrow-charge" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-          <path d="M0,0 L6,3 L0,6 z" class="marker-fill-charging" />
-        </marker>
-        <marker id="pf-arrow-discharge" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-          <path d="M0,0 L6,3 L0,6 z" class="marker-fill-discharging" />
-        </marker>
-      </defs>
-
-      <!--
-        ⚠ 文本 y 坐标必须落在圆**外**：圆半径 30，圆心 y=60 ⇒ 圆占据 y 30..90。
-        2026-10-20 生产实测：电网节点把 pf-value 放在 y=176（圆心 200，圆占 170..230）
-        正好压在圆上；电池节点 y=176 同样压住。现统一为：
-          · 圆上方节点（PV/负载）：标签 y=110、数值 y=128（圆外下方）
-          · 圆下方节点（电网/电池）：数值 y=166、标签 y=252（圆外上方/下方）
-        且每组都留出 ≥6px 间隙，缩放后也不会贴合。
-      -->
-      <!-- 光伏（圆落在 y30..90） -->
-      <g class="pf-node pv">
-        <circle cx="80" cy="60" r="30" :class="{ on: pv.active }" />
-        <text x="80" y="66" text-anchor="middle" class="pf-icon">☀</text>
-        <text x="80" y="112" text-anchor="middle" class="pf-label">光伏 PV</text>
-        <text x="80" y="130" text-anchor="middle" class="pf-value">{{ fmtPower(pvPower) }}</text>
-      </g>
-
-      <!-- 电网（圆落在 y170..230）：数值在圆上方，状态徽标再上一层 -->
-      <g class="pf-node grid">
-        <circle cx="80" cy="200" r="30" :class="{ on: grid.active }" />
-        <text x="80" y="206" text-anchor="middle" class="pf-icon">🏭</text>
-        <text x="80" y="164" text-anchor="middle" class="pf-value">{{ fmtVolt(gridVoltage) }}</text>
-        <!-- 状态贴在「电网」标签上：放在 PV 数值下方会被误读成 PV 的状态 -->
-        <text x="80" y="252" text-anchor="middle" class="pf-label">电网<tspan class="pf-label-status" :class="gridStatusClass" :data-status="grid.status"> · {{ grid.status }}</tspan></text>
-      </g>
-
-      <!-- 逆变器 -->
-      <g class="pf-node inverter">
-        <circle cx="320" cy="130" r="38" class="on" />
-        <text x="320" y="138" text-anchor="middle" class="pf-icon">⚡</text>
-        <text x="320" y="188" text-anchor="middle" class="pf-label">逆变器</text>
-        <text x="320" y="204" text-anchor="middle" class="pf-value">{{ workModeLabel }}</text>
-      </g>
-
-      <!-- 负载（圆落在 y30..90） -->
-      <g class="pf-node load">
-        <circle cx="560" cy="60" r="30" :class="{ on: load.active }" />
-        <text x="560" y="66" text-anchor="middle" class="pf-icon">🏠</text>
-        <text x="560" y="112" text-anchor="middle" class="pf-label">负载</text>
-        <text x="560" y="130" text-anchor="middle" class="pf-value">{{ fmtPower(loadPower) }}</text>
-      </g>
-
-      <!-- 电池（圆落在 y170..230）：数值在圆上方，状态标签在圆下方 -->
-      <g class="pf-node battery">
-        <circle cx="560" cy="200" r="30" :class="batteryClass" />
-        <text x="560" y="206" text-anchor="middle" class="pf-icon">🔋</text>
-        <text x="560" y="164" text-anchor="middle" class="pf-value">{{ fmtVolt(batteryVoltage) }} · {{ capacityPct }}%</text>
-        <text x="560" y="252" text-anchor="middle" class="pf-label">{{ batteryLabel }}</text>
-      </g>
-
-      <!--
-        连线：**方向由数据决定**，不再写死。
-        · PV / 电网 → 逆变器：purely 单向（这两条支路的能量只可能流向逆变器）；
-        · 逆变器 → 负载：负载只消耗，单向；
-        · 电池 ⇄ 逆变器：随充放电改**起点与终点**，箭头（marker-end）自然跟着反转。
-          放电时 d 从电池端出发、指向逆变器 —— 这是本轮修的核心缺陷。
-        每条连线带 <title>，悬停可读方向说明；role/aria 交给外层 svg 的 aria-label。
-      -->
-      <path d="M110,60 C200,60 240,110 282,120" class="pf-link" :class="{ on: pv.active }"
-            :marker-end="arrowMarker(pv)"><title>{{ pv.text }}</title></path>
-      <path d="M110,200 C200,200 240,150 282,140" class="pf-link"
-            :class="{ on: grid.active, 'is-idle': grid.connected && !grid.active, 'is-off': !grid.connected }"
-            :marker-end="arrowMarker(grid)"><title>{{ grid.text }}</title></path>
-      <path d="M358,120 C400,110 440,60 530,60" class="pf-link" :class="{ on: load.active }"
-            :marker-end="arrowMarker(load)"><title>{{ load.text }}</title></path>
-      <path :d="batteryPath" class="pf-link" :class="batteryClass"
-            :marker-end="arrowMarker(battery)"><title>{{ battery.text }}</title></path>
-    </svg>
-
-    <div class="pf-legend">
-      <span><i class="dot on" /> 实测工作中</span>
-      <span><i class="dot idle" /> 空闲</span>
-      <span class="pf-legend-note">实线 = 能量流；灰色虚线 = 已接入未使用</span>
+    <!--
+      图例：不是装饰，是「读图规则」。语义必须保留（实测工作中 / 空闲 / 实线=能量流 /
+      灰色虚线=已接入未使用 / 电网已接入但未使用 / 电网未接入 / 电池电流取自 BMS）。
+      重排为等宽 chips + 说明行，比改前一行 12px 灰字更易扫读。
+    -->
+    <div class="rs-legend">
+      <span class="rs-legend__item"><i class="rs-dot is-on" aria-hidden="true" />实测工作中</span>
+      <span class="rs-legend__item"><i class="rs-dot is-idle" aria-hidden="true" />空闲</span>
+      <span class="rs-legend__item"><i class="rs-swatch is-flow" aria-hidden="true" />实线 = 能量流</span>
+      <span class="rs-legend__item"><i class="rs-swatch is-idle" aria-hidden="true" />灰色虚线 = 已接入未使用</span>
       <!-- 市电模式直接按工作模式判定为供电；电池/待机等才显示「已接入未使用」 -->
-      <span v-if="grid.connected && !grid.active" class="pf-legend-note is-idle">
+      <span v-if="grid.connected && !grid.active" class="rs-legend-note is-idle">
         电网已接入，当前{{ grid.status }}
       </span>
-      <span v-else-if="!grid.connected" class="pf-legend-note">电网未接入（无电压）</span>
+      <span v-else-if="!grid.connected" class="rs-legend-note">电网未接入（无电压）</span>
       <!--
         电池方向来自 BMS（逆变器自身两路电流均为 0）：把数据源写进图例。
         不写的后果是同一页顶部电池卡仍显示逆变器自己的 0A/静止 —— 用户会以为图错了。
       -->
-      <span v-if="battery.source === 'bms'" class="pf-legend-note">
+      <span v-if="battery.source === 'bms'" class="rs-legend-note">
         电池电流取自 BMS（逆变器电池电流寄存器读 0A）
       </span>
     </div>
@@ -169,7 +236,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue'
 import { formatPower } from '@/utils/format'
-import { batteryFlow, gridFlow, loadFlow, pvFlow, type BranchFlow, type GridFlow } from './powerFlow'
+import {
+  batteryFlow, gridFlow, loadFlow, pvFlow,
+  type BatteryFlow, type BranchDir, type BranchFlow, type GridFlow,
+} from './powerFlow'
 
 /**
  * 窄屏用 DOM 版布局（结构变化，CSS 媒体查询只能隐藏不能换结构）。
@@ -269,107 +339,139 @@ const battery = computed(() => batteryFlow(
 const batteryLabel = computed(() =>
   battery.value.source === 'bms' ? `${battery.value.label} · BMS` : battery.value.label)
 
+/* ─────────────────────────── 展示模型 ─────────────────────────── */
+
+type NodeKind = 'pv' | 'grid' | 'load' | 'battery'
+type ChipTone = 'success' | 'primary' | 'warning' | 'neutral' | 'muted'
+
+interface NodeView {
+  key: NodeKind
+  label: string
+  valueNum: string
+  valueUnit: string
+  sub: string
+  chip: string
+  chipTone: ChipTone
+  x: number
+  y: number
+  icon: string[]
+  cls: string[]
+  status?: string
+}
+
+interface LinkView {
+  key: NodeKind
+  d: string
+  marker?: string
+  cls: string[]
+  text: string
+}
+
+/** 24×24 描边图标（stroke=currentColor，fill=none 由 CSS 统一给）。 */
+const ICONS: Record<NodeKind | 'hub', string[]> = {
+  pv: [
+    'M12 5.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z',
+    'M12 2v2.2M12 19.8V22M2 12h2.2M19.8 12H22',
+    'M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M19.1 4.9l-1.6 1.6M6.5 17.5l-1.6 1.6',
+  ],
+  grid: [
+    'M5 21 12 3l7 18',
+    'M12 3v18',
+    'M8.2 8.4h7.6',
+    'M6.8 13.2h10.4',
+    'M8.6 17.4h6.8',
+  ],
+  load: [
+    'M3 10.4 12 3l9 7.4',
+    'M5.2 9.6V20a1 1 0 0 0 1 1h11.6a1 1 0 0 0 1-1V9.6',
+    'M9.6 21v-6.2h4.8V21',
+  ],
+  battery: [
+    'M3.6 8.2h13.2a1.6 1.6 0 0 1 1.6 1.6v4.4a1.6 1.6 0 0 1-1.6 1.6H3.6A1.6 1.6 0 0 1 2 14.2v-4.4a1.6 1.6 0 0 1 1.6-1.6z',
+    'M21.6 10.6v2.8',
+    'M6 10.2v3.6M9.4 10.2v3.6',
+  ],
+  hub: ['M13 2 4 14h6l-1 8 9-12h-6l1-8z'],
+}
+
+/** 桌面卡片坐标（viewBox 920×372，卡片 244×112）。 */
+const POS: Record<NodeKind, { x: number; y: number }> = {
+  pv: { x: 8, y: 20 },
+  grid: { x: 8, y: 240 },
+  load: { x: 668, y: 20 },
+  battery: { x: 668, y: 240 },
+}
+
 /**
- * 电网状态视觉类：供电（绿）/ 仅接入（灰）/ 未接入（更淡）。
+ * 连线路径：方向不同 ⇒ **起点/终点互换**（否则 marker-end 永远落在电池端，
+ * 正是用户看到的"放电却指向电池"）。弧线控制点同步镜像，保证曲线形状不突变。
+ * 端点离卡片边留 8px，箭头尖端不压边框。
+ */
+function linkPath(kind: NodeKind, dir: BranchDir): string {
+  switch (kind) {
+    case 'pv': return 'M252,76 C300,76 302,158 352,158'
+    case 'grid': return 'M252,296 C300,296 302,214 352,214'
+    case 'load': return 'M568,158 C620,158 618,76 668,76'
+    case 'battery':
+      return dir === 'in'
+        ? 'M668,296 C618,296 620,214 568,214' // 放电：电池 → 逆变器
+        : 'M568,214 C620,214 618,296 668,296' // 充电/静止：逆变器 → 电池
+  }
+}
+
+/**
+ * 支路视觉类：活跃 / 充电 / 放电 / 已接入未使用 / 未接入 / 读数矛盾。
  * 同一组类名同时用于 SVG 与窄屏 DOM，避免两端语义漂移。
  */
-const gridStatusClass = computed(() => ({
-  'is-active': grid.value.active,
-  'is-idle': grid.value.connected && !grid.value.active,
-  'is-off': !grid.value.connected,
-}))
-
-/** 电池节点/连线配色（既有测试与 CSS 类名契约保持不变）。 */
-const batteryClass = computed(() => {
-  const cls = battery.value.cls
-  if (cls === 'charging') return { charging: true }
-  if (cls === 'discharging') return { discharging: true }
-  return {}
-})
+function flowCls(flow: BranchFlow, kind: NodeKind): string[] {
+  const cls: string[] = []
+  if (flow.active) cls.push('is-active')
+  if (kind === 'battery') {
+    const b = flow as BatteryFlow
+    if (b.cls === 'charging') cls.push('is-charging')
+    if (b.cls === 'discharging') cls.push('is-discharging')
+  }
+  if (kind === 'grid') {
+    const g = flow as GridFlow
+    if (!g.connected) cls.push('is-off')
+    else if (!g.active) cls.push('is-idle')
+  } else if (!flow.active) {
+    cls.push('is-idle')
+  }
+  // 有读数但方向不可判定（充放电流同时非零 / 两源矛盾）：橙色虚线，不猜方向
+  if (flow.active && flow.dir === 'none') cls.push('is-conflict')
+  return cls
+}
 
 /**
- * 电池连线的 path：方向不同 ⇒ **起点/终点互换**（否则 marker-end 永远落在电池端，
- * 正是用户看到的"放电却指向电池"）。弧线控制点同步镜像，保证曲线形状不突变。
+ * 连线/导线的视觉类：语义色 + 空闲/未接入/矛盾三种弱化形态。
+ * 与节点上的 flowCls 分开：节点讲「高亮」，连线讲「什么颜色」。
  */
-const batteryPath = computed(() => {
-  switch (battery.value.dir) {
-    case 'in': return 'M530,200 C440,200 400,150 358,140' // 电池 → 逆变器（放电）
-    case 'out': return 'M358,140 C400,150 440,200 530,200' // 逆变器 → 电池（充电）
-    default: return 'M358,140 C400,150 440,200 528,199' // 静止：无箭头，仅示意连接
+function linkCls(flow: BranchFlow, kind: NodeKind): string[] {
+  if (flow.active && flow.dir === 'none') return ['is-conflict']
+  if (flow.dir === 'none') {
+    if (kind === 'grid') return (flow as GridFlow).connected ? ['is-idle'] : ['is-off']
+    return ['is-idle']
   }
-})
+  if (kind === 'battery') {
+    return [(flow as BatteryFlow).cls === 'charging' ? 'is-charge' : 'is-discharge']
+  }
+  return ['is-flow']
+}
 
 /**
  * 只有「有可判定流动」的支路才画箭头；静止/矛盾读数不画，绝不猜方向。
- * 箭头头部与连线同色（充=primary、放=warning、其余流动=success），
- * 这样"箭头指向"和"颜色语义"不会互相矛盾。
+ * 箭头头部与连线同色（充=primary、放=warning、其余流动=success）。
  */
-function arrowMarker(flow: BranchFlow): string | undefined {
+function arrowMarker(flow: BranchFlow, kind: NodeKind): string | undefined {
   if (flow.dir === 'none') return undefined
-  const b = battery.value
-  if (flow === b) {
-    if (b.cls === 'charging') return 'url(#pf-arrow-charge)'
-    if (b.cls === 'discharging') return 'url(#pf-arrow-discharge)'
+  if (kind === 'battery') {
+    return (flow as BatteryFlow).cls === 'charging' ? 'url(#rs-arrow-charge)' : 'url(#rs-arrow-discharge)'
   }
-  return 'url(#pf-arrow-flow)'
+  return 'url(#rs-arrow-flow)'
 }
 
-/** 窄屏：连接位箭头（上排 = 节点在逆变器上方；下排 = 节点在逆变器下方）。 */
-function topArrow(flow: BranchFlow): string {
-  if (flow.dir === 'in') return '↓'
-  if (flow.dir === 'out') return '↑'
-  return '·'
-}
-function bottomArrow(flow: BranchFlow): string {
-  if (flow.dir === 'out') return '↓'
-  if (flow.dir === 'in') return '↑'
-  return '·'
-}
-
-/**
- * 窄屏箭头色调：方向是本组件要传达的头号信息（用户报障点），
- * 所以有流动的箭头必须高对比 —— 不能用 placeholder 灰（实测 #a8abb2 on #fff = 2.3:1，
- * 12px 正文要求 4.5:1）；电池支路沿用充/放电语义色，其余流入支路用 success。
- */
-function arrowTone(flow: BranchFlow): string {
-  if (flow.dir === 'none') return 'is-idle'
-  const b = battery.value
-  if (flow === b) {
-    if (b.cls === 'charging') return 'is-charging'
-    if (b.cls === 'discharging') return 'is-discharging'
-  }
-  return 'is-flow'
-}
-
-/** 读屏器的方向摘要（窄屏两行箭头各自有标签，不能只念「↓ ↓」）。 */
-const topArrowLabel = computed(() =>
-  `上排连接方向：光伏${dirWord(pv.value)}，电网${gridLinkWord(grid.value)}`)
-const bottomArrowLabel = computed(() =>
-  `下排连接方向：负载${dirWord(load.value)}，电池${dirWord(battery.value)}`)
-function dirWord(flow: BranchFlow): string {
-  if (flow.dir === 'in') return '流入逆变器'
-  if (flow.dir === 'out') return '流出逆变器'
-  return '无流动'
-}
-
-/** 电网的读屏摘要：市电模式直接说流入；电池/待机等说已接入未使用。 */
-function gridLinkWord(flow: GridFlow): string {
-  if (!flow.connected) return '未接入'
-  if (flow.active) return '流入逆变器'
-  return `已接入，${flow.status}`
-}
-
-const svgAriaLabel = computed(() =>
-  `功率流向：光伏${dirWord(pv.value)}，电网${gridLinkWord(grid.value)}，`
-  + `负载${dirWord(load.value)}，电池${batteryLabel.value}（${dirWord(battery.value)}）`)
-
-/**
- * 物理闸门：把不可能的读数当作"没有数据"。
- *
- * 2026-10-19 实测：后端曾把 HBMS1 的 16 位二进制串当电池电压，写库 2087 条
- * 1e12 伏特。解析器根因已修，但历史脏数据可能仍是某些传感器的"最新值"，
- * 而功率流是整页最显眼的组件 —— 让它显示 1000000000000.0V 比显示"—"糟得多。
- */
+/** 物理闸门：把不可能的读数当作"没有数据"（历史脏数据 1e12V 不得上图）。 */
 function sane(v: number | undefined | null, min: number, max: number): number | null {
   if (v === undefined || v === null) return null
   const n = Number(v)
@@ -391,272 +493,506 @@ function fmtVolt(v: number | undefined | null): string {
   const n = sane(v, 0, 1000)
   return n === null ? '—' : `${n.toFixed(1)}V`
 }
+
+/** 视在功率（VA）—— 只在有合法读数时展示，避免给负载卡片编一个单位。 */
+function fmtApparent(v: number | undefined | null): string {
+  const n = sane(v, 0, 60000)
+  if (n === null) return ''
+  return n >= 1000 ? `${(n / 1000).toFixed(2)}kVA` : `${n.toFixed(0)}VA`
+}
+
+/** 「2.58kW」→ { num: '2.58', unit: 'kW' }：数值与单位分开排版，单位降一档字号。 */
+function splitUnit(text: string): { num: string; unit: string } {
+  const m = /^(-?[\d.,]+)(.*)$/.exec(text)
+  if (!m) return { num: text, unit: '' }
+  return { num: m[1], unit: m[2] }
+}
+
+function batteryChipTone(b: BatteryFlow): ChipTone {
+  if (b.cls === 'charging') return 'primary'
+  if (b.cls === 'discharging') return 'warning'
+  if (b.active && b.dir === 'none') return 'warning'
+  return 'neutral'
+}
+
+function gridChipTone(g: GridFlow): ChipTone {
+  if (g.status === '供电') return 'success'
+  if (g.status === '未接入') return 'muted'
+  return 'neutral'
+}
+
+function buildNode(
+  key: NodeKind,
+  label: string,
+  value: { num: string; unit: string },
+  sub: string,
+  flow: BranchFlow,
+  chip: string,
+  chipTone: ChipTone,
+  status?: string,
+): NodeView {
+  return {
+    key,
+    label,
+    valueNum: value.num,
+    valueUnit: value.unit,
+    sub,
+    chip,
+    chipTone,
+    x: POS[key].x,
+    y: POS[key].y,
+    icon: ICONS[key],
+    cls: flowCls(flow, key),
+    status,
+  }
+}
+
+const desktopNodes = computed<NodeView[]>(() => [
+  buildNode('pv', '光伏 PV', splitUnit(fmtPower(props.pvPower)), '直流输入',
+    pv.value, pv.value.active ? '工作中' : '空闲', pv.value.active ? 'success' : 'neutral'),
+  buildNode('grid', '电网', splitUnit(fmtVolt(props.gridVoltage)), '交流输入',
+    grid.value, grid.value.status, gridChipTone(grid.value), grid.value.status),
+  buildNode('load', '负载', splitUnit(fmtPower(props.loadPower)),
+    fmtApparent(props.apparentPower) ? `视在 ${fmtApparent(props.apparentPower)}` : '交流负载',
+    load.value, load.value.active ? '用电中' : '空闲', load.value.active ? 'success' : 'neutral'),
+  buildNode('battery', '电池', splitUnit(fmtVolt(props.batteryVoltage)), `剩余 ${capacityPct.value}%`,
+    battery.value, batteryLabel.value, batteryChipTone(battery.value)),
+])
+
+const mobileNodes = computed(() => ({
+  top: desktopNodes.value.filter((n) => n.key === 'pv' || n.key === 'grid'),
+  bottom: desktopNodes.value.filter((n) => n.key === 'load' || n.key === 'battery'),
+}))
+
+const desktopLinks = computed<LinkView[]>(() => [
+  { key: 'pv', d: linkPath('pv', pv.value.dir), marker: arrowMarker(pv.value, 'pv'), cls: linkCls(pv.value, 'pv'), text: pv.value.text },
+  { key: 'grid', d: linkPath('grid', grid.value.dir), marker: arrowMarker(grid.value, 'grid'), cls: linkCls(grid.value, 'grid'), text: grid.value.text },
+  { key: 'load', d: linkPath('load', load.value.dir), marker: arrowMarker(load.value, 'load'), cls: linkCls(load.value, 'load'), text: load.value.text },
+  { key: 'battery', d: linkPath('battery', battery.value.dir), marker: arrowMarker(battery.value, 'battery'), cls: linkCls(battery.value, 'battery'), text: battery.value.text },
+])
+
+/** 只有真正在流动的支路才叠脉冲；静止/矛盾不画（矛盾时 dir 为 none 但 active 为 true，也不动）。 */
+const PULSE_CLS = ['is-flow', 'is-charge', 'is-discharge']
+const desktopPulses = computed(() =>
+  desktopLinks.value.filter((l) => l.cls.some((c) => PULSE_CLS.includes(c))))
+
+/* ── 窄屏：竖向导线 + 方向箭头（全部由 flow 派生，不写死） ── */
+
+function wireArrow(flow: BranchFlow, side: 'top' | 'bottom'): 'down' | 'up' | 'none' {
+  if (flow.dir === 'none') return 'none'
+  // 上排节点在枢纽上方：流入 = 向下；下排节点在下方：流出 = 向下
+  if (side === 'top') return flow.dir === 'in' ? 'down' : 'up'
+  return flow.dir === 'out' ? 'down' : 'up'
+}
+
+function dirWord(flow: BranchFlow): string {
+  if (flow.dir === 'in') return '流入逆变器'
+  if (flow.dir === 'out') return '流出逆变器'
+  return '无流动'
+}
+
+/** 电网的读屏摘要：市电模式直接说流入；电池/待机等说已接入未使用。 */
+function gridLinkWord(flow: GridFlow): string {
+  if (!flow.connected) return '未接入'
+  if (flow.active) return '流入逆变器'
+  return `已接入，${flow.status}`
+}
+
+function wireLabel(flow: BranchFlow, side: 'top' | 'bottom', name: string): string {
+  if (flow.active && flow.dir === 'none') return `${name}：读数矛盾，不判定方向`
+  if (flow.dir === 'none') return `${name}：无流动`
+  const dir = side === 'top'
+    ? (flow.dir === 'in' ? '向下流入逆变器' : '向上流出逆变器')
+    : (flow.dir === 'out' ? '向下流出逆变器' : '向上流入逆变器')
+  return `${name}：${dir}`
+}
+
+const mobileWires = computed(() => ({
+  top: [
+    { key: 'pv', arrow: wireArrow(pv.value, 'top'), cls: linkCls(pv.value, 'pv'), label: wireLabel(pv.value, 'top', '光伏') },
+    // 电网的读屏文案要带上「接入 / 未使用 / 未接入」——「无流动」会丢掉"市电接着但没在供能"这个关键事实
+    { key: 'grid', arrow: wireArrow(grid.value, 'top'), cls: linkCls(grid.value, 'grid'), label: `电网：${gridLinkWord(grid.value)}` },
+  ],
+  bottom: [
+    { key: 'load', arrow: wireArrow(load.value, 'bottom'), cls: linkCls(load.value, 'load'), label: wireLabel(load.value, 'bottom', '负载') },
+    { key: 'battery', arrow: wireArrow(battery.value, 'bottom'), cls: linkCls(battery.value, 'battery'), label: wireLabel(battery.value, 'bottom', '电池') },
+  ],
+}))
+
+/** 读屏摘要（根节点 aria-label）：四条支路的方向一句话说清，不依赖颜色。 */
+const statusSummary = computed(() =>
+  `运行状态：光伏${dirWord(pv.value)}，电网${gridLinkWord(grid.value)}，`
+  + `负载${dirWord(load.value)}，电池${batteryLabel.value}（${dirWord(battery.value)}）`)
 </script>
 
 <style scoped>
-.power-flow-container {
+.rs-root {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 0;
   width: 100%;
-  /* 不再 overflow-x:auto —— 窄屏靠 viewBox 等比缩放，而不是让用户横向拖动找内容 */
-  overflow: hidden;
-}
-/*
-  2026-10-20 修（生产实测）：
-    旧规则 min-width:560px 让 390px 视口下的 SVG 保持 560px 宽，
-    结果是容器要横向滚动、右侧「负载/电池」被切在屏幕外，
-    且固定坐标的数值文本（225.6V / 51.6V·70%）压在节点圆上。
-  改为：
-    · 去掉 min-width，SVG 按 viewBox="0 0 640 260" 等比缩放到容器宽度；
-    · 窄屏用 aspect-ratio 保持比例，不再写死 height:260px（否则会竖向压扁变形）。
-*/
-.power-flow-svg {
-  width: 100%;
-  max-width: 640px;
-  height: auto;
-  aspect-ratio: 640 / 260;
   min-width: 0;
+  padding: 4px 0 2px;
+}
+
+/* ───────────── 桌面 SVG ───────────── */
+.rs-svg {
+  width: 100%;
+  max-width: 1000px;
+  height: auto;
   display: block;
+  min-width: 0;
+  font-family: inherit;
 }
 
-/*
-  窄屏可读性（2026-10-20 二次复审 N4）：
-  640 宽的 viewBox 等比缩到 300px 时 scale=0.469，.pf-label 12px 实显 **5.63px**、
-  .pf-value 13px 实显 **6.09px** —— 溢出治好了，但字也看不清了。
-  等比缩小在这里是错的解法：图表的意义就是读数。
-  改用「小屏换布局」：
-    · 允许横向滚动并给一个下限宽度（360px），保证 scale ≥ 0.56、正文 ≥ 6.7px，
-      再配合下面按比例放大 SVG 内字号（font-size 用 /0.56 后的值），实显回到 11~12px；
-    · 图例本就是 DOM 文本，不受 scale 影响，正常显示。
-  宁可让用户轻微横滑看功率流，也不给一张读不出数字的图。
-*/
-/*
-  窄屏（≤1100px）：**不再等比缩小整张图**，改为「保持 640 固有宽度 + 容器横向滚动」。
-  为什么阈值取 1100 而不是 560：实测 769px 时容器约 479px ⇒ scale=0.748 ⇒ 标签实显
-  8.98px 仍偏小；1024px 时容器 734px ⇒ 可 1:1 显示。1100 以下统一固定宽度最稳。
+.rs-node__card {
+  fill: var(--card-bg);
+  stroke: var(--el-border-color-lighter);
+  stroke-width: 1.5;
+  transition: stroke 0.2s ease;
+}
+.rs-node.is-active .rs-node__card { stroke: var(--el-border-color); }
 
-  演进史（三次都被实测打回，别再试第四次）：
-    v1  min-width:560px + overflow-x:auto —— 溢出治不了（容器被撑破，整页横滚）；
-    v2  去掉 min-width，纯 width:100% 等比缩放 —— 溢出治好了，但 390px 下
-        scale=300/640=0.469，.pf-label 12px 实显 **5.63px**、.pf-value 实显 6.09px，
-        读不出数字（复审 N4）；
-    v3  缩到 360px 并把 SVG 内字号放大到 19/21px —— 实显仍只有 6.75px，且
-        360 > 可用宽度时又产生溢出。
-  根因：只要 scale < 1，放大 SVG 内 font-size 就要按 1/scale 反算，而 scale 又随
-  容器宽度连续变化 ⇒ 没有一组静态字号能覆盖所有宽度。等比缩放这条路走不通。
+/* 强调条：活跃支路才亮，颜色由下方 data-branch 语义色接管 */
+.rs-node__bar { fill: transparent; transition: fill 0.2s ease; }
+.rs-node.is-active .rs-node__bar { fill: var(--rs-tone); }
 
-  定稿：固定 640px 固有尺寸（scale 恒为 1，字号 12/13px 是设计值，永远可读），
-  容器自己横向滚动。代价是要滑一下，收益是**每个数字都读得出来**。
-*/
-@media (max-width: 1100px) {
-  /* 769~1100px 仍用 SVG（卡片还有 700px+，640 固有宽放得下），只需要不溢出 */
-  .power-flow-container {
-    display: block;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    padding-bottom: 8px;
-  }
-  .power-flow-svg {
-    width: 640px;
-    max-width: none;
-    height: 260px;
-    margin: 0;
-    flex-shrink: 0;
-  }
-  .pf-legend { font-size: 11px; gap: 10px 14px; }
+.rs-node__icon-bg { fill: var(--rs-tone-soft); }
+.rs-node__icon { color: var(--rs-tone); }
+.rs-node__icon path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-/* ── 窄屏 DOM 版布局（≤768px）──
-   卡片内容宽实测 295~321px，两列各约 150px，图标+标签+数值三行竖排也不挤。
-   节点配色与 SVG 版共用同一套语义：primary=充电、warning=放电、success=工作。 */
-.pf-mobile {
+.rs-node__label {
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--el-text-color-primary);
+}
+.rs-node__value {
+  font-size: 24px;
+  font-weight: 600;
+  fill: var(--el-text-color-primary);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.2px;
+}
+.rs-node__unit {
+  font-size: 13px;
+  font-weight: 500;
+  fill: var(--el-text-color-secondary);
+  letter-spacing: 0;
+}
+.rs-node__sub {
+  font-size: 11.5px;
+  fill: var(--el-text-color-secondary);
+}
+.rs-node__chip {
+  font-size: 11px;
+  font-weight: 600;
+}
+.rs-node__chip.is-success { fill: var(--el-color-success); }
+.rs-node__chip.is-primary { fill: var(--el-color-primary); }
+.rs-node__chip.is-warning { fill: var(--el-color-warning); }
+.rs-node__chip.is-neutral { fill: var(--el-text-color-regular); }
+.rs-node__chip.is-muted { fill: var(--el-text-color-placeholder); }
+
+/* 支路语义色（亮/暗主题都由 token 自动切换） */
+.rs-node[data-branch='pv'] { --rs-tone: var(--el-color-warning); --rs-tone-soft: var(--el-color-warning-light-9); }
+.rs-node[data-branch='grid'] { --rs-tone: var(--el-color-primary); --rs-tone-soft: var(--el-color-primary-light-9); }
+.rs-node[data-branch='load'] { --rs-tone: var(--el-color-info); --rs-tone-soft: var(--el-color-info-light-9); }
+.rs-node[data-branch='battery'] { --rs-tone: var(--el-color-success); --rs-tone-soft: var(--el-color-success-light-9); }
+.rs-node[data-branch='battery'].is-discharging { --rs-tone: var(--el-color-warning); --rs-tone-soft: var(--el-color-warning-light-9); }
+.rs-node[data-branch='battery'].is-charging { --rs-tone: var(--el-color-primary); --rs-tone-soft: var(--el-color-primary-light-9); }
+.rs-node.is-idle .rs-node__value,
+.rs-node.is-off .rs-node__value { fill: var(--el-text-color-regular); }
+
+/* 枢纽 */
+.rs-hub__bg {
+  fill: var(--el-color-primary-light-9);
+  stroke: var(--el-color-primary-light-7);
+  stroke-width: 1.5;
+}
+.rs-hub__icon {
+  color: var(--el-color-primary);
+  fill: currentColor;
+  stroke: none;
+}
+.rs-hub__title {
+  font-size: 15px;
+  font-weight: 600;
+  fill: var(--el-text-color-primary);
+}
+.rs-hub__mode {
+  font-size: 12px;
+  fill: var(--el-text-color-regular);
+}
+
+/* 连线 */
+.rs-link {
+  fill: none;
+  stroke: var(--el-border-color);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.rs-link.is-flow { stroke: var(--el-color-success); }
+.rs-link.is-charge { stroke: var(--el-color-primary); }
+.rs-link.is-discharge { stroke: var(--el-color-warning); }
+.rs-link.is-idle { stroke: var(--el-text-color-secondary); stroke-dasharray: 3 5; opacity: 0.85; }
+.rs-link.is-off { stroke: var(--el-border-color); stroke-dasharray: 2 6; opacity: 0.6; }
+.rs-link.is-conflict { stroke: var(--el-color-warning); stroke-dasharray: 4 4; }
+
+.rs-marker--flow { fill: var(--el-color-success); }
+.rs-marker--charge { fill: var(--el-color-primary); }
+.rs-marker--discharge { fill: var(--el-color-warning); }
+
+/* 能量脉冲：用卡片底色在实线上「切」出一段流动的缺口 —— 亮暗主题都成立 */
+.rs-pulse {
+  fill: none;
+  stroke: var(--card-bg);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 5 100;
+  animation: rs-pulse 1.8s linear infinite;
+}
+@keyframes rs-pulse {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -105; }
+}
+
+/* ───────────── 图例 ───────────── */
+.rs-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 14px;
+  margin-top: 14px;
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  line-height: 18px;
+}
+.rs-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.rs-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.rs-dot.is-on { background: var(--el-color-success); }
+.rs-dot.is-idle { border: 1.5px solid var(--el-text-color-secondary); }
+.rs-swatch {
+  width: 16px;
+  height: 0;
+  flex: none;
+}
+.rs-swatch.is-flow { border-top: 2px solid var(--el-color-success); }
+.rs-swatch.is-idle {
+  height: 2px;
+  border: 0;
+  background: repeating-linear-gradient(90deg, var(--el-text-color-secondary) 0 3px, transparent 3px 6px);
+}
+/* 复核实测：placeholder #a8abb2 on #fff = 2.3:1（12px 正文要求 4.5:1）。
+   说明行是有效信息，不允许低对比，故用 regular。 */
+.rs-legend-note { color: var(--el-text-color-regular); }
+/* 「已接入未使用/待机/不可判定」是中性事实，不是警告；用 regular 文字 + 灰边。 */
+.rs-legend-note.is-idle {
+  color: var(--el-text-color-regular);
+  border-left: 2px solid var(--el-border-color);
+  padding-left: 8px;
+}
+
+/* ───────────── 窄屏 DOM 版（≤768px）─────────────
+   卡片内容宽实测 295~321px，两列各约 150px：图标 + 标签一行、主值一行、状态 chip 一行，
+   全部是真实 DOM 文本（18px 主值 / 12px 标签 / 11px chip），零横向滚动。 */
+.rs-mobile {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 2px;
+  gap: 6px;
   width: 100%;
 }
-.pfm-row {
+.rsm-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
-.pfm-node {
-  position: relative;
+.rsm-node {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 2px;
+  gap: 6px;
   min-width: 0;
-  padding: 10px 8px;
+  padding: 10px 10px 10px 12px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: var(--radius-md);
-  background: var(--el-fill-color-lighter);
-  text-align: center;
+  border-radius: 10px;
+  background: var(--card-bg);
 }
-.pfm-node.on {
-  border-color: var(--el-color-success-light-5);
-  background: var(--el-color-success-light-9);
+.rsm-node.is-active { border-color: var(--el-border-color); }
+.rsm-node__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
-.pfm-node.charging {
-  border-color: var(--el-color-primary-light-5);
-  background: var(--el-color-primary-light-9);
+.rsm-node__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: 6px;
+  background: var(--rs-tone-soft);
+  color: var(--rs-tone);
 }
-.pfm-node.discharging {
-  border-color: var(--el-color-warning-light-5);
-  background: var(--el-color-warning-light-9);
+.rsm-node__icon path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.pfm-icon { font-size: 20px; line-height: 1.2; }
-.pfm-label {
+.rsm-node__label {
   font-size: 12px;
-  /* 复核实测：secondary #909399 on success-light-9 #e8f2eb = 2.7:1，12px 正文需 ≥4.5:1 */
   color: var(--el-text-color-regular);
   /* 中文不逐字竖排；放不下就换行，不截断 */
   word-break: keep-all;
   overflow-wrap: anywhere;
 }
-.pfm-value {
-  font-size: 15px;
+.rsm-node__value {
+  font-size: 18px;
   font-weight: 600;
+  line-height: 1.2;
   color: var(--el-text-color-primary);
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-/*
-  电网状态徽标：绝对定位在节点右上角，不改变节点高度，避免与 PV 行错位。
-  「未使用 / 供电 / 未接入 / 待机 / 不可判定」是节点级结论，比图例更靠近用户视线。
-*/
-.pfm-status {
-  position: absolute;
-  top: 6px;
-  right: 8px;
-  font-size: 10px;
-  line-height: 1;
-  font-weight: 600;
+.rsm-node.is-idle .rsm-node__value,
+.rsm-node.is-off .rsm-node__value { color: var(--el-text-color-regular); }
+.rsm-node__unit {
+  font-size: 11px;
+  font-weight: 500;
   color: var(--el-text-color-secondary);
-  pointer-events: none;
+  margin-left: 2px;
 }
-.pfm-status.is-active { color: var(--el-color-success-dark-2); }
-.pfm-status.is-idle { color: var(--el-text-color-regular); }
-.pfm-status.is-off { color: var(--el-text-color-secondary); }
-/*
-  连接位箭头：**每列一个**（2026-10-23）。改前是整行一个写死的「↓」，
-  电池放电时也显示向下 —— 正是用户报障的「方向指向电池」的窄屏版本。
-  现在列宽与上面的节点对齐，方向由该支路真实流向决定（↑/↓/·）。
-*/
-.pfm-arrow-row {
+.rsm-node__chip {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
+}
+.rsm-node__chip.is-success { background: var(--el-color-success-light-9); color: var(--el-color-success); }
+.rsm-node__chip.is-primary { background: var(--el-color-primary-light-9); color: var(--el-color-primary); }
+.rsm-node__chip.is-warning { background: var(--el-color-warning-light-9); color: var(--el-color-warning); }
+.rsm-node__chip.is-muted { background: var(--el-fill-color-lighter); color: var(--el-text-color-placeholder); }
+
+/* 连接位：每列一条竖向导线 + 一个方向箭头（方向由 data-arrow 决定，不写死） */
+.rsm-wires {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
-/*
-  箭头是本组件要传达的头号信息（用户报障「方向不对」），因此：
-  · 18px / 700（改前 14px / 400 + placeholder 灰 2.3:1，方向几乎看不出来）；
-  · 有流动的箭头用语义色，实测对比度 flow 3.45:1 / charging 4.20:1 / discharging 3.35:1；
-  · 「无流动」用 secondary 灰（3.9:1），而不是 placeholder（2.3:1）。
-
-  ⚠ 判据用 WCAG 1.4.11「非文本对比度 ≥3:1」，不是 1.4.3 的 4.5:1：
-  这些 ↑/↓ 是**图形指示符**（方向本身另有「放电 6.0A」文字与节点配色承担），
-  按图形对象取 3:1。暗色主题下语义色自动反向（success-dark-2 在 #141414 上 5.35:1），无需另写规则。
-*/
-.pfm-arrow {
-  text-align: center;
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1;
+.rsm-wire {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  height: 22px;
   color: var(--el-text-color-secondary);
 }
-.pfm-arrow.is-flow { color: var(--el-color-success-dark-2); }
-.pfm-arrow.is-charging { color: var(--el-color-primary-dark-2); }
-.pfm-arrow.is-discharging { color: var(--el-color-warning-dark-2); }
-.pfm-arrow.is-idle { color: var(--el-text-color-secondary); }
-.pfm-hub {
+.rsm-wire__track {
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: currentColor;
+  background-size: 2px 10px;
+}
+.rsm-wire.is-idle .rsm-wire__track,
+.rsm-wire.is-off .rsm-wire__track {
+  background: repeating-linear-gradient(180deg, currentColor 0 4px, transparent 4px 8px);
+}
+.rsm-wire.is-conflict .rsm-wire__track {
+  background: repeating-linear-gradient(180deg, currentColor 0 3px, transparent 3px 6px);
+}
+.rsm-wire.is-flow .rsm-wire__track,
+.rsm-wire.is-charge .rsm-wire__track,
+.rsm-wire.is-discharge .rsm-wire__track {
+  background-image: repeating-linear-gradient(180deg, transparent 0 5px, var(--card-bg) 5px 8px);
+  animation: rsm-flow 1.1s linear infinite;
+}
+.rsm-wire.is-flow { color: var(--el-color-success); }
+.rsm-wire.is-charge { color: var(--el-color-primary); }
+.rsm-wire.is-discharge { color: var(--el-color-warning); }
+.rsm-wire.is-conflict { color: var(--el-color-warning); }
+.rsm-wire.is-off { color: var(--el-border-color); }
+@keyframes rsm-flow {
+  from { background-position-y: 0; }
+  to { background-position-y: 10px; }
+}
+.rsm-wire__head {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-top: 2px solid currentColor;
+  border-right: 2px solid currentColor;
+}
+.rsm-wire[data-arrow='down'] .rsm-wire__head { bottom: -1px; transform: rotate(135deg); }
+.rsm-wire[data-arrow='up'] .rsm-wire__head { top: -1px; transform: rotate(-45deg); }
+.rsm-wire[data-arrow='none'] .rsm-wire__head { display: none; }
+
+/* 枢纽条 */
+.rsm-hub {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 10px 8px;
-  border: 1px solid var(--el-color-success-light-5);
-  border-radius: var(--radius-md);
-  background: var(--el-color-success-light-9);
+  padding: 9px 12px;
+  border: 1px solid var(--el-color-primary-light-7);
+  border-radius: 10px;
+  background: var(--el-color-primary-light-9);
+  min-width: 0;
 }
-.pfm-hub-icon { font-size: 20px; }
-.pfm-hub-label {
+.rsm-hub__icon {
+  display: inline-flex;
+  color: var(--el-color-primary);
+  flex: none;
+}
+.rsm-hub__icon svg { fill: currentColor; }
+.rsm-hub__title {
   font-size: 13px;
   font-weight: 600;
   color: var(--el-text-color-primary);
+  white-space: nowrap;
 }
-.pfm-hub-value {
+.rsm-hub__mode {
   font-size: 12px;
-  /* 同一成功色底上的灰副文本：改 regular（5.7:1） */
   color: var(--el-text-color-regular);
   word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
-.pf-node circle {
-  fill: var(--el-fill-color-light);
-  stroke: var(--el-border-color);
-  stroke-width: 2;
-  transition: all 0.3s;
+/* 动效降级：能量脉冲/流动虚线是纯装饰，停掉不影响任何方向语义 */
+@media (prefers-reduced-motion: reduce) {
+  .rs-pulse { display: none; }
+  .rsm-wire.is-flow .rsm-wire__track,
+  .rsm-wire.is-charge .rsm-wire__track,
+  .rsm-wire.is-discharge .rsm-wire__track { animation: none; }
 }
-.pf-node circle.on { fill: var(--el-color-success-light-7); stroke: var(--el-color-success); }
-.pf-node circle.charging { fill: var(--el-color-primary-light-7); stroke: var(--el-color-primary); }
-.pf-node circle.discharging { fill: var(--el-color-warning-light-7); stroke: var(--el-color-warning); }
-.pf-icon { font-size: 22px; }
-.pf-label { font-size: 12px; fill: var(--el-text-color-secondary); }
-.pf-value { font-size: 13px; font-weight: 600; fill: var(--el-text-color-primary); }
-/* 电网状态跟在「电网」标签后（不是 PV 数值下方），颜色承载供电/未使用/未接入。 */
-.pf-label-status { font-size: 11px; font-weight: 600; fill: var(--el-text-color-secondary); }
-.pf-label-status.is-active { fill: var(--el-color-success-dark-2); }
-.pf-label-status.is-idle { fill: var(--el-text-color-regular); }
-.pf-label-status.is-off { fill: var(--el-text-color-secondary); }
 
-.pf-link {
-  fill: none;
-  stroke: var(--el-border-color);
-  stroke-width: 2;
-  stroke-dasharray: 5 5;
-  transition: stroke 0.3s;
-}
-.pf-link.on { stroke: var(--el-color-success); stroke-dasharray: none; }
-.pf-link.charging { stroke: var(--el-color-primary); stroke-dasharray: none; }
-.pf-link.discharging { stroke: var(--el-color-warning); stroke-dasharray: none; }
-/* 电网非供电态：已接入未使用=灰虚线；未接入=更淡的点线。 */
-.pf-link.is-idle { stroke: var(--el-text-color-secondary); stroke-dasharray: 3 5; opacity: 0.9; }
-.pf-link.is-off { stroke: var(--el-border-color-lighter); stroke-dasharray: 2 6; opacity: 0.5; }
-.marker-fill { fill: var(--el-text-color-secondary); }
-/* 箭头头部与连线同色：方向是本组件的头号信息，不能让箭头成为最弱的一环 */
-.marker-fill-flow { fill: var(--el-color-success); }
-.marker-fill-charging { fill: var(--el-color-primary); }
-.marker-fill-discharging { fill: var(--el-color-warning); }
-
-.pf-legend {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  flex-wrap: wrap;
-  justify-content: center;
-}
-.pf-legend .dot {
-  display: inline-block;
-  width: 8px; height: 8px;
-  border-radius: 50%;
-  margin-right: 4px;
-}
-.pf-legend .dot.on { background: var(--el-color-success); }
-.pf-legend .dot.idle { background: var(--el-border-color); }
-/* 复核实测：placeholder #a8abb2 on #fff = 2.3:1（12px 正文要求 4.5:1）。
-   这行是「箭头方向 = 能量流向；数据来自各传感器最新值」的解释性文字，属有效信息，不允许低对比。 */
-.pf-legend-note { color: var(--el-text-color-regular); }
-/* 「已接入未使用/待机/不可判定」是中性事实，不是警告；用 regular 文字 + 灰边。 */
-.pf-legend-note.is-idle {
-  color: var(--el-text-color-regular);
-  border-left: 2px solid var(--el-border-color);
-  padding-left: 6px;
+/* 窄屏以上、1000px 以下：SVG 按容器等比缩放（卡片仍有 700px+，24px 主值实显 ≥18px） */
+@media (max-width: 1000px) {
+  .rs-legend { margin-top: 10px; gap: 4px 10px; }
 }
 </style>

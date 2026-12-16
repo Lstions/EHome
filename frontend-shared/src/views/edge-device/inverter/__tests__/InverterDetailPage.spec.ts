@@ -307,7 +307,7 @@ describe('InverterDetailPage', () => {
 
     const flow = wrapper.findComponent(InverterPowerFlow)
     expect(flow.props('batteryBmsCurrent')).toBeCloseTo(-1.96, 2)
-    expect(flow.find('.pf-node.battery .pf-label').text()).toBe('放电 2.0A · BMS')
+    expect(flow.find('[data-branch="battery"] .rs-node__chip').text()).toBe('放电 2.0A · BMS')
 
     const cards = wrapper.findAllComponents(MetricStatCard)
     expect(cards[1].props('direction'), '卡片与流向图必须同源').toBe('discharge')
@@ -352,9 +352,12 @@ describe('InverterDetailPage', () => {
     for (const marker of ['RealtimeDataList', 'realtimeDataItems', 'clearRealtimeData', '实时数据流']) {
       expect(inverterDetailCode, '已删除标识复活：' + marker).not.toContain(marker)
     }
-    for (const title of ['功率流向', '状态与告警', 'MPPT通道', '温度与风扇', '发电量统计']) {
+    for (const title of ['运行状态', '状态与告警', 'MPPT通道', '温度与风扇', '发电量统计']) {
       expect(inverterDetailCode, '缺少保留区块：' + title).toContain(title)
     }
+    // 2026-12-16 用户要求：该区块由「功率流向」更名为「运行状态」（只改这一处标题）。
+    expect(inverterDetailCode).toContain('<h3>运行状态</h3>')
+    expect(inverterDetailCode).not.toContain('<h3>功率流向</h3>')
   })
 
   it('wires header events to router and composable actions, and loads data on mount', async () => {

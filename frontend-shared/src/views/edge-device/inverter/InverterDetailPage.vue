@@ -77,7 +77,7 @@
 
       <!-- Power flow diagram -->
       <section class="dp-card overview-card">
-        <div class="dp-section-head"><div><h3>功率流向</h3></div></div>
+        <div class="dp-section-head"><div><h3>运行状态</h3></div></div>
         <div class="overview-card-body">
           <InverterPowerFlow
             :pv-power="totalPvPower"
