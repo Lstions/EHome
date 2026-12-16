@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BMS · 统一设备页设计稿</title>
+<link rel="stylesheet" href="design.css">
+<style>
+.bms-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.bms-grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.block{margin-bottom:14px}
+.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.metric-card{padding:14px 16px;display:flex;align-items:center;gap:12px;min-width:0}
+.metric-icon{width:36px;height:36px;border-radius:9px;background:var(--primary-soft);color:var(--primary);display:grid;place-items:center;font-size:15px;font-weight:700;flex:none}
+.metric-icon.success{background:var(--success-bg);color:var(--success)}
+.metric-label{font-size:12px;color:var(--text-3)}
+.metric-value{font-size:20px;font-weight:600;line-height:28px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.metric-unit{font-size:12px;font-weight:400;color:var(--text-3);margin-left:3px}
+.metric-sub{font-size:11px;color:var(--text-3);margin-top:2px}
+.progress{height:4px;border-radius:2px;background:#e9eef7;margin-top:6px;overflow:hidden}
+.progress>i{display:block;height:100%;background:var(--success);border-radius:2px}
+.forecast{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 18px 14px;flex-wrap:wrap}
+.forecast-main{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.forecast-label{font-size:12px;color:var(--text-3)}
+.forecast-value{font-size:22px;font-weight:600;line-height:30px}
+.forecast-target{font-size:12px;color:var(--text-3)}
+.mos-row{display:flex;align-items:center;gap:12px;padding:12px 18px;border-top:1px solid var(--line-2);flex-wrap:wrap}
+.mos-icon{width:32px;height:32px;border-radius:8px;background:var(--success-bg);color:var(--success);display:grid;place-items:center;flex:none;font-size:15px}
+.mos-main{flex:1;min-width:170px}
+.mos-name{font-size:13px;font-weight:600;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.mos-desc{font-size:12px;color:var(--text-3);margin-top:2px}
+.mono-badge{font-family:ui-monospace,monospace;font-size:11px;color:var(--text-3);white-space:nowrap}
+.card-note{margin:0 18px 10px;font-size:12px;color:var(--text-3);line-height:18px}
+.card-footnote{margin:0;padding:0 18px 14px;font-size:11px;color:var(--text-3);line-height:17px}
+.protect-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:0 18px 16px}
+.protect-item{display:flex;align-items:center;gap:6px;padding:7px 8px;border:1px solid var(--line-2);border-radius:7px;font-size:12px;background:var(--soft)}
+.protect-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.protect-bit{font-size:10px;color:var(--text-4)}
+.total-ok{display:flex;align-items:center;gap:8px;margin:0 18px 12px;padding:9px 11px;border-radius:7px;background:var(--success-bg);color:var(--success);font-size:12px}
+.history-bars{display:flex;align-items:flex-end;gap:6px;height:44px;padding:0 18px 10px}
+.history-bars i{flex:1;background:#cfe1ff;border-radius:3px 3px 0 0;display:block}
+.history-bars i.on{background:#f0c36b}
+.cells{display:flex;align-items:flex-end;gap:4px;height:120px;padding:14px 18px 0}
+.cell{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:3px;min-width:0;height:100%}
+.cell i{display:block;width:100%;max-width:22px;border-radius:3px 3px 0 0;background:#9fd6b3}
+.cell span{font-size:9px;color:var(--text-4);white-space:nowrap}
+.legend{display:flex;gap:14px;flex-wrap:wrap;padding:10px 18px 14px;font-size:11px;color:var(--text-3);align-items:center}
+.swatch{display:inline-block;width:9px;height:9px;border-radius:2px;background:#9fd6b3;margin-right:4px;vertical-align:middle}
+.swatch.warn{background:#f0c36b}
+.swatch.bad{background:#e58b8b}
+.temp-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:0 18px 14px}
+.temp-item{display:flex;align-items:center;gap:6px;padding:9px 10px;background:var(--soft);border-radius:7px;font-size:12px;min-width:0}
+.temp-item b{margin-left:auto;font-size:15px;font-weight:600;color:var(--success);white-space:nowrap}
+.temp-item small{font-size:10px;color:var(--text-3)}
+.range-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:14px;flex-wrap:wrap}
+.range-seg{display:inline-flex;gap:2px;background:#f2f4f7;border-radius:8px;padding:3px}
+.range-btn{height:28px;padding:0 11px;border:0;background:transparent;border-radius:6px;color:var(--text-2);font-size:12px;white-space:nowrap}
+.range-btn.active{background:#fff;color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(16,24,40,.12)}
+.trend-host{padding:0 18px 14px}
+.trend-svg{width:100%;height:120px;display:block}
+.freq-row{display:flex;align-items:center;gap:12px;padding:10px 18px;border-top:1px solid var(--line-2);flex-wrap:wrap;font-size:12px}
+.freq-name{font-weight:600;min-width:130px}
+.freq-desc{color:var(--text-3);flex:1;min-width:180px}
+.freq-input{display:flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:6px;height:28px;padding:0 6px;font-size:12px;background:#fff}
+.freq-input input{width:54px;border:0;outline:0;text-align:right;font-size:12px}
+.op-groups{display:flex;flex-direction:column;gap:8px;padding:0 14px 14px}
+.op-group{border:1px solid var(--line-2);border-radius:8px;overflow:hidden}
+.op-group-head{display:flex;align-items:center;gap:8px;width:100%;min-height:42px;padding:7px 10px;border:0;background:var(--soft);text-align:left;font-size:12px;flex-wrap:wrap}
+.op-caret{color:var(--text-3);display:inline-block;transition:transform .15s}
+.op-caret.open{transform:rotate(90deg)}
+.op-group-name{font-weight:600}
+.op-group-count{color:var(--text-3);font-size:11px}
+.op-group-hint{margin-left:auto;color:var(--text-3);font-size:11px}
+.op-list{display:none;flex-direction:column}
+.op-list.open{display:flex}
+.op-item{display:flex;align-items:center;gap:10px;padding:9px 10px;border-top:1px solid var(--line-2);font-size:12px;flex-wrap:wrap}
+.op-info{flex:1;min-width:180px}
+.op-name{font-weight:500}
+.op-desc{color:var(--text-3);font-size:11px;margin-top:2px;line-height:16px}
+.op-actions{display:flex;gap:6px;align-items:center;flex-shrink:0}
+.hist-list{display:flex;flex-direction:column;gap:8px;padding:0 14px 14px;max-height:360px;overflow-y:auto}
+.hist-card-item{padding:9px 10px;background:var(--soft);border-radius:7px;font-size:12px}
+.hist-top{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.hist-type{font-weight:600}
+.hist-content{color:var(--text-2);margin-top:3px;line-height:17px}
+.hist-time{color:var(--text-4);font-size:11px;margin-top:3px}
+.param-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 24px}
+.bms-input{height:32px;border:1px solid var(--line);border-radius:7px;padding:0 8px;width:120px;text-align:right;font-size:13px;background:#fff}
+.bms-input:focus{outline:0;border-color:var(--primary);box-shadow:0 0 0 2px rgba(31,90,216,.1)}
+.param-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line-2);font-size:12px;color:var(--text-3)}
+.field-row .field-control{gap:6px}
+.field-row .bms-unit{font-size:12px;color:var(--text-3);min-width:24px;text-align:left}
+.small-note{padding:0 18px 14px;font-size:11px;color:var(--text-3);line-height:17px}
+@media (max-width: 860px){
+  .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .bms-grid,.bms-grid.three{grid-template-columns:1fr}
+  .protect-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .temp-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .param-grid{grid-template-columns:1fr}
+  .bms-input{width:100px}
+  .mos-row{padding:12px 14px}
+  .card-note,.card-footnote,.legend,.total-ok{margin-left:0;margin-right:0;padding-left:14px;padding-right:14px}
+}
+</style>
+</head>
+<body>
+<header class="appbar">
+  <div class="logo">E</div>
+  <div class="brand">EHome</div>
+  <div class="crumb"><span>边缘设备</span><span class="sep">/</span><span>电池 BMS</span><span class="sep">/</span><b>运行总览</b></div>
+  <div class="device-switch"><a class="device-link active" href="bms.html">电池 BMS</a><a class="device-link" href="index.html">逆变器</a></div>
+  <div class="right"><span class="demo-pill">设计稿 · 演示数据</span></div>
+</header>
+<main class="page">
+  <div class="device-header">
+    <div>
+      <div class="title-row">
+        <button class="back-btn" title="返回" aria-label="返回">←</button>
+        <h1>储能电池</h1>
+        <span class="tag tag-ok"><i></i>在线</span>
+        <span class="tag tag-info">嘉佰达 BMS</span>
+      </div>
+      <div class="sub"><span>节点 F0F5BD02DD84</span><span>·</span><span>通道 UART2</span><span>·</span><span>设备 #22</span><span>·</span><span>节点固件 1.2.0</span><span>·</span><span>轮询已启用 4 条</span></div>
+    </div>
+    <div class="header-actions">
+      <button class="btn" id="syncHa">同步到 HA</button>
+      <button class="btn" id="bmsRefresh">刷新</button>
+      <button class="btn">编辑设备</button>
+      <button class="btn danger">删除</button>
+    </div>
+  </div>
+  <div class="tabs card" role="tablist" aria-label="BMS 页面">
+    <button class="tab active" data-tab="overview" role="tab" aria-selected="true">运行总览</button>
+    <button class="tab" data-tab="settings" role="tab" aria-selected="false">参数设置</button>
+  </div>
+  <section id="overviewPane" class="pane active">
+    <div class="metric-grid">
+      <div class="card metric-card"><span class="metric-icon success">◔</span><div><div class="metric-label">SOC 剩余电量</div><div class="metric-value">71.2<span class="metric-unit">%</span></div><div class="metric-sub">健康区间 20% – 90%</div><div class="progress"><i style="width:71.2%"></i></div></div></div>
+      <div class="card metric-card"><span class="metric-icon">▤</span><div><div class="metric-label">剩余容量</div><div class="metric-value">142.4<span class="metric-unit">Ah</span></div><div class="metric-sub">额定容量 200.0 Ah</div></div></div>
+      <div class="card metric-card"><span class="metric-icon">V</span><div><div class="metric-label">总电压</div><div class="metric-value">52.10<span class="metric-unit">V</span></div><div class="metric-sub">16 串 · 平均 3.256 V</div></div></div>
+      <div class="card metric-card"><span class="metric-icon">A</span><div><div class="metric-label">电流</div><div class="metric-value">+12.40<span class="metric-unit">A</span></div><div class="metric-sub">充电中（电流为正）</div></div></div>
+    </div>
+    <div class="card block">
+      <div class="section-head"><div><h3>电量预测</h3><div class="section-desc">按最近负载外推 · 每分钟更新</div></div><span class="tag tag-ok">置信度较高</span></div>
+      <div class="forecast"><div class="forecast-main"><span class="forecast-label">还能用多久</span><span class="forecast-value">约 6 小时 40 分</span><span class="forecast-target">约 23:15 达到 20% 目标</span></div><span class="snap-meta">波动区间 5.8 – 7.4 小时</span></div>
+    </div>
+    <div class="bms-grid">
+      <div class="card">
+        <div class="section-head"><div><h3>MOS 直控</h3><div class="section-desc">像电灯开关一样直接操作</div></div><span class="mono-badge">fet_status = 0x03</span></div>
+        <p class="card-note">充电 / 放电回路通断的软件策略。开关即时下发，切换前弹一次极简确认；后端回读 fet_status 校验，不一致即判失败并常驻原因。</p>
+        <div class="mos-row"><span class="mos-icon">⏻</span><div class="mos-main"><div class="mos-name">充电 MOS <span class="tag tag-ok">导通</span></div><div class="mos-desc">允许充电 · fet_status bit0 = 1</div></div><label class="switch"><input type="checkbox" data-mos="charge" checked><span class="switch-track"></span></label></div>
+        <div class="mos-row"><span class="mos-icon">⏻</span><div class="mos-main"><div class="mos-name">放电 MOS <span class="tag tag-ok">导通</span></div><div class="mos-desc">允许放电 · fet_status bit1 = 1</div></div><label class="switch"><input type="checkbox" data-mos="discharge" checked><span class="switch-track"></span></label></div>
+        <p class="card-footnote">关断是正常工况而非故障，使用中性色；只有保护已触发才显示告警色。</p>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h3>保护状态</h3></div><span class="tag tag-ok">全部正常</span><span class="mono-badge">protection_status = 0x000</span></div>
+        <div class="total-ok"><span>✓</span><span>12 项保护均未触发（bit0 – bit11 全 0）</span></div>
+        <div class="protect-grid" id="protectGrid"></div>
+      </div>
+    </div>
+    <div class="card block">
+      <div class="section-head"><div><h3>保护触发历史</h3><div class="section-desc">按天统计 · 0→1 跃变口径 · 可切 7/30/90 天</div></div><span class="section-chip">近 30 天 6 次</span></div>
+      <div class="history-bars"><i style="height:18%"></i><i style="height:30%"></i><i></i><i style="height:22%"></i><i></i><i></i><i style="height:46%" class="on"></i><i></i><i style="height:12%"></i><i></i><i style="height:38%" class="on"></i><i></i><i style="height:16%"></i><i></i><i></i><i style="height:24%"></i><i style="height:12%"></i><i></i><i style="height:20%"></i><i></i><i style="height:10%"></i><i></i><i></i><i></i><i style="height:28%" class="on"></i><i></i><i style="height:14%"></i><i></i><i></i><i></i></div>
+      <div class="card-footnote">最近一次：10-28 充电过流（已恢复）</div>
+    </div>
+    <div class="card block">
+      <div class="section-head"><div><h3>电芯电压分布</h3><div class="section-desc">16 串 · 单位 V</div></div><span class="snap-meta">最高 #12 3.281V · 最低 #3 3.249V · 压差 0.032V</span></div>
+      <div class="cells" id="cellBars"></div>
+      <div class="legend"><span><i class="swatch"></i>正常</span><span><i class="swatch warn"></i>偏高 &gt; 3.600V</span><span><i class="swatch bad"></i>偏低 &lt; 3.000V</span><span style="margin-left:auto">参考线 3.000V / 3.600V</span></div>
+      <p class="card-footnote">点击柱体可查看精确值。</p>
+    </div>
+    <div class="card block">
+      <div class="section-head"><div><h3>温度探头</h3><div class="section-desc">4 路探头 · 阈值 &gt;45℃ 偏高 · &gt;60℃ 过高</div></div></div>
+      <div class="temp-grid"><div class="temp-item"><span>探头1</span><b>29.1 ℃</b><small>正常</small></div><div class="temp-item"><span>探头2</span><b>30.2 ℃</b><small>正常</small></div><div class="temp-item"><span>探头3</span><b>28.7 ℃</b><small>正常</small></div><div class="temp-item"><span>环境</span><b>25.4 ℃</b><small>正常</small></div></div>
+    </div>
+    <div class="card range-bar"><span class="snap-meta">时间窗</span><div class="range-seg"><button class="range-btn">1 小时</button><button class="range-btn">6 小时</button><button class="range-btn active">24 小时</button><button class="range-btn">7 天</button><button class="range-btn">自定义</button></div><span class="snap-meta">温度 · SOC · 历史趋势共用</span></div>
+    <div class="bms-grid three">
+      <div class="card"><div class="section-head"><div><h3>温度趋势</h3><div class="section-desc">3 路探头 · 45℃ 告警线</div></div></div><div class="trend-host"><svg class="trend-svg" viewBox="0 0 300 120" preserveAspectRatio="none"><path d="M0 96 H300" stroke="#f0c36b" stroke-dasharray="4 4" stroke-width="1"></path><path d="M0 92 C30 86 45 80 70 82 S110 72 140 76 S190 66 220 70 S270 62 300 64" fill="none" stroke="#147a3a" stroke-width="2"></path><path d="M0 104 C40 98 60 102 90 94 S140 90 170 92 S220 84 250 88 S280 82 300 84" fill="none" stroke="#1f5ad8" stroke-width="2"></path><path d="M0 110 C40 106 70 108 100 104 S150 102 180 104 S240 98 300 100" fill="none" stroke="#9a5b06" stroke-width="2"></path></svg></div></div>
+      <div class="card"><div class="section-head"><div><h3>SOC 与电流</h3><div class="section-desc">双线 · 量级分轴</div></div></div><div class="trend-host"><svg class="trend-svg" viewBox="0 0 300 120" preserveAspectRatio="none"><path d="M0 52 C40 48 60 44 90 40 S150 34 180 30 S250 26 300 22" fill="none" stroke="#147a3a" stroke-width="2"></path><path d="M0 70 C30 74 50 62 80 66 S130 84 160 78 S210 72 240 80 S280 76 300 72" fill="none" stroke="#1f5ad8" stroke-width="2"></path></svg></div></div>
+      <div class="card"><div class="section-head"><div><h3>历史趋势</h3><div class="section-desc">电芯电压历史 · 运行趋势</div></div></div><div class="trend-host"><svg class="trend-svg" viewBox="0 0 300 120" preserveAspectRatio="none"><path d="M0 32 H300" stroke="#d9dee7" stroke-width="1"></path><path d="M0 88 C40 84 60 86 90 82 S140 78 170 82 S230 76 260 80 S290 78 300 80" fill="none" stroke="#147a3a" stroke-width="2"></path><path d="M0 98 C40 96 60 94 90 96 S140 92 170 94 S230 90 300 92" fill="none" stroke="#9a5b06" stroke-width="2"></path></svg></div></div>
+    </div>
+    <div class="card block">
+      <div class="section-head"><div><h3>轮询指令配置</h3><div class="section-desc">每条指令可单独设间隔，0 = 禁用</div></div><span class="section-chip">已启用 4 条</span></div>
+      <div class="freq-row"><span class="freq-name">读取基本信息</span><span class="freq-desc">SOC、总电压、电流、MOS 与保护状态</span><span class="freq-input"><input type="number" value="1"><span>s</span></span></div>
+      <div class="freq-row"><span class="freq-name">读取单体电压</span><span class="freq-desc">16 串电芯电压</span><span class="freq-input"><input type="number" value="5"><span>s</span></span></div>
+      <div class="freq-row"><span class="freq-name">读取温度</span><span class="freq-desc">4 路温度探头</span><span class="freq-input"><input type="number" value="10"><span>s</span></span></div>
+      <div class="freq-row"><span class="freq-name">读取保护次数</span><span class="freq-desc">保护触发计数</span><span class="freq-input"><input type="number" value="60"><span>s</span></span></div>
+    </div>
+    <div class="bms-grid">
+      <div class="card">
+        <div class="section-head"><div><h3>受控操作</h3><div class="section-desc">非参数类操作 · 按用途分组，默认收起；参数与标定已移至「参数设置」页签</div></div><span class="section-chip">共 19 项</span></div>
+        <div class="op-groups">
+          <div class="op-group"><button class="op-group-head"><span class="op-caret">▸</span><span class="op-group-name">读取信息</span><span class="op-group-count">5 项</span><span class="op-group-hint">一次性读取，不改设备配置</span></button><div class="op-list"><div class="op-item"><div class="op-info"><div class="op-name">读取基本信息</div><div class="op-desc">SOC、总电压、电流、MOS 与保护状态</div></div><div class="op-actions"><button class="btn sm">执行</button></div></div><div class="op-item"><div class="op-info"><div class="op-name">读取单体电压</div><div class="op-desc">16 串电芯电压</div></div><div class="op-actions"><button class="btn sm">执行</button></div></div></div></div>
+          <div class="op-group"><button class="op-group-head"><span class="op-caret">▸</span><span class="op-group-name">诊断与测试</span><span class="op-group-count">3 项</span><span class="op-group-hint">不写入参数，用于现场排障</span></button><div class="op-list"><div class="op-item"><div class="op-info"><div class="op-name">自动测试 EDV</div><div class="op-desc">按设定的静置分钟数做放电保护测试</div></div><div class="op-actions"><button class="btn sm">执行</button></div></div></div></div>
+          <div class="op-group"><button class="op-group-head"><span class="op-caret open">▾</span><span class="op-group-name">运行控制</span><span class="op-group-count">4 项</span><span class="op-group-hint">直接影响设备当前运行状态</span></button><div class="op-list open"><div class="op-item"><div class="op-info"><div class="op-name">强制均衡 <span class="tag tag-info">需参数</span></div><div class="op-desc">开启后持续均衡指定分钟数</div></div><div class="op-actions"><button class="btn sm">填写参数</button></div></div><div class="op-item"><div class="op-info"><div class="op-name">清除告警 <span class="tag tag-risk">风险</span></div><div class="op-desc">清除 BMS 当前告警记录</div></div><div class="op-actions"><button class="btn sm danger">确认后执行</button></div></div><div class="op-item"><div class="op-info"><div class="op-name">重启 BMS <span class="tag tag-risk">风险</span></div><div class="op-desc">复位 BMS 管理芯片，设备会短暂离线</div></div><div class="op-actions"><button class="btn sm danger">确认后执行</button></div></div></div></div>
+          <div class="op-group"><button class="op-group-head"><span class="op-caret">▸</span><span class="op-group-name">时间与上报设置</span><span class="op-group-count">4 项</span><span class="op-group-hint">改变设备行为参数</span></button><div class="op-list"></div></div>
+          <div class="op-group"><button class="op-group-head"><span class="op-caret">▸</span><span class="op-group-name">参数与标定</span><span class="op-group-count">7 项</span><span class="op-group-hint">保护/系统参数、内阻表、SN</span><span class="tag tag-info">已移至参数设置</span></button><div class="op-list"><div class="op-item"><div class="op-info"><div class="op-name">参数与标定已迁移</div><div class="op-desc">保留原有「读取当前值 → 填写参数 → 确认执行 → 回读校验」流程，统一入口到参数设置页签。</div></div><div class="op-actions"><button class="btn sm primary" id="gotoSettings">去参数设置</button></div></div></div></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h3>操作历史</h3><div class="section-desc">审计线索 · 最近 4 条</div></div></div>
+        <div class="hist-list">
+          <div class="hist-card-item"><div class="hist-top"><span class="hist-type">读取保护参数</span><span class="tag tag-ok">成功</span></div><div class="hist-content">进入工厂模式读取保护参数 23 项，完成后自动退出</div><div class="hist-time">今天 10:18:04</div></div>
+          <div class="hist-card-item"><div class="hist-top"><span class="hist-type">设置 MOS 策略</span><span class="tag tag-ok">成功</span></div><div class="hist-content">充电 MOS 导通 · 回读 fet_status 一致</div><div class="hist-time">今天 09:52:31</div></div>
+          <div class="hist-card-item"><div class="hist-top"><span class="hist-type">自动测试 EDV</span><span class="tag tag-danger">失败</span></div><div class="hist-content">未确认执行成功（可能已生效，请核对当前状态）</div><div class="hist-time">昨天 21:07:12</div></div>
+          <div class="hist-card-item"><div class="hist-top"><span class="hist-type">清除告警</span><span class="tag tag-ok">成功</span></div><div class="hist-content">清除 BMS 告警记录 2 条</div><div class="hist-time">昨天 18:40:03</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="settingsPane" class="pane">
+    <div class="snapshot card">
+      <div class="snap-left"><span class="status-dot"></span><span class="snap-title">设置已从设备读取</span><span class="snap-meta">来源 保护参数 / 系统参数 · 读取于 <span id="bmsSnapTime">10:24:05</span></span><span class="tag tag-info">工厂模式已自动退出</span></div>
+      <div class="snap-right"><span class="snap-meta" id="bmsDirtyHint">尚未修改</span><button class="btn sm" id="bmsReload">重新读取</button></div>
+    </div>
+    <div class="group-tabs card" id="bmsGroupTabs">
+      <button class="group-tab active" data-bms-group="protection">保护参数<span class="group-count">23</span></button>
+      <button class="group-tab" data-bms-group="system">系统参数<span class="group-count">33</span></button>
+      <button class="group-tab" data-bms-group="identity">标定与标识<span class="group-count">3</span></button>
+    </div>
+    <div id="bmsGroupContent">
+      <div class="card bms-group-pane" data-bms-pane="protection">
+        <div class="section-head"><div><h3>保护参数</h3><div class="section-desc">写入时整块提交并通过回读校验；读取需要短暂进入工厂模式。</div></div><span class="section-chip">write_protection_parameters</span></div>
+        <div class="info-banner"><span>读取当前值使用「读取保护参数」；写入后设备回读校验，未一致则判失败。修改任一项后，整块保护参数一起提交。</span></div>
+        <div class="param-grid">
+          <div class="field-row"><div class="field-info"><div class="field-label">单体过压保护</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_ov_protect" value="3.650" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">单体过压恢复</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_ov_release" value="3.500" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">单体欠压保护</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_uv_protect" value="2.800" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">单体欠压恢复</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_uv_release" value="3.000" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">充电过温保护</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="chg_ot_protect" value="55" step="1"><span class="bms-unit">℃</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">充电过温恢复</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="chg_ot_release" value="45" step="1"><span class="bms-unit">℃</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">充电过流保护</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="chg_oc_protect" value="20.0" step="0.1"><span class="bms-unit">A</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">放电过流保护</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="dis_oc_protect" value="40.0" step="0.1"><span class="bms-unit">A</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">短路保护开关</div></div><div class="field-control"><label class="switch"><input type="checkbox" data-bms-field="short_circuit_protect" checked><span class="switch-track"></span></label><span class="bms-unit">开启</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">硬件过流保护</div></div><div class="field-control"><label class="switch"><input type="checkbox" data-bms-field="hardware_oc_protect" checked><span class="switch-track"></span></label><span class="bms-unit">开启</span></div></div>
+        </div>
+        <div class="small-note">仅展示部分字段，完整表单由后端 input_schema 生成；单位与中文标签由 SettingSpec 元数据提供。</div>
+      </div>
+      <div class="card bms-group-pane" data-bms-pane="system" style="display:none">
+        <div class="section-head"><div><h3>系统参数</h3><div class="section-desc">写入时整块提交并通过回读校验。</div></div><span class="section-chip">write_system_parameters</span></div>
+        <div class="param-grid">
+          <div class="field-row"><div class="field-info"><div class="field-label">单体满充电压</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_full_voltage" value="3.650" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">单体放空电压</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_empty_voltage" value="2.500" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">均衡开启电压</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="balance_start_voltage" value="3.400" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">均衡压差</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="balance_diff" value="0.030" step="0.001"><span class="bms-unit">V</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">额定容量</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="nominal_capacity_cfg" value="200.0" step="0.1"><span class="bms-unit">Ah</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">串数配置</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="cell_count_config" value="16" step="1"><span class="bms-unit">串</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">采样电阻</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="shunt_resistance" value="0.5" step="0.01"><span class="bms-unit">mΩ</span></div></div>
+          <div class="field-row"><div class="field-info"><div class="field-label">静置放电保护电压</div></div><div class="field-control"><input class="bms-input" type="number" data-bms-field="gps_shutdown_voltage" value="3.000" step="0.001"><span class="bms-unit">V</span></div></div>
+        </div>
+        <div class="small-note">系统参数采用整块写入；读取使用「读取系统参数」动作。</div>
+      </div>
+      <div class="card bms-group-pane" data-bms-pane="identity" style="display:none">
+        <div class="section-head"><div><h3>标定与标识</h3><div class="section-desc">原「参数与标定」组中的内阻表、自定义属性与 SN 写入。</div></div></div>
+        <div class="info-banner"><span>这些动作复用既有读 / 写动作与回读校验：电芯内阻（30 串）、自定义属性、SN 码。读取/写入前先展示当前值，确认后逐项执行。</span></div>
+        <div class="field-row"><div class="field-info"><div class="field-label">电芯内阻表</div><div class="field-desc">30 串电芯内阻；写入动作 write_internal_resistance，回读 30 项与表单字段一一对应。</div></div><div class="field-control"><button class="btn sm">读取当前内阻</button><button class="btn sm primary">编辑 30 项</button></div></div>
+        <div class="field-row"><div class="field-info"><div class="field-label">自定义属性</div><div class="field-desc">custom_1 / custom_2 / custom_3；写入后回读一致才显示成功。</div></div><div class="field-control"><button class="btn sm primary">读取 / 编辑</button></div></div>
+        <div class="field-row"><div class="field-info"><div class="field-label">SN 码</div><div class="field-desc">写入设备序列号，影响资产识别，需确认后执行。</div></div><div class="field-control"><input class="bms-input" style="width:160px;text-align:left" value="SN-2026-000128"><button class="btn sm danger">写入 SN</button></div></div>
+      </div>
+    </div>
+    <div class="apply-bar" id="bmsApplyBar" style="display:none">
+      <div class="apply-summary"><b id="bmsApplyCount">已修改 0 项</b><span class="sum-txt" id="bmsApplySummary"></span></div>
+      <div class="apply-actions"><button class="btn" id="bmsDiscard">放弃修改</button><button class="btn primary" id="bmsApply">应用修改</button></div>
+    </div>
+  </section>
+</main>
+<div class="modal-mask" id="bmsConfirmModal" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="modal-head"><div><h3 id="bmsConfirmTitle">确认操作</h3><p id="bmsConfirmSub"></p></div><button class="btn sm text" id="bmsConfirmClose">关闭</button></div>
+    <div class="modal-body" id="bmsConfirmBody"></div>
+    <div class="modal-foot"><button class="btn" id="bmsConfirmCancel">取消</button><button class="btn primary" id="bmsConfirmOk">确认</button></div>
+  </div>
+</div>
+<div id="bmsToast" class="toast" role="status"></div>
+<script>
+const PROTECTIONS = ["单体过压","单体欠压","整组过压","整组欠压","充电过温","充电低温","放电过温","放电低温","充电过流","放电过流","短路保护","前端 IC 错误"];
+const protectGrid = document.getElementById("protectGrid");
+protectGrid.innerHTML = PROTECTIONS.map((name, i) => `<div class="protect-item"><span class="protect-name">${name}</span><span class="tag tag-ok">正常</span><span class="protect-bit">bit${i}</span></div>`).join("");
+const CELL_VALUES = [3.255,3.258,3.249,3.261,3.254,3.260,3.257,3.262,3.255,3.259,3.264,3.281,3.256,3.258,3.253,3.260];
+const cellsEl = document.getElementById("cellBars");
+const minV = Math.min(...CELL_VALUES), maxV = Math.max(...CELL_VALUES);
+cellsEl.innerHTML = CELL_VALUES.map((v, i) => { const h = 40 + ((v - 3.23) / 0.07) * 55; return `<div class="cell" title="#${i + 1} ${v.toFixed(3)} V"><i style="height:${h}%"></i><span>${i + 1}</span></div>`; }).join("");
+function bmsToast(msg){const el=document.getElementById("bmsToast");el.textContent=msg;el.classList.add("show");clearTimeout(bmsToast.t);bmsToast.t=setTimeout(()=>el.classList.remove("show"),2200);}
+let confirmAction = null;
+function openBmsConfirm(title, sub, body, action){document.getElementById("bmsConfirmTitle").textContent=title;document.getElementById("bmsConfirmSub").textContent=sub;document.getElementById("bmsConfirmBody").innerHTML=body;confirmAction=action;document.getElementById("bmsConfirmModal").classList.add("open");}
+function closeBmsConfirm(){document.getElementById("bmsConfirmModal").classList.remove("open");}
+document.getElementById("bmsConfirmClose").addEventListener("click",closeBmsConfirm);
+document.getElementById("bmsConfirmCancel").addEventListener("click",closeBmsConfirm);
+document.getElementById("bmsConfirmOk").addEventListener("click",()=>{const fn=confirmAction;closeBmsConfirm();if(fn)fn();});
+let lastMos = {};
+document.querySelectorAll("input[data-mos]").forEach(cb=>{lastMos[cb.dataset.mos]=cb.checked;cb.addEventListener("change",()=>{const key=cb.dataset.mos;const target=cb.checked;cb.checked=lastMos[key];const name=key==="charge"?"充电 MOS":"放电 MOS";openBmsConfirm("确认切换"+name,"切换前需要一次确认 · 回读 fet_status 校验",`<div class="warn-box">将把 ${name} 切换为「${target?"导通":"关断"}」。设备回读与目标不一致时判失败并保留原因。</div>`,()=>{lastMos[key]=target;cb.checked=target;bmsToast(name+" 已切换并回读一致（演示）");});});});
+const tabs = document.querySelectorAll(".tab");
+function switchTab(tab){tabs.forEach(b=>{const on=b.dataset.tab===tab;b.classList.toggle("active",on);b.setAttribute("aria-selected",String(on));});document.getElementById("overviewPane").classList.toggle("active",tab==="overview");document.getElementById("settingsPane").classList.toggle("active",tab==="settings");document.querySelector(".crumb b").textContent=tab==="settings"?"参数设置":"运行总览";}
+tabs.forEach(b=>b.addEventListener("click",()=>switchTab(b.dataset.tab)));
+const gotoSettings = document.getElementById("gotoSettings");
+if(gotoSettings)gotoSettings.addEventListener("click",()=>switchTab("settings"));
+document.querySelectorAll(".op-group-head").forEach(head=>{head.addEventListener("click",()=>{const list=head.nextElementSibling;const caret=head.querySelector(".op-caret");const open=list.classList.toggle("open");if(caret){caret.textContent=open?"▾":"▸";caret.classList.toggle("open",open);}});});
+document.querySelectorAll(".range-btn").forEach(btn=>btn.addEventListener("click",()=>{document.querySelectorAll(".range-btn").forEach(b=>b.classList.remove("active"));btn.classList.add("active");}));
+const bmsGroupTabs = document.querySelectorAll("[data-bms-group]");
+bmsGroupTabs.forEach(btn=>btn.addEventListener("click",()=>{const g=btn.dataset.bmsGroup;bmsGroupTabs.forEach(b=>b.classList.toggle("active",b===btn));document.querySelectorAll("[data-bms-pane]").forEach(p=>p.style.display=p.dataset.bmsPane===g?"":"none");}));
+const bmsSnapshot = {};
+document.querySelectorAll("[data-bms-field]").forEach(el=>{bmsSnapshot[el.dataset.bmsField]=el.type==="checkbox"?el.checked:el.value;});
+function bmsChanges(){const out=[];document.querySelectorAll("[data-bms-field]").forEach(el=>{const cur=el.type==="checkbox"?el.checked:el.value;const orig=bmsSnapshot[el.dataset.bmsField];if(String(cur)!==String(orig)){const row=el.closest(".field-row");const label=row?row.querySelector(".field-label").textContent:"字段";out.push({label,orig,cur,el});}});return out;}
+function updateBmsChrome(){const changes=bmsChanges();const bar=document.getElementById("bmsApplyBar");document.getElementById("bmsDirtyHint").textContent=changes.length?`已修改 ${changes.length} 项`:"尚未修改";if(!changes.length){bar.style.display="none";return;}bar.style.display="flex";document.getElementById("bmsApplyCount").textContent=`已修改 ${changes.length} 项`;document.getElementById("bmsApplySummary").textContent=changes.slice(0,2).map(c=>`${c.label} ${c.orig} → ${c.cur}`).join("；")+(changes.length>2?" 等":"");}
+document.querySelectorAll("[data-bms-field]").forEach(el=>el.addEventListener("change",updateBmsChrome));
+document.getElementById("bmsDiscard").addEventListener("click",()=>{document.querySelectorAll("[data-bms-field]").forEach(el=>{el.type==="checkbox"?el.checked=bmsSnapshot[el.dataset.bmsField]:el.value=bmsSnapshot[el.dataset.bmsField];});updateBmsChrome();bmsToast("已放弃未应用的修改");});
+document.getElementById("bmsApply").addEventListener("click",()=>{const changes=bmsChanges();if(!changes.length)return;openBmsConfirm("确认应用修改",`将整块写入以下 ${changes.length} 项参数，并通过回读确认设备已生效`,`<div class="change-list">${changes.map(c=>`<div class="change-item"><span class="change-name">${c.label}</span><div class="change-values"><span class="old">${c.orig}</span><span class="arrow">→</span><span class="new">${c.cur}</span></div></div>`).join("")}</div><div class="warn-box">参数按块提交并回读校验；写入需要设备处于允许参数写入的状态，已成功的块不会因后续失败而回滚。</div>`,()=>{changes.forEach(c=>{bmsSnapshot[c.el.dataset.bmsField]=c.el.type==="checkbox"?c.el.checked:c.el.value;});updateBmsChrome();bmsToast("参数已写入并回读一致（演示）");});});
+document.getElementById("bmsReload").addEventListener("click",()=>{document.querySelectorAll("[data-bms-field]").forEach(el=>{el.type==="checkbox"?el.checked=bmsSnapshot[el.dataset.bmsField]:el.value=bmsSnapshot[el.dataset.bmsField];});const now=new Date();document.getElementById("bmsSnapTime").textContent=String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0")+":"+String(now.getSeconds()).padStart(2,"0");updateBmsChrome();bmsToast("已重新读取设备设置（演示）");});
+document.getElementById("bmsRefresh").addEventListener("click",()=>bmsToast("已刷新设备数据（演示）"));
+document.getElementById("syncHa").addEventListener("click",()=>bmsToast("已同步到 Home Assistant（演示）"));
+</script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 <template>
-  <div class="inverter-detail">
+  <div class="inverter-detail dp-page">
     <!--
       统一页头内容（2026-10-21 用户要求「边缘设备顶部头要统一」）：
       三个设备页必须传同样维度的信息，否则同一组件在 BMS 页有标签+副标题、
@@ -20,20 +20,21 @@
       @updated="fetchDeviceDetail"
     />
 
-    <el-card v-if="loading && !device" shadow="hover">
+    <section v-if="loading && !device" class="dp-card page-loading">
       <el-skeleton :rows="4" animated />
-    </el-card>
+    </section>
     <template v-else-if="device">
+      <DevicePageTabs v-model="activeTab" aria-label="逆变器页面" />
+      <div v-show="activeTab === 'overview'" class="overview-pane">
       <DeviceInfoCard :device="device" />
-
       <!-- Core metrics：统一共享组件 MetricStatCard（透明底彩色图标 + 辅助槽恒占位等高 + 充放电方向语义色） -->
-      <el-row :gutter="20" style="margin-top: 20px;">
-        <el-col :xs="12" :sm="12" :md="6">
+      <div class="inv-metrics">
+        <div>
           <MetricStatCard label="PV输入" :value="formatPower(totalPvPower)" tone="warning">
             <template #icon><el-icon :size="20"><Sunrise /></el-icon></template>
           </MetricStatCard>
-        </el-col>
-        <el-col :xs="12" :sm="12" :md="6">
+        </div>
+        <div>
           <!--
             电池卡：显示电压 + 电量，方向由充/放电流两个独立字段判定。
             ⚠ 不能用 latestData.battery_current —— 后端没有这个字段，
@@ -49,8 +50,8 @@
           >
             <template #icon><el-icon :size="20"><Lightning /></el-icon></template>
           </MetricStatCard>
-        </el-col>
-        <el-col :xs="12" :sm="12" :md="6">
+        </div>
+        <div>
           <MetricStatCard
             label="电网"
             :value="formatNum(latestData?.grid_voltage, 0)"
@@ -60,8 +61,8 @@
           >
             <template #icon><el-icon :size="20"><Connection /></el-icon></template>
           </MetricStatCard>
-        </el-col>
-        <el-col :xs="12" :sm="12" :md="6">
+        </div>
+        <div>
           <!-- 负载卡：用 output_active_power（有功，W）。若同时有视在功率则作为副文本。 -->
           <MetricStatCard
             label="负载"
@@ -71,54 +72,54 @@
           >
             <template #icon><el-icon :size="20"><HomeFilled /></el-icon></template>
           </MetricStatCard>
-        </el-col>
-      </el-row>
+        </div>
+      </div>
 
       <!-- Power flow diagram -->
-      <el-card style="margin-top: 20px;" shadow="hover">
-        <template #header><span>功率流向</span></template>
-        <InverterPowerFlow
-          :pv-power="totalPvPower"
-          :load-power="num(latestData?.output_active_power)"
-          :battery-voltage="num(latestData?.battery_voltage)"
-          :battery-charge-current="num(latestData?.battery_charge_current)"
-          :battery-discharge-current="num(latestData?.battery_discharge_current)"
-          :battery-bms-current="bmsBatteryCurrent"
-          :battery-capacity="num(latestData?.battery_capacity)"
-          :grid-voltage="num(latestData?.grid_voltage)"
-          :work-mode="numOrNull(latestData?.work_mode)"
-          :apparent-power="num(latestData?.output_apparent_power)"
-        />
-      </el-card>
+      <section class="dp-card overview-card">
+        <div class="dp-section-head"><div><h3>功率流向</h3></div></div>
+        <div class="overview-card-body">
+          <InverterPowerFlow
+            :pv-power="totalPvPower"
+            :load-power="num(latestData?.output_active_power)"
+            :battery-voltage="num(latestData?.battery_voltage)"
+            :battery-charge-current="num(latestData?.battery_charge_current)"
+            :battery-discharge-current="num(latestData?.battery_discharge_current)"
+            :battery-bms-current="bmsBatteryCurrent"
+            :battery-capacity="num(latestData?.battery_capacity)"
+            :grid-voltage="num(latestData?.grid_voltage)"
+            :work-mode="numOrNull(latestData?.work_mode)"
+            :apparent-power="num(latestData?.output_apparent_power)"
+          />
+        </div>
+      </section>
 
       <!-- Status & alarms -->
-      <el-card style="margin-top: 20px;" shadow="hover">
-        <template #header>
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span>状态与告警</span>
-            <el-tag v-if="hasAlarms" type="danger" size="small">{{ alarmCount }}条告警</el-tag>
-          </div>
-        </template>
-        <InverterStatusGrid :latest-data="latestData" />
-      </el-card>
+      <section class="dp-card overview-card">
+        <div class="dp-section-head">
+          <div><h3>状态与告警</h3></div>
+          <span v-if="hasAlarms" class="dp-tag danger">{{ alarmCount }}条告警</span>
+        </div>
+        <div class="overview-card-body"><InverterStatusGrid :latest-data="latestData" /></div>
+      </section>
 
       <!-- MPPT details -->
-      <el-card style="margin-top: 20px;" shadow="hover">
-        <template #header><span>MPPT通道</span></template>
-        <InverterMpptCard :data="latestData" />
-      </el-card>
+      <section class="dp-card overview-card">
+        <div class="dp-section-head"><div><h3>MPPT通道</h3></div></div>
+        <div class="overview-card-body"><InverterMpptCard :data="latestData" /></div>
+      </section>
 
       <!-- Temperature & fan -->
-      <el-card style="margin-top: 20px;" shadow="hover">
-        <template #header><span>温度与风扇</span></template>
-        <InverterTempCard :latest-data="latestData" />
-      </el-card>
+      <section class="dp-card overview-card">
+        <div class="dp-section-head"><div><h3>温度与风扇</h3></div></div>
+        <div class="overview-card-body"><InverterTempCard :latest-data="latestData" /></div>
+      </section>
 
       <!-- Energy generation -->
-      <el-card style="margin-top: 20px;" shadow="hover">
-        <template #header><span>发电量统计</span></template>
-        <InverterEnergyCard :latest-data="latestData" />
-      </el-card>
+      <section class="dp-card overview-card">
+        <div class="dp-section-head"><div><h3>发电量统计</h3></div></div>
+        <div class="overview-card-body"><InverterEnergyCard :latest-data="latestData" /></div>
+      </section>
 
       <!-- History chart -->
       <HistoryChartSection
@@ -136,8 +137,31 @@
         :max-polling-commands="device?.max_polling_commands"
       />
 
-      <!-- Operations -->
-      <DeviceControlPanel :device-id="deviceId" />
+      <!-- Operations：与 BMS 共用分组受控操作 + 操作历史 -->
+      <DeviceOpsHistorySection
+        :total-ops="totalOps"
+        :op-groups="opGroups"
+        :open-groups="openGroups"
+        :toggle-group="toggleGroup"
+        :risk-count="riskCount"
+        :op-state="opState"
+        :op-busy="opBusy"
+        :on-op-click="onOpClick"
+        :catalog-error="catalogError"
+        :catalog-loading="catalogLoading"
+        :load-operations="loadOperations"
+        :history-rows="historyRows"
+        :history-collapse-summary="historyCollapseSummary"
+        :collapse="collapse"
+        :is-mobile-viewport="isMobileViewport"
+      />
+      </div>
+      <DeviceSettingsPanel
+        v-if="activeTab === 'settings'"
+        :device-id="deviceId"
+        :current-mode="inverterModeLabel"
+        :pack-voltage="numOrNull(latestData?.battery_voltage)"
+      />
     </template>
   </div>
 </template>
@@ -147,10 +171,17 @@ import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { Sunrise, Lightning, Connection, HomeFilled } from '@element-plus/icons-vue'
 import DeviceHeader from '../shared/DeviceHeader.vue'
+import DevicePageTabs from '../shared/DevicePageTabs.vue'
 import DeviceInfoCard from '../shared/DeviceInfoCard.vue'
 import HistoryChartSection from '../shared/HistoryChartSection.vue'
 import CommandFrequencySection from '../shared/CommandFrequencySection.vue'
-import DeviceControlPanel from '../shared/DeviceControlPanel.vue'
+import DeviceSettingsPanel from '../shared/DeviceSettingsPanel.vue'
+import DeviceOpsHistorySection from '../shared/deviceOperations/DeviceOpsHistorySection.vue'
+import { useDeviceOperations } from '../shared/deviceOperations/useDeviceOperations'
+import { INVERTER_OP_GROUPS } from './inverterOperationGroups'
+import { useControlAction } from '@/composables/useControlAction'
+import { useDeviceOperationFeed } from '@/composables/useDeviceOperationFeed'
+import { useCollapseState } from '@/composables/useCollapseState'
 import InverterPowerFlow from './InverterPowerFlow.vue'
 import InverterMpptCard from './InverterMpptCard.vue'
 import InverterStatusGrid from './InverterStatusGrid.vue'
@@ -168,6 +199,42 @@ import { useBreadcrumbStore } from '@/stores/breadcrumb'
 const router = useRouter()
 const route = useRoute()
 const deviceId = ref(Number(route.params.id) || 0)
+const activeTab = ref<'overview' | 'settings'>(route.query?.tab === 'settings' ? 'settings' : 'overview')
+watch(activeTab, (tab) => {
+  // 设计稿：用 URL query 记住当前页签，刷新后不丢。
+  if (typeof router.replace !== 'function') return
+  const query = { ...(route.query ?? {}) }
+  if (tab === 'settings') query.tab = 'settings'
+  else delete query.tab
+  void router.replace({ path: route.path || `/edge-device/${deviceId.value}`, query })
+})
+
+// 视口与折叠态：受控操作/历史组件与 BMS 页保持同一套窄屏行为。
+const MOBILE_MAX = 768
+const isMobileViewport = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: ' + MOBILE_MAX + 'px)').matches
+    : false,
+)
+let mobileMql: MediaQueryList | null = null
+const onMobileChange = (e: MediaQueryListEvent) => { isMobileViewport.value = e.matches }
+const collapse = useCollapseState(() => deviceId.value)
+const ca = useControlAction(() => deviceId.value)
+const { lastError, dispatch, clearError } = ca
+const opFeed = useDeviceOperationFeed()
+const ops = useDeviceOperations({
+  deviceId,
+  isMobileViewport,
+  dispatch,
+  clearError,
+  lastError,
+  followCommand: opFeed.startFollow,
+  groupDefs: INVERTER_OP_GROUPS,
+  includeAction: (action) => !action.definition.setting,
+  defaultOpenGroups: ['read'],
+  historyTypeLabel: () => '受控操作',
+})
+const { opGroups, totalOps, openGroups, toggleGroup, riskCount, opState, opBusy, onOpClick, catalogError, catalogLoading, loadOperations, historyRows, historyCollapseSummary, resetOperations } = ops
 
 const historyChartRef = ref<InstanceType<typeof HistoryChartSection> | null>(null)
 
@@ -257,6 +324,22 @@ const totalPvPower = computed(() => {
     total = latestData.value.pv_power ?? latestData.value.solar_power ?? 0
   }
   return total
+})
+
+const INVERTER_MODE_LABELS: Record<number, string> = {
+  0: '开机 Power-on',
+  1: '待机 Standby',
+  2: '市电 Line',
+  3: '电池 Battery',
+  4: '故障 Fault',
+  5: '关机 Shutdown',
+  6: '测试 Test',
+}
+/** 参数设置读取条 / 侧栏「运行模式」：来自既有实时数据（HSTS work_mode），不额外查询。 */
+const inverterModeLabel = computed(() => {
+  const mode = numOrNull(latestData.value?.work_mode)
+  if (mode === null) return ''
+  return INVERTER_MODE_LABELS[mode] ?? `未知(${mode})`
 })
 
 /**
@@ -381,14 +464,68 @@ const loadSubText = computed(() => {
 
 const goBack = () => router.back()
 
+watch(deviceId, () => {
+  resetOperations()
+  opFeed.stopFollow()
+  void loadOperations()
+})
+
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMql = window.matchMedia('(max-width: ' + MOBILE_MAX + 'px)')
+    mobileMql.addEventListener('change', onMobileChange)
+    isMobileViewport.value = mobileMql.matches
+  }
   fetchDeviceDetail()
   fetchLatestData()
+  void loadOperations()
+})
+
+onBeforeUnmount(() => {
+  mobileMql?.removeEventListener('change', onMobileChange)
+  mobileMql = null
+  opFeed.stopFollow()
 })
 </script>
 
 <style scoped>
-.inverter-detail { padding: 0; }
+/* 页面底部留白由 .dp-page（为固定应用条预留）统一提供，这里不再覆盖内距 */
+.page-loading { padding: 18px; }
+.overview-pane { min-width: 0; }
+.overview-pane > .device-info-card { margin-bottom: 14px; }
+.inv-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 14px;
+}
+.inv-metrics > div { min-width: 0; display: flex; }
+.inv-metrics :deep(.metric-card) {
+  flex: 1;
+  min-height: 86px;
+  padding: 14px 16px;
+  gap: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, .06);
+  transition: none;
+}
+.inv-metrics :deep(.metric-card:hover) { transform: none; box-shadow: 0 2px 12px rgba(0, 0, 0, .06); }
+.inv-metrics :deep(.metric-icon) {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--el-color-primary-light-9);
+  font-size: 18px;
+}
+.inv-metrics :deep(.metric-icon .el-icon) { font-size: 18px; }
+.inv-metrics :deep(.metric-label) { font-size: 12px; color: var(--el-text-color-secondary); }
+.inv-metrics :deep(.metric-value) { font-size: 20px; font-weight: 600; line-height: 28px; }
+.inv-metrics :deep(.metric-unit) { font-size: 12px; font-weight: 400; color: var(--el-text-color-secondary); }
+.inv-metrics :deep(.metric-sub) { font-size: 11px; color: var(--el-text-color-secondary); }
+.overview-card { margin-bottom: 14px; }
+.overview-card-body { padding: 0 16px 16px; }
 
 .alarm-list { display: flex; flex-wrap: wrap; gap: 4px; }
 
@@ -402,18 +539,9 @@ onMounted(() => {
   ⚠ 不要改回固定辅助槽高度来"对齐" —— 那会把多行副文本裁掉（已被复审证伪）。
   正确做法是让卡片撑满列高，内容在卡内居中；高度由最高那张决定，信息完整。
 */
-.inverter-detail :deep(.el-row > .el-col > .metric-card) {
-  height: 100%;
-}
-
 @media (max-width: 768px) {
-  /* 指标卡同排等高：PV/电网无副文本时 83px，电池/负载有副文本 101px —— 同行错位 18px。
-     窄屏统一 min-height，缺副文本的卡由自身居中补齐（不隐藏任何信息）。 */
-  .inverter-detail :deep(.el-row > .el-col > .metric-card) {
-    min-height: 96px;
-  }
-  .inverter-detail :deep(.el-row) {
-    row-gap: 8px;
-  }
+  .inv-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .inv-metrics :deep(.metric-card) { min-height: 86px; padding: 12px; }
+  .overview-card-body { padding: 0 12px 12px; }
 }
 </style>

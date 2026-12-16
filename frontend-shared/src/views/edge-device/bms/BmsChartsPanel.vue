@@ -3,8 +3,10 @@
     <!-- 图1 电芯电压历史趋势：业务逻辑参考旧页 BmsCellVoltageHistoryChart -->
     <div class="card chart-card">
       <div class="card-head">
-        <span class="card-title">电芯电压历史趋势</span>
-        <span class="card-hint">{{ cellHint }}</span>
+        <div class="card-head-main">
+          <span class="card-title">电芯电压历史趋势</span>
+          <span class="card-hint">{{ cellHint }}</span>
+        </div>
         <!-- 窄屏：16 个勾选框收进弹层（触发器常显「已选 N/16」）。
              桌面端 v-if 为 false ⇒ 原结构完全不变（16 个 checkbox 仍平排）。 -->
         <el-popover
@@ -89,8 +91,10 @@
          窄屏：5 子图平铺改为「单图 + 量纲切换器」（el-select），桌面仍保留 5 子图平铺。 -->
     <div class="card chart-card">
       <div class="card-head">
-        <span class="card-title">运行趋势</span>
-        <span class="card-hint">按量纲分组（总电压 / 单体电压 / 电流 / 电池状态 / 温度），状态量未纳入</span>
+        <div class="card-head-main">
+          <span class="card-title">运行趋势</span>
+          <span class="card-hint">按量纲分组（总电压 / 单体电压 / 电流 / 电池状态 / 温度），状态量未纳入</span>
+        </div>
         <span class="head-right">
           <el-button v-if="metricError" size="small" text type="primary" class="retry-btn" @click="fetchMetrics">重试</el-button>
           <TimeRangeSelector v-if="!useExternalRange" v-model="metricRange" v-model:custom-range="metricCustom" @change="onMetricRange" />
@@ -450,10 +454,10 @@ defineExpose({ fetchCells, fetchMetrics })
 .charts-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: 14px;
   /* 与父页 .row 一致：靠下边距形成 16px 节间距。
      旧写法 margin-top:20px 且无下边距 —— 上间距比别处大、末尾又漏掉间距。 */
-  margin-bottom: 16px;
+  margin-bottom: 14px;
   align-items: flex-start;
 }
 .chart-card {
@@ -463,12 +467,13 @@ defineExpose({ fetchCells, fetchMetrics })
   border: 1px solid var(--card-border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-sm);
-  padding: 16px 20px;
+  padding: 16px 18px;
   box-sizing: border-box;
 }
-.card-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-.card-title { font-weight: 600; font-size: 14px; color: var(--el-text-color-primary); }
-.card-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.card-head { display: flex; align-items: flex-start; gap: 4px 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.card-head-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.card-title { font-weight: 600; font-size: 15px; line-height: 22px; color: var(--el-text-color-primary); }
+.card-hint { font-size: 12px; line-height: 18px; color: var(--el-text-color-secondary); }
 .head-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* 时间范围分段控件：尺寸/居中/触摸目标统一由 TimeRangeSelector 组件负责（全站单一档），
    本页不再 :deep 覆盖 —— 2026-10-21 统一：各页面各自覆盖导致同一控件三处不同高。 */
@@ -493,13 +498,13 @@ defineExpose({ fetchCells, fetchMetrics })
 .trend-sub {
   min-width: 0;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   overflow: hidden;
 }
 .trend-sub-title {
   margin: 0;
   padding: 8px 12px;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--el-text-color-primary);
   background: var(--el-fill-color-lighter);

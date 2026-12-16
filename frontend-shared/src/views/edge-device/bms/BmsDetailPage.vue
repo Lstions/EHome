@@ -7,7 +7,7 @@
     · 滚动由 MainLayout 的 .el-main.main-content 负责，本页不自建滚动容器。
     · 四条用户诉求（保护明细默认展开 / 流式布局 / 实时流不抢滚动 / 轮询上限）的落点见各区段注释。
   -->
-  <div class="bms-detail-page">
+  <div class="bms-detail-page dp-page">
     <!--
       页头：统一共享组件 DeviceHeader（2026-10-21 接入，用户诉求「边缘设备顶部
       实时连接/刷新数据那里统一一个组件」）。BMS 不再自建 <header class="page-head">：
@@ -53,7 +53,8 @@
       </template>
     </DeviceHeader>
 
-    <main class="page-body">
+    <DevicePageTabs v-model="activeTab" aria-label="BMS 页面" />
+    <main v-show="activeTab === 'overview'" class="page-body">
       <!-- 设备详情加载失败：常驻页面，不随 toast 消失 -->
       <el-alert v-if="detailError" type="error" :closable="false" show-icon class="inline-alert page-error">
         <template #title>设备详情加载失败（下方数据可能不完整）</template>
@@ -289,11 +290,11 @@
         />
       </section>
 
-      <!-- 受控操作（目录来自后端，按用途分组） + 操作历史（BmsOpsHistorySection）——
+      <!-- 受控操作（目录来自后端，按用途分组） + 操作历史（共享 DeviceOpsHistorySection）——
            目录分组 / 执行状态机 / 参数表单 / 历史条目都在 useBmsOperations，本页只传展示数据与两个回调。 -->
-      <BmsOpsHistorySection
-        :total-ops="totalOps"
-        :op-groups="opGroups"
+      <DeviceOpsHistorySection
+        :total-ops="overviewTotalOps"
+        :op-groups="overviewOpGroups"
         :open-groups="openGroups"
         :toggle-group="toggleGroup"
         :risk-count="riskCount"
@@ -308,6 +309,10 @@
         :collapse="collapse"
         :is-mobile-viewport="isMobileViewport"
       />
+    </main>
+
+    <main v-if="activeTab === 'settings'" class="page-body settings-body">
+      <DeviceSettingsPanel :device-id="deviceId" :show-side-info="false" />
     </main>
 
     <!-- 2026-11-15 用户裁定：危险操作只保留二次点击确认，不再要求输入账户密码。
@@ -361,7 +366,7 @@ import ActionForm from '@/views/edge-device/shared/ActionForm.vue'
 // 指令频率/轮询指令配置：全站唯一实现（BMS / 逆变器 / 通用设备三页共用）
 import CommandFrequencySection from '@/views/edge-device/shared/CommandFrequencySection.vue'
 import BmsChartsPanel from './BmsChartsPanel.vue'
-import CollapseBlock from './CollapseBlock.vue'
+import CollapseBlock from '../shared/deviceOperations/CollapseBlock.vue'
 import ProtectionHistoryCard from './diag/ProtectionHistoryCard.vue'
 import TempTrendCard from './diag/TempTrendCard.vue'
 import SocCurrentCard from './diag/SocCurrentCard.vue'
@@ -388,7 +393,9 @@ import BmsForecastCard from './components/BmsForecastCard.vue'
 import BmsStatusCards from './components/BmsStatusCards.vue'
 import BmsCellVoltageCard from './components/BmsCellVoltageCard.vue'
 import BmsTemperatureCard from './components/BmsTemperatureCard.vue'
-import BmsOpsHistorySection from './components/BmsOpsHistorySection.vue'
+import DeviceOpsHistorySection from '../shared/deviceOperations/DeviceOpsHistorySection.vue'
+import DeviceSettingsPanel from '../shared/DeviceSettingsPanel.vue'
+import DevicePageTabs from '../shared/DevicePageTabs.vue'
 import { DASH, formatStamp, num, type TagType } from './bmsFormat'
 
 // ════════════ 路由 / 设备详情（edgeDeviceApi.getDetail） ════════════
@@ -397,6 +404,15 @@ const router = useRouter()
 const edgeDeviceStore = useEdgeDeviceStore()
 // 生产路由是 edge-device/:id（params），不是 demo 的 ?device= 查询串。
 const deviceId = computed(() => Number(route.params.id) || 0)
+const activeTab = ref<'overview' | 'settings'>(route.query?.tab === 'settings' ? 'settings' : 'overview')
+watch(activeTab, (tab) => {
+  // 设计稿：用 URL query 记住当前页签，刷新后不丢。
+  if (typeof router.replace !== 'function') return
+  const query = { ...(route.query ?? {}) }
+  if (tab === 'settings') query.tab = 'settings'
+  else delete query.tab
+  void router.replace({ path: route.path || `/edge-device/${deviceId.value}`, query })
+})
 /**
  * 诊断类区块的折叠状态，按设备记忆（§3.3 bms-collapse:<deviceId>）。
  * 默认折叠的 5 组：历史趋势（电芯历史+运行趋势）、保护触发历史、温度趋势、SOC 与电流、操作历史。
@@ -592,12 +608,15 @@ const ops = useBmsOperations({
   followCommand: opFeed.startFollow,
 })
 const {
-  opGroups, totalOps, openGroups, toggleGroup, riskCount, opState, opBusy,
+  opGroups, openGroups, toggleGroup, riskCount, opState, opBusy,
   trackCommand, historyRows, historyCollapseSummary,
   opFormVisible, opFormTarget, opFormCanRead, opFormReading, opFormPrefill,
   onOpClick, submitOpForm, readOpFormValues,
   catalogError, catalogLoading, loadOperations, resetOperations,
 } = ops
+// 参数与标定组归入「参数设置」页签；运行总览的受控操作只保留其余分组。
+const overviewOpGroups = computed(() => opGroups.value.filter((group) => group.id !== 'param'))
+const overviewTotalOps = computed(() => overviewOpGroups.value.reduce((sum, group) => sum + group.ops.length, 0))
 const mos = useBmsMosControl({
   deviceId,
   deviceOnline,
@@ -839,8 +858,11 @@ onUnmounted(() => {
 }
 /* 页头已改由共享 DeviceHeader 渲染（2026-10-21），本页不再维护 .page-head、.crumb、.dev-*、.head-* 样式 */
 
-/* 流式：不再用 1480px 上限把内容钉在中间，宽度自适应可用空间 */
-.page-body { max-width: 100%; margin: 0 auto; padding: 16px 24px; }
+/* 页容器（.dp-page）已提供 1220 上限与页面左右留白，主体不再额外内缩，
+   这样页头、页签与内容卡片的左边界保持一致（设计稿的 page 容器）。 */
+.page-body { max-width: 100%; margin: 0 auto; padding: 0 0 24px; }
+/* 参数设置页：底部为固定应用条（.dp-apply-bar）预留空间，避免最后一行被遮挡 */
+.page-body.settings-body { padding-bottom: 110px; }
 
 /* ══════════ 流式布局（2026-10-16 用户要求） ══════════
    改前每行是**固定列数 grid**：列数与比例都写死
@@ -936,12 +958,6 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@media (min-width: 769px) {
-  .bms-detail-page :deep(.device-header) {
-    margin-left: 24px;
-    margin-right: 24px;
-  }
-}
 
 /* ══════════ 身份重验证 ══════════ */
 .dialog-note { margin: 0 0 12px; font-size: 13px; line-height: 1.7; color: var(--el-text-color-regular); }
@@ -955,6 +971,7 @@ onUnmounted(() => {
     信息完整可读，不横滚也不省略。
   */
   .page-body { padding: 12px; }
+  .page-body.settings-body { padding-bottom: 140px; }
   /*
     ══════════ 全页统一「通栏带」（2026-11-12 第二轮：一致性）══════════
 

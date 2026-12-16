@@ -181,11 +181,26 @@ func TestCurrentEngineAllowsMultiStepReads(t *testing.T) {
 func TestTechfineReadActionsExcludeUnverifiedWrites(t *testing.T) {
 	registry := NewBuiltInRegistry(nil)
 	definitions := registry.List("techfine_inverter")
-	if len(definitions) != 11 {
-		t.Fatalf("got %d Techfine read actions, want 11: %+v", len(definitions), definitions)
-	}
+	readCount := 0
 	for _, definition := range definitions {
-		if definition.Semantics != "read" || !definition.Enabled {
+		if definition.Semantics != "read" {
+			// reset_system 是已知但尚不可安全开放的能力：它需要“设备复位后重新
+			// 上线”的观察类校验，当前通道命令引擎不具备。它必须显式处于
+			// gated（Enabled=false + AvailabilityCode），而不是像此前那样
+			// Enabled=true 却永远被 CurrentEngineAllows 拒绝（对用户是死按钮）。
+			if definition.ID == "reset_system" {
+				if definition.Enabled || definition.AvailabilityCode == "" || definition.AvailabilityReason == "" || definition.verifier == nil {
+					t.Fatalf("reset_system must be explicitly gated until observation verification exists: %+v", definition)
+				}
+				continue
+			}
+			if definition.AvailabilityCode != "" || !definition.Enabled || definition.verifier == nil || !CurrentEngineAllows(definition) {
+				t.Fatalf("Techfine write must be registered with a verifier and enabled: %+v", definition)
+			}
+			continue
+		}
+		readCount++
+		if !definition.Enabled {
 			t.Fatalf("Techfine action must be an enabled read: %+v", definition)
 		}
 		if definition.Risk != "low" || definition.AvailabilityCode != "" {
@@ -197,9 +212,9 @@ func TestTechfineReadActionsExcludeUnverifiedWrites(t *testing.T) {
 		if !CurrentEngineAllows(definition) {
 			t.Fatalf("Techfine read is enabled but the engine gate rejects it: %+v", definition)
 		}
-		if definition.ID == "turn_on" || definition.ID == "set_grid_range" {
-			t.Fatalf("unverified Techfine write leaked into the catalog: %+v", definition)
-		}
+	}
+	if readCount != 11 {
+		t.Fatalf("got %d Techfine enabled read actions, want 11", readCount)
 	}
 }
 

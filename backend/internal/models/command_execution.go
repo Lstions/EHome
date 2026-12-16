@@ -29,6 +29,9 @@ type CommandExecution struct {
 	Status                string    `gorm:"size:32;not null;index" json:"status"`
 	DeadlineAt            time.Time `gorm:"not null;index" json:"deadline_at"`
 	FinalReason           string    `gorm:"size:256" json:"final_reason,omitempty"`
+	// FailureDetail 是给人看的具体失败原因（设备 NAK、回读不一致等），从终态
+	// inbox 事件还原；不落库，也不改写稳定的 final_reason 原因码。
+	FailureDetail string `gorm:"-" json:"failure_detail,omitempty"`
 	// VerifiedResultJSON is a server-produced, driver-parsed projection of a
 	// successful Final.  Raw control bytes remain in the device protocol path
 	// and are deliberately not exposed as a generic operation result.

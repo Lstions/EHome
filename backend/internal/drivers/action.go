@@ -44,6 +44,10 @@ type ControlAction struct {
 	// executable validation or a template; deviceaction turns it into the
 	// server-side restricted schema before any request is accepted.
 	Parameters []ControlParameter
+	// Setting describes how this action is presented in a device parameter
+	// settings page. It is presentation metadata only; validation still comes
+	// from Parameters/InputSchema and the driver decides the physical workflow.
+	Setting *SettingSpec `json:"setting,omitempty"`
 	// AvailabilityCode/Reason make a known-but-not-yet-safe capability visible
 	// in the catalog without manufacturing a command frame.  Examples include
 	// protocol_unverified and hardware_evidence_required.
@@ -151,4 +155,41 @@ type ControlActionVerifier interface {
 // addressed device sharing the same channel.
 type ControlActionAddressVerifier interface {
 	VerifyControlActionForAddress(actionID string, params json.RawMessage, raw []byte, address uint8) ([]SensorData, error)
+}
+
+// SettingSpec is the presentation contract between a driver action and the
+// device settings page. It does not carry executable logic.
+type SettingSpec struct {
+	Group      string         `json:"group"`                 // output|battery|switch|maintenance|protection|system|identity
+	ReadAction string         `json:"read_action,omitempty"` // action that returns the current values; empty falls back to write_→read_
+	Fields     []SettingField `json:"fields"`
+}
+
+type SettingField struct {
+	Param          string `json:"param"`
+	Label          string `json:"label,omitempty"`
+	Description    string `json:"description,omitempty"`
+	ReadbackSensor string `json:"readback_sensor,omitempty"`
+	Unit           string `json:"unit,omitempty"`
+	Precision      uint8  `json:"precision,omitempty"`
+	// Scale/Offset 把设备回读的物理值换算回动作参数：param = (readback - Offset) / Scale。
+	// 省略 Scale 视为 1；嘉佰达的 0.1/0.01 倍率与温度偏移通过它表达。
+	Scale       float64           `json:"scale,omitempty"`
+	Offset      float64           `json:"offset,omitempty"`
+	Hint        string            `json:"hint,omitempty"`
+	Options     []SettingOption   `json:"options,omitempty"`
+	EnabledWhen *SettingCondition `json:"enabled_when,omitempty"`
+}
+
+type SettingOption struct {
+	Value       string `json:"value"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// SettingCondition enables a field only when the named readback sensor equals
+// the expected string value (for example eeprom_battery_type == USER).
+type SettingCondition struct {
+	ReadbackSensor string `json:"readback_sensor"`
+	Equals         string `json:"equals"`
 }

@@ -104,7 +104,7 @@
 
 <script setup lang="ts">
 import { ArrowRight, InfoFilled } from '@element-plus/icons-vue'
-import CollapseBlock from '../CollapseBlock.vue'
+import CollapseBlock from './CollapseBlock.vue'
 import type { CollapseState } from '@/composables/useCollapseState'
 import {
   resultTag,
@@ -114,7 +114,7 @@ import {
   type OpDef,
   type OpGroup,
   type OpState,
-} from '../composables/bmsOperationModel'
+} from './deviceOperationModel'
 
 /**
  * 受控操作（目录来自后端，按用途分组）+ 操作历史（审计线索）。
@@ -124,7 +124,7 @@ import {
  * 变成两份 props 契约。
  *
  * 边界（状态仍全部在页面侧）：
- *   · 目录分组 / 执行状态机 / 参数表单 / 操作历史在 useBmsOperations；
+ *   · 目录分组 / 执行状态机 / 参数表单 / 操作历史在 useDeviceOperations；
  *     本组件只做展示与转发（onOpClick、loadOperations 以回调 props 下传，
  *     与拆分前页面里的同名 handler 一一对应，行为不变）。
  *   · 折叠记忆按设备存（collapse.isOpen/toggle）—— useCollapseState 由**页面**持有
@@ -157,6 +157,15 @@ function scrollToMos() {
 </script>
 
 <style scoped>
+.card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 10px; box-shadow: var(--dp-shadow); padding: 16px 18px; min-width: 0; }
+.ops-history { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; align-items: flex-start; }
+.card-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.card-title { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); }
+.card-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.head-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.alert-detail { margin-top: 4px; font-size: 12px; line-height: 1.6; }
+.inline-alert { margin: 8px 0; }
+.stream-empty { padding: 16px 0; font-size: 12px; color: var(--el-text-color-secondary); }
 .ops-history > .ops-card      { flex-basis: 600px; min-width: 400px; }
 .ops-history > .history-card  { flex-basis: 320px; min-width: 300px; }
 /* 需要撑满剩余高度的内容区（列表/网格）显式声明，未声明者按内容高度、自然留白 */
@@ -168,9 +177,9 @@ function scrollToMos() {
 .op-groups { display: flex; flex-direction: column; gap: 8px; }
 .op-group { border: 1px solid var(--el-border-color-lighter); border-radius: var(--radius-sm); overflow: hidden; }
 .op-group-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
-  padding: 8px 12px; border: none; background: var(--el-fill-color-lighter);
-  cursor: pointer; text-align: left; font-size: 13px; color: var(--el-text-color-primary);
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px;
+  padding: 7px 10px; border: none; background: var(--bg-color-secondary);
+  cursor: pointer; text-align: left; font-size: 12px; color: var(--el-text-color-primary);
 }
 .op-group-head:hover { background: var(--el-fill-color-light); }
 .op-caret { color: var(--el-text-color-secondary); transition: transform 0.2s; }
@@ -183,16 +192,30 @@ function scrollToMos() {
   用 word-break: keep-all 保证中文词不被拆开，再用 flex-wrap 让整块换行。
 */
 .op-group-name { font-weight: 600; word-break: keep-all; white-space: nowrap; }
-.op-group-count { font-size: 12px; color: var(--el-text-color-secondary); white-space: nowrap; flex-shrink: 0; }
-.op-group-hint { font-size: 12px; color: var(--el-text-color-secondary); margin-left: auto; word-break: keep-all; }
+.op-group-count { font-size: 11px; color: var(--el-text-color-secondary); white-space: nowrap; flex-shrink: 0; }
+.op-group-hint { font-size: 11px; color: var(--el-text-color-secondary); margin-left: auto; word-break: keep-all; }
 .op-list { display: flex; flex-direction: column; }
-.op-item { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--el-border-color-lighter); flex-wrap: wrap; }
+.op-item { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-top: 1px solid var(--border-color-light); flex-wrap: wrap; }
 .op-info { flex: 1; min-width: 220px; }
 .op-name-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.op-name { font-size: 13px; font-weight: 500; }
-.op-desc { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 3px; line-height: 1.6; }
+.op-name { font-size: 12px; font-weight: 500; }
+.op-desc { font-size: 11px; color: var(--el-text-color-secondary); margin-top: 2px; line-height: 16px; }
 .op-desc-warn { color: var(--el-color-warning); }
-.op-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.op-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.op-right :deep(.el-button) { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+.op-right :deep(.el-button--primary:not(.is-plain)) {
+  --el-button-bg-color: var(--card-bg);
+  --el-button-text-color: var(--text-color-primary);
+  --el-button-border-color: var(--border-color);
+  --el-button-hover-bg-color: var(--hover-bg);
+  --el-button-hover-text-color: var(--el-color-primary);
+  --el-button-hover-border-color: var(--el-color-primary-light-5);
+}
+.op-right :deep(.el-button--warning.is-plain) {
+  --el-button-text-color: var(--el-color-danger);
+  --el-button-border-color: var(--el-color-danger-light-7);
+  --el-button-hover-bg-color: var(--el-color-danger-light-9);
+}
 .op-state { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--el-text-color-regular); }
 .op-reason { flex-basis: 100%; margin: 4px 0 0; }
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; }
@@ -203,11 +226,11 @@ function scrollToMos() {
 
 /* ══════════ 操作历史 ══════════ */
 .history-list { display: flex; flex-direction: column; gap: 8px; max-height: 520px; overflow-y: auto; }
-.history-item { padding: 10px 12px; background: var(--el-fill-color-lighter); border-radius: var(--radius-sm); }
+.history-item { padding: 9px 10px; background: var(--bg-color-secondary); border-radius: 7px; }
 .h-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .h-type { font-size: 12px; font-weight: 600; }
-.h-content { font-size: 12px; color: var(--el-text-color-regular); margin-top: 4px; line-height: 1.6; word-break: break-word; }
-.h-meta { font-size: 11px; color: var(--el-text-color-secondary); margin-top: 4px; }
+.h-content { font-size: 12px; color: var(--el-text-color-regular); margin-top: 3px; line-height: 17px; word-break: break-word; }
+.h-meta { font-size: 11px; color: var(--el-text-color-secondary); margin-top: 3px; }
 .history-empty { padding: 24px 12px; text-align: center; color: var(--el-text-color-secondary); font-size: 12px; }
 
 @media (max-width: 1200px) {
@@ -263,4 +286,3 @@ function scrollToMos() {
 }
 </style>
 
-<style scoped src="./bmsDetail.shared.css"></style>

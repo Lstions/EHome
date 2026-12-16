@@ -74,7 +74,7 @@ import { isFirmwareBinFile, isFirmwarePackageFile } from '../firmwarePage'
  * 缺一不可」这一层。前端只做一处同构校验——**选中的是不是固件包**——好让用户在
  * 点上传之前就知道拿错了文件，而不是等一次来回才看到 `FW_PKG_REQUIRED`。
  */
-const props = defineProps<{
+defineProps<{
   modelValue: boolean
 }>()
 

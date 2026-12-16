@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { defineComponent, h } from 'vue'
 import { mount } from '@vue/test-utils'
-import CollapseBlock from '@/views/edge-device/bms/CollapseBlock.vue'
+import CollapseBlock from '@/views/edge-device/shared/deviceOperations/CollapseBlock.vue'
 
 /**
  * CollapseBlock 懒挂载契约（BMS 慢修复契约 §2.4 单测）。

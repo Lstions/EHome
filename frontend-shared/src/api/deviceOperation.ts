@@ -3,19 +3,39 @@ import client, { type ApiEnvelope } from './client'
 export type OperationStatus = 'QUEUED' | 'DISPATCHED' | 'DEVICE_ACCEPTED' | 'VERIFYING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' | 'CANCELLED'
 export interface ActionParameter { type: 'string' | 'boolean' | 'integer' | 'number'; minimum?: number; maximum?: number; min_length?: number; max_length?: number; enum?: string[] }
 export interface ActionParameterSchema { properties?: Record<string, ActionParameter>; required?: string[] }
+export interface SettingCondition { readback_sensor: string; equals: string }
+export interface SettingOption { value: string; label: string; description?: string }
+export interface SettingFieldSpec {
+  param: string
+  label?: string
+  description?: string
+  readback_sensor?: string
+  unit?: string
+  precision?: number
+  hint?: string
+  scale?: number
+  offset?: number
+  options?: SettingOption[]
+  enabled_when?: SettingCondition
+}
+export interface SettingSpec {
+  group: string
+  read_action?: string
+  fields: SettingFieldSpec[]
+}
 // RiskLevel 是后端下发的**2 级系统契约** (deviceaction.RiskLevel)。前端只做样式映射，
 // 不得再持有任何 4 级字面量（low/medium/high/critical）—— 那是驱动的出厂方言，
 // 由后端在 Register 期归一化。防漂移门禁见 __tests__/riskLiteralGate.spec.ts。
 export type RiskLevel = 'normal' | 'elevated'
 export type ActionExposure = 'automation' | 'diagnostic' | 'configuration'
 export interface ActionPreset { id: string; label: string; description?: string; params: Record<string, unknown> }
-export interface ActionDefinition { id: string; version: number; name: string; description: string; device_type: string; semantics: string; risk_reason?: string; risk_level?: RiskLevel; requires_confirmation?: boolean; exposure?: ActionExposure; presets?: ActionPreset[]; execution_shape?: 'single' | 'bounded_sequence'; verification?: 'none' | 'ack' | 'readback' | 'observation'; at_most_once?: boolean; max_steps?: number; availability_code?: string; availability_reason?: string; transport: 'channel_cmd_v2'; input_schema?: ActionParameterSchema }
+export interface ActionDefinition { id: string; version: number; name: string; description: string; device_type: string; semantics: string; risk_reason?: string; risk_level?: RiskLevel; requires_confirmation?: boolean; exposure?: ActionExposure; presets?: ActionPreset[]; setting?: SettingSpec; execution_shape?: 'single' | 'bounded_sequence'; verification?: 'none' | 'ack' | 'readback' | 'observation'; at_most_once?: boolean; max_steps?: number; availability_code?: string; availability_reason?: string; transport: 'channel_cmd_v2'; input_schema?: ActionParameterSchema }
 export interface EffectiveAction { definition: ActionDefinition; available: boolean; reason?: string; reason_code?: string; configurable?: boolean; runtime_reason?: string; runtime_reason_code?: string }
 export interface VerifiedSensorValue { name: string; value: number; unit?: string; string_value?: string }
 export interface ConfirmationGrant { token: string; expires_at: string }
 export type ManualResolutionOutcome = 'CONFIRMED_SUCCEEDED' | 'CONFIRMED_FAILED' | 'ACKNOWLEDGED_UNKNOWN'
 export interface ManualResolution { outcome: ManualResolutionOutcome; reason: string; resolved_by: number; resolved_at: string }
-export interface DeviceOperation { command_id: string; edge_device_id: number; node_id: string; action_id: string; action_version: number; status: OperationStatus; final_reason?: string; verified_result?: VerifiedSensorValue[]; manual_resolution?: ManualResolution; created_at: string; updated_at: string; completed_at?: string }
+export interface DeviceOperation { command_id: string; edge_device_id: number; node_id: string; action_id: string; action_version: number; status: OperationStatus; final_reason?: string; failure_detail?: string; verified_result?: VerifiedSensorValue[]; manual_resolution?: ManualResolution; created_at: string; updated_at: string; completed_at?: string }
 const unwrap = <T>(response: ApiEnvelope<T>): T => response.data
 export function newIdempotencyKey(): string {
   const cryptoApi = globalThis.crypto as (Crypto & { randomUUID?: () => string }) | undefined

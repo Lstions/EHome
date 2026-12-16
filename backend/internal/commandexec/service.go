@@ -682,6 +682,7 @@ func (s *Service) Get(ctx context.Context, commandID string) (*models.CommandExe
 	if err := s.db.WithContext(ctx).Preload("ManualResolution").First(&execution, "command_id = ?", commandID).Error; err != nil {
 		return nil, err
 	}
+	s.populateFailureDetails(ctx, []*models.CommandExecution{&execution})
 	return &execution, nil
 }
 
@@ -714,8 +715,66 @@ func (s *Service) List(ctx context.Context, edgeDeviceID uint, limit int) ([]mod
 		limit = 50
 	}
 	var items []models.CommandExecution
-	err := s.db.WithContext(ctx).Preload("ManualResolution").Where("edge_device_id = ?", edgeDeviceID).Order("created_at DESC").Limit(limit).Find(&items).Error
-	return items, err
+	if err := s.db.WithContext(ctx).Preload("ManualResolution").Where("edge_device_id = ?", edgeDeviceID).Order("created_at DESC").Limit(limit).Find(&items).Error; err != nil {
+		return nil, err
+	}
+	ptrs := make([]*models.CommandExecution, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	s.populateFailureDetails(ctx, ptrs)
+	return items, nil
+}
+
+// populateFailureDetails restores the human-readable failure cause for failed
+// executions from their final_failed inbox event. final_reason stays the stable
+// code (final_failed); verify_error / node_error carry the useful explanation
+// (e.g. "device returned NAK" / "readback voltage got X want Y"). Best effort:
+// inbox rows may be pruned by retention, in which case the caller falls back to
+// the generic final_failed text.
+func (s *Service) populateFailureDetails(ctx context.Context, items []*models.CommandExecution) {
+	ids := make([]string, 0, len(items))
+	byID := make(map[string][]*models.CommandExecution, len(items))
+	for _, item := range items {
+		if item == nil || item.Status != StatusFailed {
+			continue
+		}
+		ids = append(ids, item.CommandID)
+		byID[item.CommandID] = append(byID[item.CommandID], item)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var rows []models.CommandInbox
+	if err := s.db.WithContext(ctx).
+		Where("command_id IN ? AND event_type = ?", ids, "final_failed").
+		Order("received_at DESC").Find(&rows).Error; err != nil {
+		return
+	}
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if seen[row.CommandID] {
+			continue
+		}
+		seen[row.CommandID] = true
+		var payload map[string]interface{}
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &payload); err != nil {
+			continue
+		}
+		detail := ""
+		for _, key := range []string{"verify_error", "node_error", "side_effect_error"} {
+			if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+				detail = strings.TrimSpace(value)
+				break
+			}
+		}
+		if detail == "" {
+			continue
+		}
+		for _, item := range byID[row.CommandID] {
+			item.FailureDetail = detail
+		}
+	}
 }
 
 func (s *Service) ResolveUnknown(ctx context.Context, in ResolveUnknownInput) (*models.CommandExecution, bool, error) {

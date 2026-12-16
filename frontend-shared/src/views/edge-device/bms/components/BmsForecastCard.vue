@@ -16,8 +16,10 @@
   <section class="row">
     <div class="card forecast-card">
       <div class="card-head">
-        <span class="card-title">电量预测</span>
-        <span class="card-hint">按最近负载外推 · 每分钟更新</span>
+        <div class="card-head-main">
+          <span class="card-title">电量预测</span>
+          <span class="card-hint">按最近负载外推 · 每分钟更新</span>
+        </div>
         <div v-if="tag && data?.available && !atTarget" class="head-right">
           <el-tag :type="tag.type" size="small" effect="plain">{{ tag.text }}</el-tag>
         </div>
@@ -141,8 +143,15 @@ const tag = computed(() => (data.value ? confidenceLabel(data.value.confidence) 
 </script>
 
 <style scoped>
+.row { gap: 14px; margin-bottom: 14px; }
 .forecast-card {
   width: 100%;
+}
+.card-head :deep(.el-tag) {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 11px;
+  font-size: 12px;
 }
 
 .forecast-skeleton {
@@ -151,8 +160,10 @@ const tag = computed(() => (data.value ? confidenceLabel(data.value.confidence) 
 
 .forecast-body {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
 }
 
 .forecast-main {
@@ -163,8 +174,9 @@ const tag = computed(() => (data.value ? confidenceLabel(data.value.confidence) 
 }
 
 .forecast-label {
-  font-size: 13px;
-  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--el-text-color-secondary);
 }
 
 /* 「已达目标」是结论而不是推算值，字重抬高，但不用成功色 —— 放电到达目标
@@ -175,22 +187,25 @@ const tag = computed(() => (data.value ? confidenceLabel(data.value.confidence) 
   color: var(--el-text-color-primary);
 }
 
-/* 主数值：比指标卡的字号略小 —— 它是"推算值"，视觉权重不应压过 SOC 这种实测值。 */
+/* 主数值：设计稿 .forecast-value 22px/600/30px —— 作为独立卡片的结论值呈现。 */
 .forecast-value {
-  font-size: 24px;
+  font-size: 22px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 30px;
   color: var(--el-text-color-primary);
   font-variant-numeric: tabular-nums;
 }
 
 .forecast-target {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--el-text-color-secondary);
 }
 
 .forecast-range {
   margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--el-text-color-secondary);
 }
 
 .forecast-empty {
@@ -202,6 +217,7 @@ const tag = computed(() => (data.value ? confidenceLabel(data.value.confidence) 
 
 .forecast-empty-main {
   font-size: 14px;
+  font-weight: 600;
   color: var(--el-text-color-regular);
 }
 
@@ -212,6 +228,7 @@ const tag = computed(() => (data.value ? confidenceLabel(data.value.confidence) 
 }
 
 @media (max-width: 768px) {
+  .forecast-range { text-align: left; }
   .forecast-value {
     font-size: 20px;
   }

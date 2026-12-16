@@ -110,7 +110,9 @@ import ActionForm from './ActionForm.vue'
 import ActionConfirmationDialog from './ActionConfirmationDialog.vue'
 const props = defineProps<{ deviceId: number }>()
 const store = useDeviceOperationStore(); const ws = useWebSocketStore(); const submitting = ref(''); const selectedAction = ref<ActionDefinition | null>(null); const selectedParams = ref<Record<string, unknown>>({}); const formVisible = ref(false); const confirmationVisible = ref(false)
-const catalog = computed(() => store.catalogs.get(props.deviceId) ?? []); const history = computed(() => store.histories.get(props.deviceId) ?? []); const selectedKey = ref('')
+// 带 SettingSpec 的动作由设备「参数设置」页签呈现，通用受控操作列表不再重复平铺；
+// 其他设备没有 SettingSpec，行为不变。
+const catalog = computed(() => (store.catalogs.get(props.deviceId) ?? []).filter(item => !item.definition.setting)); const history = computed(() => store.histories.get(props.deviceId) ?? []); const selectedKey = ref('')
 // 2026-10-15（布局修复）：历史条数上限。
 // 后端 List 默认返回 50 条，而每条 ~61px ⇒ 3050px；实测 32 条已 4508px。
 // 这里只渲染最近 HISTORY_LIMIT 条，其余仍在容器内滚动可见（数据不丢，仅限制首屏量）。

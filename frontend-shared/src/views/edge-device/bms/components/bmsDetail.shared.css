@@ -17,25 +17,40 @@
  *      这正是"父样式打不进子组件"的必经处理，不是重复声明。
  */
 
+/* 设计稿视觉基线（designs/inverter-settings-2026-12-16/bms.html + design.css）：
+   卡片圆角 10px、阴影 0 2px 12px rgba(0,0,0,.06)。在 .bms-detail-page 作用域内覆盖
+   现有 theme token（--radius-md / --shadow-sm），只影响 BMS 详情页，不改全局主题；
+   暗色主题下单独收一档阴影，避免浅色阴影在大面积深底上「发灰」。 */
+.bms-detail-page {
+  --radius-md: 10px;
+  --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.06);
+}
+html.dark .bms-detail-page,
+[data-theme="dark"] .bms-detail-page,
+.dark-theme .bms-detail-page {
+  --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.32);
+}
+
 /* 卡片语言（沿用 .card / card-head） */
 .card {
   background: var(--card-bg);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-sm);
-  padding: 16px 20px;
+  padding: 16px 18px;
   min-width: 0;
 }
-.card-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-.card-title { font-weight: 600; font-size: 14px; color: var(--el-text-color-primary); }
-.card-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.card-head { display: flex; align-items: flex-start; gap: 4px 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.card-head-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.card-title { font-weight: 600; font-size: 15px; line-height: 22px; color: var(--el-text-color-primary); }
+.card-hint { font-size: 12px; line-height: 18px; color: var(--el-text-color-secondary); }
 .head-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.card-note { margin: 0 0 12px; font-size: 12px; line-height: 1.7; color: var(--el-text-color-secondary); }
+.card-note { margin: 0 0 10px; font-size: 12px; line-height: 18px; color: var(--el-text-color-secondary); }
 .card-note code { font-size: 11px; background: var(--el-fill-color-light); border-radius: 3px; padding: 1px 5px; }
 .card-note b { color: var(--el-text-color-primary); }
-.card-footnote { margin: 12px 0 0; font-size: 12px; line-height: 1.7; color: var(--el-text-color-secondary); }
+.card-footnote { margin: 10px 0 0; font-size: 11px; line-height: 17px; color: var(--el-text-color-secondary); }
 .card-footnote b { color: var(--el-text-color-primary); }
-.mono-badge { font-family: 'SF Mono', Consolas, Monaco, monospace; font-size: 11px; color: var(--el-text-color-secondary); background: var(--el-fill-color-light); border-radius: 4px; padding: 2px 8px; }
+.mono-badge { font-family: ui-monospace, 'SF Mono', Consolas, Monaco, monospace; font-size: 11px; color: var(--el-text-color-secondary); white-space: nowrap; }
 .alert-detail { margin-top: 4px; font-size: 12px; line-height: 1.6; }
 .inline-alert { margin: 8px 0; }
 

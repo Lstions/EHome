@@ -134,6 +134,84 @@ func jiabaidaFieldParameters(fields []jiabaidaField) []ControlParameter {
 	return params
 }
 
+// jiabaidaFieldLabels 是参数设置页使用的字段中文名；未登记的字段回退显示原始参数名。
+var jiabaidaFieldLabels = map[string]string{
+	"cell_ov_protect": "单体过压保护", "cell_ov_release": "单体过压恢复",
+	"cell_uv_protect": "单体欠压保护", "cell_uv_release": "单体欠压恢复",
+	"pack_ov_protect": "整组过压保护", "pack_ov_release": "整组过压恢复",
+	"pack_uv_protect": "整组欠压保护", "pack_uv_release": "整组欠压恢复",
+	"cell_ov_delay": "单体过压延时", "cell_uv_delay": "单体欠压延时",
+	"pack_ov_delay": "整组过压延时", "pack_uv_delay": "整组欠压延时",
+	"chg_ot_protect": "充电过温保护", "chg_ot_release": "充电过温恢复",
+	"chg_ut_protect": "充电低温保护", "chg_ut_release": "充电低温恢复",
+	"dis_ot_protect": "放电过温保护", "dis_ot_release": "放电过温恢复",
+	"dis_ut_protect": "放电低温保护", "dis_ut_release": "放电低温恢复",
+	"chg_ot_delay": "充电过温延时", "chg_ut_delay": "充电低温延时",
+	"dis_ot_delay": "放电过温延时", "dis_ut_delay": "放电低温延时",
+	"chg_oc_protect": "充电过流保护", "chg_oc_delay": "充电过流延时",
+	"chg_oc_release_delay": "充电过流恢复延时", "dis_oc_protect": "放电过流保护",
+	"dis_oc_delay": "放电过流延时", "dis_oc_release_delay": "放电过流恢复延时",
+	"short_circuit_protect": "短路保护", "hardware_oc_protect": "硬件过流保护",
+	"short_circuit_release": "短路保护恢复",
+	"function_config":       "功能配置位", "ntc_config": "NTC 配置",
+	"cell_count_config": "串数配置", "shunt_resistance": "采样电阻",
+	"balance_start_voltage": "均衡开启电压", "balance_diff": "均衡压差",
+	"gps_shutdown_voltage": "静置放电保护电压", "gps_shutdown_delay": "静置放电保护延时",
+	"nominal_capacity_cfg": "额定容量", "cycle_capacity_cfg": "循环容量",
+	"cell_full_voltage": "单体满充电压", "cell_empty_voltage": "单体放空电压",
+	"self_discharge_rate": "自放电率", "soc100_voltage": "SOC 100% 电压",
+	"soc0_voltage": "SOC 0% 电压",
+}
+
+// jiabaidaSettingFields 把 F2/F3 字段表转成设置面板元数据（中文标签、单位、显示精度）。
+func jiabaidaSettingFields(fields []jiabaidaField) []SettingField {
+	out := make([]SettingField, 0, len(fields))
+	for _, f := range fields {
+		label := jiabaidaFieldLabels[f.Name]
+		if label == "" {
+			label = f.Name
+		}
+		precision := uint8(0)
+		switch {
+		case f.Temp:
+			precision = 1
+		case f.Scale == 0.01:
+			precision = 2
+		case f.Scale == 0.1:
+			precision = 1
+		}
+		scale := f.Scale
+		offset := 0.0
+		if f.Temp {
+			scale = 0.1
+			offset = -273.15
+		}
+		if scale == 0 {
+			scale = 1
+		}
+		description := ""
+		if !f.Parse {
+			description = "设备读取不返回该字段，需手工填写"
+		}
+		out = append(out, SettingField{
+			Param: f.Name, Label: label, Description: description, ReadbackSensor: f.Name,
+			Unit: f.Unit, Precision: precision, Scale: scale, Offset: offset,
+		})
+	}
+	return out
+}
+
+func jiabaidaResistanceSettingFields() []SettingField {
+	out := make([]SettingField, 0, 30)
+	for i := 1; i <= 30; i++ {
+		out = append(out, SettingField{
+			Param: fmt.Sprintf("resistance_%d", i), Label: fmt.Sprintf("电芯内阻 #%d", i),
+			ReadbackSensor: fmt.Sprintf("cell_resistance_%d", i), Unit: "mΩ", Precision: 1, Scale: 0.1,
+		})
+	}
+	return out
+}
+
 // jiabaidaF2Parameters declares the writable protection-parameter fields of
 // the 53-byte F2 block.  Names match parse0xF2 so the readback verifier can
 // reconcile write→read 1:1.

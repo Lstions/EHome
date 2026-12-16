@@ -79,8 +79,8 @@ const props = defineProps<{
 /** 折叠态摘要上抛给父页的折叠头（§3.2） */
 const emit = defineEmits<{ (e: 'summary', text: string): void }>()
 
-/** 画布高（px）：全宽出血后这里只给「4 条网格 + 一行时刻」留位置 */
-const PLOT_H = 180
+/** 画布高（px）：设计稿 bms.html 三列趋势卡的图表容器约 120px（全宽出血档自动切紧凑排版） */
+const PLOT_H = 120
 /**
  * 量程：基准下限 20℃、上限 50℃（45℃ 告警线位置由 ECharts 自己算）。
  *
@@ -287,17 +287,17 @@ watch(() => [props.deviceId, props.online, props.timeRange, props.customRange], 
 .state-line.is-error { color: var(--el-color-danger); align-items: flex-start; padding-top: 8px; }
 .err-text { flex: 1; min-width: 0; overflow-wrap: anywhere; text-align: left; }
 
-/* 读数条：图例 + 当前值合体，26px（低于 10px 字号是硬下限，这里 11px） */
+/* 读数条：图例 + 当前值合体，22px 胶囊（设计稿标签 pill 档；低于 10px 字号是硬下限，这里 11px） */
 .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 26px;
+  min-height: 22px;
   padding: 0 8px;
-  border: 1px solid var(--border-color, var(--el-border-color));
-  border-radius: 13px;
-  background: var(--bg-color-overlay, var(--el-bg-color-overlay));
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 11px;
+  background: var(--el-fill-color-lighter);
   font-size: 11px;
   line-height: 1;
   color: var(--text-color-regular, var(--el-text-color-regular));

@@ -71,12 +71,14 @@ func (d *JiabaidaBMSDriver) ControlActions() []ControlAction {
 			Description: "F2 写：进工厂→写 53 字节参数块(含 CRC-16)→读回对账→退出(2828 初始化)",
 			Semantics:   "set", Enabled: true, Risk: "critical", ExecutionShape: "bounded_sequence", Verification: "readback",
 			AtMostOnce: true, MaxSteps: 4,
-			Parameters: jiabaidaF2Parameters()},
+			Parameters: jiabaidaF2Parameters(),
+			Setting:    &SettingSpec{Group: "protection", ReadAction: "read_protection_parameters", Fields: jiabaidaSettingFields(jiabaidaF2Fields())}},
 		ControlAction{ID: "write_system_parameters", Version: 1, Name: "写入 BMS 系统参数",
 			Description: "F3 写：进工厂→写 52 字节参数块(含 CRC-16)→读回对账→退出(2828 初始化)",
 			Semantics:   "set", Enabled: true, Risk: "critical", ExecutionShape: "bounded_sequence", Verification: "readback",
 			AtMostOnce: true, MaxSteps: 4,
-			Parameters: jiabaidaF3Parameters()},
+			Parameters: jiabaidaF3Parameters(),
+			Setting:    &SettingSpec{Group: "system", ReadAction: "read_system_parameters", Fields: jiabaidaSettingFields(jiabaidaF3Fields())}},
 	)
 	// -----------------------------------------------------------------------
 	// MOS test / balance / buzzer / alarm / EDV / custom / resistance / timing
@@ -127,7 +129,12 @@ func (d *JiabaidaBMSDriver) ControlActions() []ControlAction {
 				{Name: "custom_1", Type: "integer", Required: true, Minimum: floatPtr(0), Maximum: floatPtr(65535)},
 				{Name: "custom_2", Type: "integer", Required: true, Minimum: floatPtr(0), Maximum: floatPtr(65535)},
 				{Name: "custom_3", Type: "integer", Required: true, Minimum: floatPtr(0), Maximum: floatPtr(65535)},
-			}},
+			},
+			Setting: &SettingSpec{Group: "identity", ReadAction: "read_custom_attributes", Fields: []SettingField{
+				{Param: "custom_1", Label: "自定义属性 1", ReadbackSensor: "custom_attr_1"},
+				{Param: "custom_2", Label: "自定义属性 2", ReadbackSensor: "custom_attr_2"},
+				{Param: "custom_3", Label: "自定义属性 3", ReadbackSensor: "custom_attr_3"},
+			}}},
 		ControlAction{ID: "read_custom_attributes", Version: 1, Name: "读取自定义属性",
 			Description: "F0 读 3 个 uint16 自定义字段",
 			Semantics:   "read", Risk: "low", Enabled: true,
@@ -136,7 +143,8 @@ func (d *JiabaidaBMSDriver) ControlActions() []ControlAction {
 			Description: "F6 写 30 串内阻(0.1mΩ 有符号) + 读回对账；协议固定 30 串，参数为 30 个标量（catalog schema 仅支持标量参数）",
 			Semantics:   "set", Enabled: true, Risk: "high", ExecutionShape: "bounded_sequence", Verification: "readback",
 			AtMostOnce: true, MaxSteps: 2,
-			Parameters: jiabaidaResistanceParameters()},
+			Parameters: jiabaidaResistanceParameters(),
+			Setting:    &SettingSpec{Group: "identity", ReadAction: "read_internal_resistance", Fields: jiabaidaResistanceSettingFields()}},
 		ControlAction{ID: "set_static_correction_time", Version: 1, Name: "设置静态修正时间",
 			Description: "F7 写入静态修正时间(分钟)",
 			Semantics:   "set", Enabled: true, Risk: "low", ExecutionShape: "bounded_sequence", Verification: "ack",
@@ -183,7 +191,10 @@ func (d *JiabaidaBMSDriver) ControlActions() []ControlAction {
 			AtMostOnce: true, MaxSteps: 4,
 			Parameters: []ControlParameter{
 				{Name: "sn", Type: "string", Required: true, MinLength: uint32Ptr(1), MaxLength: uint32Ptr(31)},
-			}},
+			},
+			Setting: &SettingSpec{Group: "identity", ReadAction: "read_sn", Fields: []SettingField{
+				{Param: "sn", Label: "SN 码", ReadbackSensor: "sn"},
+			}}},
 	)
 	// RiskReason 是规则创建/风险确认处展示的可读原因。风险等级仍由 Risk 决定，
 	// 这里只补"为什么危险"，避免前端只能显示光秃秃的"风险"。

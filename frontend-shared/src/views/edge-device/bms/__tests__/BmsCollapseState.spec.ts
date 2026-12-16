@@ -4,8 +4,8 @@ import { resolve } from 'node:path'
 import { ref, nextTick, h } from 'vue'
 import { mount } from '@vue/test-utils'
 import { useCollapseState } from '@/composables/useCollapseState'
-import CollapseBlock from '@/views/edge-device/bms/CollapseBlock.vue'
-import collapseBlockSource from '@/views/edge-device/bms/CollapseBlock.vue?raw'
+import CollapseBlock from '@/views/edge-device/shared/deviceOperations/CollapseBlock.vue'
+import collapseBlockSource from '@/views/edge-device/shared/deviceOperations/CollapseBlock.vue?raw'
 
 /**
  * 纯搬移式拆分（2026-11-12）后，「页面源码」= 页面 + 拆分产物。
@@ -20,10 +20,12 @@ const BMS_DETAIL_SOURCE_FILES = [
   'src/views/edge-device/bms/components/BmsStatusCards.vue',
   'src/views/edge-device/bms/components/BmsCellVoltageCard.vue',
   'src/views/edge-device/bms/components/BmsTemperatureCard.vue',
-  'src/views/edge-device/bms/components/BmsOpsHistorySection.vue',
   'src/views/edge-device/bms/composables/useBmsRealtime.ts',
   'src/views/edge-device/bms/composables/useBmsMosControl.ts',
   'src/views/edge-device/bms/composables/useBmsOperations.ts',
+  'src/views/edge-device/shared/deviceOperations/DeviceOpsHistorySection.vue',
+  'src/views/edge-device/shared/deviceOperations/useDeviceOperations.ts',
+  'src/views/edge-device/shared/deviceOperations/deviceOperationModel.ts',
   'src/views/edge-device/bms/composables/bmsOperationModel.ts',
   'src/views/edge-device/bms/bmsProtection.ts',
   'src/views/edge-device/bms/bmsFormat.ts',

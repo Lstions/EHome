@@ -81,19 +81,20 @@ type Definition struct {
 	RiskLevel RiskLevel `json:"risk_level"`
 	// RequiresConfirmation 是 RiskLevel 的对外派生字段, 供前端直接消费,
 	// 使前端不必持有任何风险字面量 (方案 §3.4 D1 / §8 F-5)。
-	RequiresConfirmation bool             `json:"requires_confirmation"`
-	ExecutionShape       string           `json:"execution_shape"`
-	Verification         string           `json:"verification"`
-	AtMostOnce           bool             `json:"at_most_once"`
-	MaxSteps             uint8            `json:"max_steps"`
-	Enabled              bool             `json:"enabled"`
-	Transport            string           `json:"transport"`
-	InputSchema          ParameterSchema  `json:"input_schema"`
-	Presets              []map[string]any `json:"presets,omitempty"`
-	AvailabilityCode     string           `json:"availability_code,omitempty"`
-	AvailabilityReason   string           `json:"availability_reason,omitempty"`
-	SingleStep           SingleStep       `json:"-"`
-	Plan                 BoundedPlan      `json:"-"`
+	RequiresConfirmation bool                 `json:"requires_confirmation"`
+	ExecutionShape       string               `json:"execution_shape"`
+	Verification         string               `json:"verification"`
+	AtMostOnce           bool                 `json:"at_most_once"`
+	MaxSteps             uint8                `json:"max_steps"`
+	Enabled              bool                 `json:"enabled"`
+	Transport            string               `json:"transport"`
+	InputSchema          ParameterSchema      `json:"input_schema"`
+	Presets              []map[string]any     `json:"presets,omitempty"`
+	Setting              *drivers.SettingSpec `json:"setting,omitempty"`
+	AvailabilityCode     string               `json:"availability_code,omitempty"`
+	AvailabilityReason   string               `json:"availability_reason,omitempty"`
+	SingleStep           SingleStep           `json:"-"`
+	Plan                 BoundedPlan          `json:"-"`
 	compiler             Compiler
 	addressCompiler      AddressCompiler
 	planCompiler         PlanCompiler
@@ -648,9 +649,19 @@ func NewBuiltInRegistry(driverRegistry *drivers.Registry) *Registry {
 					exposure = "automation"
 				}
 			}
+			// SettingSpec.Fields must never reach the browser as JSON null: the
+			// front-end iterates it. Normalise nil to an empty array at the single
+			// definition boundary so every driver (now and future) is covered.
+			setting := action.Setting
+			if setting != nil && setting.Fields == nil {
+				normalised := *setting
+				normalised.Fields = []drivers.SettingField{}
+				setting = &normalised
+			}
 			if err := r.Register(Definition{ID: action.ID, Version: action.Version, Name: action.Name,
 				Description: action.Description, DeviceType: deviceType, Semantics: action.Semantics,
 				Exposure: exposure, Risk: action.Risk, RiskReason: action.RiskReason, Presets: action.Presets,
+				Setting:        setting,
 				ExecutionShape: action.ExecutionShape, Verification: action.Verification,
 				AtMostOnce: action.AtMostOnce, MaxSteps: action.MaxSteps, Enabled: enabled, Transport: ChannelCmdV2Adapter,
 				AvailabilityCode: action.AvailabilityCode, AvailabilityReason: action.AvailabilityReason,

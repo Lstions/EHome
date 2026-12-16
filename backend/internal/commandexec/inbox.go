@@ -166,6 +166,9 @@ func (s *Service) recordInbox(ctx context.Context, event InboxEvent, finalizer I
 		if IsTerminal(to) {
 			execution.CompletedAt = &now
 			execution.FinalReason = event.EventType
+			if event.FailureDetail != "" {
+				execution.FailureDetail = event.FailureDetail
+			}
 			if to == StatusSucceeded && event.VerifiedResultJSON != "" {
 				execution.VerifiedResultJSON = event.VerifiedResultJSON
 			}

@@ -109,12 +109,14 @@ func TestTechfineRegistryIsSingleSourceOfTruth(t *testing.T) {
 		seenWire[c.Wire] = true
 	}
 
-	// --- ControlActions 必须与注册表逐条一致 ---
+	// --- ControlActions 的前半段必须与只读注册表逐条一致；后半段是设置动作 ---
 	actions := d.ControlActions()
-	if len(actions) != len(techfineCommands) {
-		t.Fatalf("ControlActions 返回 %d 条，注册表 %d 条", len(actions), len(techfineCommands))
+	wantActions := len(techfineCommands) + len(techfineSettings) + len(techfineMaintenanceActions())
+	if len(actions) != wantActions {
+		t.Fatalf("ControlActions 返回 %d 条，期望 %d 条（只读 + 设置 + 维护）", len(actions), wantActions)
 	}
-	for i, act := range actions {
+	for i := range techfineCommands {
+		act := actions[i]
 		c := &techfineCommands[i]
 		if act.ID != c.ID {
 			t.Errorf("ControlActions[%d].ID=%q，注册表=%q（顺序/内容漂移）", i, act.ID, c.ID)
@@ -128,6 +130,30 @@ func TestTechfineRegistryIsSingleSourceOfTruth(t *testing.T) {
 		}
 		if act.ReadSize == 0 || act.RXTimeoutMS == 0 {
 			t.Errorf("%s: ReadSize/RXTimeoutMS 必须非零", c.ID)
+		}
+	}
+	for i := len(techfineCommands); i < len(actions); i++ {
+		act := actions[i]
+		if _, ok := techfineSettingByID[act.ID]; ok {
+			if act.Semantics != "set" || act.Setting == nil || act.AvailabilityCode != "" {
+				t.Errorf("设置动作 %q 必须以可执行设置形态出现: %+v", act.ID, act)
+			}
+			continue
+		}
+		if act.Setting == nil || act.Setting.Group != "maintenance" {
+			t.Errorf("维护动作 %q 未按维护设置形态注册: %+v", act.ID, act)
+			continue
+		}
+		// reset_system 需观察类校验（复位后离线再上线），当前引擎不支持；
+		// 必须显式 gated 并给出原因，其余维护动作必须可直接执行。
+		if act.ID == "reset_system" {
+			if act.AvailabilityCode == "" || act.AvailabilityReason == "" {
+				t.Errorf("reset_system 必须显式标注暂不可用原因: %+v", act)
+			}
+			continue
+		}
+		if act.AvailabilityCode != "" {
+			t.Errorf("维护动作 %q 不应带 AvailabilityCode（会永久禁用）: %+v", act.ID, act)
 		}
 	}
 

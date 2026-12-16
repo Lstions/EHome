@@ -468,9 +468,17 @@ func TestTechfine_ControlActionsAreEnabledReads(t *testing.T) {
 	d := &TechfineInverterDriver{}
 	var _ ControlActionProvider = d
 	var _ ControlActionVerifier = d
-	actions := d.ControlActions()
+	var _ ControlActionCompiler = d
+	var _ ControlActionPlanCompiler = d
+	allActions := d.ControlActions()
+	actions := make([]ControlAction, 0, 11)
+	for _, action := range allActions {
+		if action.Semantics == "read" {
+			actions = append(actions, action)
+		}
+	}
 	if len(actions) != 11 {
-		t.Fatalf("got %d actions, want 11", len(actions))
+		t.Fatalf("got %d read actions, want 11", len(actions))
 	}
 	wantCommands := map[string]string{
 		"read_status": "HSTS\r", "read_grid": "HGRID\r", "read_output": "HOP\r",

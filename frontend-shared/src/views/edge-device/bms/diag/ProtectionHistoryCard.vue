@@ -187,7 +187,7 @@ watch(() => [props.deviceId, props.online], load)
 .diag-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -198,6 +198,12 @@ watch(() => [props.deviceId, props.online], load)
   min-height: 28px;
 }
 .diag-total {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 12px;
+  background: var(--el-fill-color-lighter);
   font-size: 12px;
   color: var(--el-text-color-regular);
   font-variant-numeric: tabular-nums;
@@ -261,7 +267,7 @@ watch(() => [props.deviceId, props.online], load)
 .bar-label {
   flex: 0 0 62px;
   font-size: 11px;
-  color: var(--el-text-color-regular);
+  color: var(--el-text-color-secondary);
   /* 中文不逐字竖排；62px 够放「前端 IC 错误」以外的所有名称（该名称允许换行不截断） */
   word-break: keep-all;
   line-height: 1.25;
@@ -269,17 +275,17 @@ watch(() => [props.deviceId, props.online], load)
 .bar-track {
   flex: 1 1 auto;
   min-width: 24px;
-  height: 7px;
-  border-radius: 4px;
+  height: 6px;
+  border-radius: 3px;
   background: var(--el-fill-color);
   overflow: hidden;
 }
 .bar-fill {
   display: block;
   height: 100%;
-  border-radius: 4px;
-  /* 触发用 warning（需要关注），不用 danger（不是正在告警） */
-  background: var(--el-color-warning);
+  border-radius: 3px;
+  /* 触发用 warning 的浅档（设计稿 .history-bars .on 的暖色柱），不用 danger（不是正在告警） */
+  background: var(--el-color-warning-light-3);
 }
 .bar-count {
   flex: 0 0 auto;

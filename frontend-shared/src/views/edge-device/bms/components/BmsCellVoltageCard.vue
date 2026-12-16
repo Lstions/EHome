@@ -4,8 +4,10 @@
   <section class="row cell-chart-row">
     <div class="card cell-card">
       <div class="card-head">
-        <span class="card-title">电芯电压分布</span>
-        <span class="card-hint">{{ cells.length }} 串 · 单位 V</span>
+        <div class="card-head-main">
+          <span class="card-title">电芯电压分布</span>
+          <span class="card-hint">{{ cells.length }} 串 · 单位 V</span>
+        </div>
         <span v-if="cells.length" class="head-right cell-summary">
           最高 <b class="txt-warning">#{{ maxCell.index }} {{ maxCell.voltage.toFixed(3) }}V</b>
           · 最低 <b class="txt-secondary">#{{ minCell.index }} {{ minCell.voltage.toFixed(3) }}V</b>
@@ -63,15 +65,17 @@ defineProps<{
 
 <style scoped>
 /* ══════════ 电芯电压分布（图表复用旧页 BmsCellVoltageChart） ══════════ */
+.row.cell-chart-row { gap: 14px; margin-bottom: 14px; }
 .cell-chart-row > .cell-card  { flex: 1 1 100%; }   /* 图表卡独占一行 */
 .cell-summary { font-size: 12px; color: var(--el-text-color-secondary); }
+.cell-summary b { font-weight: 600; }
 /* 固定高度：图表异步渲染不得改变卡片高度（本页依赖 overflow-anchor:none 防跳动）。
    图表卡独占一行（.cell-chart-row），不再有"同排矮卡"要迁就，故恢复到 300px 的可读高度。 */
 .cell-chart-host { height: 300px; }
 .cell-chart-empty { height: 300px; display: flex; align-items: center; justify-content: center; color: var(--el-text-color-secondary); font-size: 12px; }
-.cell-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: var(--el-text-color-secondary); }
+.cell-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; font-size: 11px; color: var(--el-text-color-secondary); }
 .lg { display: inline-flex; align-items: center; gap: 5px; }
-.swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 /* 与 BmsCellVoltageChart 口径一致：正常=成功色，>3.6V=告警色，<3.0V=危险色 */
 .swatch-normal { background: var(--el-color-success); }
 .swatch-high { background: var(--el-color-warning); }

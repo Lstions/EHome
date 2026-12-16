@@ -1,5 +1,5 @@
 <template>
-  <el-card shadow="hover">
+  <el-card shadow="never" class="device-info-card">
     <template #header><span>基本信息</span></template>
     <div v-if="isMobile" class="mobile-info-list">
       <div class="mobile-info-row">
@@ -154,6 +154,27 @@ function formatTime(time: string | null | undefined) {
 </script>
 
 <style scoped>
+.device-info-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  box-shadow: var(--dp-shadow);
+}
+.device-info-card :deep(.el-card__header) {
+  padding: 16px 18px 10px;
+  border-bottom: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.device-info-card :deep(.el-card__body) { padding: 0 18px 16px; }
+.device-info-card :deep(.el-descriptions__label) {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-text-color-secondary);
+  background: var(--bg-color-secondary);
+}
+.device-info-card :deep(.el-descriptions__content) { font-size: 12px; }
 .node-link {
   color: var(--el-color-primary);
   text-decoration: none;

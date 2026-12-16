@@ -103,8 +103,8 @@ const rangeMode = computed(() => props.timeRange || '24h')
 /** 折叠态摘要上抛给父页的折叠头（§3.2）—— 契约不变 */
 const emit = defineEmits<{ (e: 'summary', text: string): void }>()
 
-/** 画布高度（与 SocCurrentChart 的两区几何 96 / 16 / 44 配套） */
-const PLOT_H = 196
+/** 画布高度：设计稿 bms.html 三列趋势卡的图表容器约 120px（SocCurrentChart 按高度等比压缩双区） */
+const PLOT_H = 120
 
 /** X 轴刻度间隔随窗口自适应（1h→15min，24h→6h，7d→1 天）：7d 固定 6h 会给出 ~29 个刻度 */
 const xMaxIntervalMs = computed(() => {
@@ -297,10 +297,10 @@ defineExpose({
   .diag-plot { margin: 0 calc(-1 * var(--diag-text-pad, 12px)); }
 }
 
-/* 固定高度画布区：三态占位与图表同高（196px） */
+/* 固定高度画布区：三态占位与图表同高（120px） */
 .diag-plot {
   position: relative;
-  height: var(--plot-h, 196px);
+  height: var(--plot-h, 120px);
   min-width: 0;
 }
 .state-line {

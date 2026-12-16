@@ -19,10 +19,12 @@ const BMS_DETAIL_SOURCE_FILES = [
   'src/views/edge-device/bms/components/BmsStatusCards.vue',
   'src/views/edge-device/bms/components/BmsCellVoltageCard.vue',
   'src/views/edge-device/bms/components/BmsTemperatureCard.vue',
-  'src/views/edge-device/bms/components/BmsOpsHistorySection.vue',
   'src/views/edge-device/bms/composables/useBmsRealtime.ts',
   'src/views/edge-device/bms/composables/useBmsMosControl.ts',
   'src/views/edge-device/bms/composables/useBmsOperations.ts',
+  'src/views/edge-device/shared/deviceOperations/DeviceOpsHistorySection.vue',
+  'src/views/edge-device/shared/deviceOperations/useDeviceOperations.ts',
+  'src/views/edge-device/shared/deviceOperations/deviceOperationModel.ts',
   'src/views/edge-device/bms/composables/bmsOperationModel.ts',
   'src/views/edge-device/bms/bmsProtection.ts',
   'src/views/edge-device/bms/bmsFormat.ts',
@@ -218,7 +220,7 @@ describe('DeviceHeader mobile overflow dropdown (P1-5, 2026-10-21 统一页头�
   })
 
   it('把 编辑/同步到 HA/删除 收进 ⋯ 菜单，窄屏只留刷新主按钮', () => {
-    expect(deviceHeaderSource).toMatch(/<el-dropdown-item v-if="showEdit" command="edit"[\s\S]*?编辑<\/el-dropdown-item>/)
+    expect(deviceHeaderSource).toMatch(/<el-dropdown-item v-if="showEdit" command="edit"[\s\S]*?编辑设备<\/el-dropdown-item>/)
     expect(deviceHeaderSource).toMatch(/<el-dropdown-item v-if="showSync" command="syncToHA"[\s\S]*?同步到 HA[\s\S]*?<\/el-dropdown-item>/)
     expect(deviceHeaderSource).toMatch(/<el-dropdown-item v-if="showDelete" command="delete"[\s\S]*?删除[\s\S]*?<\/el-dropdown-item>/)
     // 刷新数据是移动端保留的主按钮，不进下拉
@@ -226,7 +228,9 @@ describe('DeviceHeader mobile overflow dropdown (P1-5, 2026-10-21 统一页头�
   })
 
   it('保留桌面完整操作组；刷新在窄屏独占第二行、桌面在操作组内（两种结构都不能丢）', () => {
-    expect(deviceHeaderSource).toMatch(/<div v-if="!isMobile" class="dh-actions">[\s\S]*?type="primary" :icon="Refresh"/)
+    // 2026-12-16 设计稿：页头操作统一为描边按钮（刷新不再是主色按钮，也不带 icon），
+    // 但桌面完整操作组与「刷新」入口必须保留。
+    expect(deviceHeaderSource).toMatch(/<div v-if="!isMobile" class="dh-actions">[\s\S]*?class="dh-action"[\s\S]*?刷新/)
     expect(deviceHeaderSource).toMatch(/<div v-if="isMobile" class="dh-mobile-actions">[\s\S]*?class="dh-refresh"/)
     // 窄屏主操作固定 36px 档（粗指针 44px），不再被 flex 压成 28px
     expect(deviceHeaderSource).toMatch(/\.dh-refresh \{[\s\S]{0,300}?height: 36px;/)

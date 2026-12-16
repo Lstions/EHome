@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>逆变器 · 参数设置设计稿</title>
+<link rel="stylesheet" href="design.css">
+</head>
+<body>
+<header class="appbar">
+  <div class="logo">E</div>
+  <div class="brand">EHome</div>
+  <div class="crumb"><span>边缘设备</span><span class="sep">/</span><span>逆变器</span><span class="sep">/</span><b>参数设置</b></div>
+  <div class="device-switch"><a class="device-link" href="bms.html">电池 BMS</a><a class="device-link active" href="index.html">逆变器</a></div>
+  <div class="right"><span class="demo-pill">设计稿 · 演示数据</span></div>
+</header>
+<main class="page">
+  <div class="device-header">
+    <div>
+      <div class="title-row">
+        <button class="back-btn" title="返回" aria-label="返回">←</button>
+        <h1>逆变器</h1>
+        <span class="tag tag-ok"><i></i>在线</span>
+        <span class="tag tag-info">泰琪丰 GB3024</span>
+      </div>
+      <div class="sub"><span>节点 F0F5BD02DD84</span><span>·</span><span>通道 UART1</span><span>·</span><span>设备号 1</span><span>·</span><span>协议 V0.5</span></div>
+    </div>
+    <div class="header-actions">
+      <button class="btn" id="syncHaInv">同步到 HA</button>
+      <button class="btn" id="headerRefresh">刷新</button>
+      <button class="btn">编辑设备</button>
+      <button class="btn danger">删除</button>
+    </div>
+  </div>
+  <div class="tabs card" role="tablist" aria-label="逆变器页面">
+    <button class="tab" data-tab="overview" role="tab" aria-selected="false">运行总览</button>
+    <button class="tab active" data-tab="settings" role="tab" aria-selected="true">参数设置</button>
+  </div>
+  <section id="overviewPane" class="pane">
+    <div class="overview-grid">
+      <div class="card stat-card"><div class="stat-label">PV 输入</div><div class="stat-value">193<span class="stat-unit">W</span></div></div>
+      <div class="card stat-card"><div class="stat-label">电池</div><div class="stat-value">53.1<span class="stat-unit">V · 89%</span></div></div>
+      <div class="card stat-card"><div class="stat-label">电网</div><div class="stat-value">231.5<span class="stat-unit">V</span></div></div>
+      <div class="card stat-card"><div class="stat-label">负载</div><div class="stat-value">187<span class="stat-unit">W</span></div></div>
+    </div>
+    <div class="card placeholder-card">运行总览保留现有逆变器详情内容（功率流向、状态告警、MPPT、温度、发电量、历史趋势、轮询配置），并把受控操作改为与 BMS 页相同的按用途分组 + 操作历史。<br>参数与开关控制统一收进「参数设置」页签；页头可在 BMS / 逆变器之间切换预览。</div>
+  </section>
+  <section id="settingsPane" class="pane active">
+    <div class="snapshot card">
+      <div class="snap-left">
+        <span class="status-dot"></span>
+        <span class="snap-title">设置已从设备读取</span>
+        <span class="snap-meta">来源 HEEP1 · 读取于 <span id="snapTime">10:24:05</span></span>
+        <span class="tag tag-info" id="modeChip">当前运行模式：市电模式 (S)</span>
+      </div>
+      <div class="snap-right">
+        <span class="snap-meta" id="dirtyHint">尚未修改</span>
+        <button class="btn sm" id="reloadBtn">重新读取</button>
+      </div>
+    </div>
+    <div class="settings-layout">
+      <div class="settings-main">
+        <div class="group-tabs card" id="groupTabs" role="tablist" aria-label="设置分组"></div>
+        <div id="groupContent"></div>
+        <div class="unsupported-note" id="unsupportedNote">
+          <svg class="lock-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>
+          <div><b>另有 3 项开关暂不开放：</b>自动返回首页、状态切换提示音、故障信息保存。协议没有提供这三项的当前状态回读，避免在页面上展示无法核对的开关，当前版本不提供操作入口。</div>
+        </div>
+      </div>
+      <aside class="settings-side">
+        <div class="card side-card">
+          <h4 class="side-title">读取信息</h4>
+          <div class="kv"><span class="k">回读来源</span><span class="v">HEEP1（设置查询）</span></div>
+          <div class="kv"><span class="k">最近读取</span><span class="v" id="sideTime">10:24:05</span></div>
+          <div class="kv"><span class="k">运行模式</span><span class="v" id="sideMode">市电模式 (S)</span></div>
+          <div class="kv"><span class="k">电池系统</span><span class="v">48 V（自动识别）</span></div>
+          <div class="kv"><span class="k">修改方式</span><span class="v">逐项写入 · 写后回读</span></div>
+        </div>
+        <div class="card side-card">
+          <h4 class="side-title">操作记录 <span class="snap-meta">最近 5 条</span></h4>
+          <div class="history" id="historyList"></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+</main>
+<div id="applyBar" class="apply-bar" role="region" aria-label="应用修改">
+  <div class="apply-summary"><b id="applyCount">已修改 0 项</b><span class="sum-txt" id="applySummary"></span></div>
+  <div class="apply-actions">
+    <button class="btn" id="discardBtn">放弃修改</button>
+    <button class="btn primary" id="applyBtn">应用修改</button>
+  </div>
+</div>
+<div id="confirmModal" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="modal">
+    <div class="modal-head"><div><h3 id="confirmTitle">确认应用修改</h3><p id="confirmSub">以下修改会写入逆变器设置</p></div><button class="btn sm text" id="confirmClose">关闭</button></div>
+    <div class="modal-body" id="confirmBody"></div>
+    <div class="modal-foot"><button class="btn" id="confirmCancel">取消</button><button class="btn primary" id="confirmApply">确认应用</button></div>
+  </div>
+</div>
+<div id="progressModal" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="progressTitle">
+  <div class="modal">
+    <div class="modal-head"><div><h3 id="progressTitle">正在应用修改</h3><p id="progressSub">逐项写入并回读校验设备设置</p></div></div>
+    <div class="modal-body"><div id="progressList"></div><div class="warn-box" id="progressWarn">写入过程中请保持设备在线。每一项都会独立写入并回读；已成功的项不会因后续失败而回滚。</div></div>
+    <div class="modal-foot"><button class="btn primary" id="progressDone" style="display:none">完成</button></div>
+  </div>
+</div>
+<div id="toast" class="toast" role="status"></div>
+<script>
+const INITIAL_SNAPSHOT = {output_voltage:"230",output_frequency:"50",work_mode:"UTI",grid_range:"APL",battery_type:"USER",max_charge_current:60,grid_charge_current:30,charge_voltage:56.4,float_voltage:54.0,low_voltage:44.0,bms_control:true,switch_buzzer:true,switch_overload_bypass:false,switch_overload_restart:false,switch_overtemp_restart:false,switch_backlight:true};
+let snapshot = Object.assign({}, INITIAL_SNAPSHOT);
+let draft = Object.assign({}, INITIAL_SNAPSHOT);
+let activeGroup = "output";
+let activeTab = "settings";
+let pendingAction = null;
+let pendingChanges = [];
+let snapshotTime = "10:24:05";
+const ICONS = {
+  output: `<svg class="ico" viewBox="0 0 24 24"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"></path></svg>`,
+  battery: `<svg class="ico" viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="2"></rect><path d="M22 10v4M6 12h6"></path></svg>`,
+  switches: `<svg class="ico" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="7"></rect><circle cx="8" cy="12" r="2.5"></circle></svg>`,
+  maintenance: `<svg class="ico" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4 2.5-2.5Z"></path></svg>`
+};
+const DEFS = {
+  output_voltage:{group:"output",label:"输出电压",desc:"逆变器输出给负载的交流电压。",type:"enum",options:[{value:"220",label:"220 V"},{value:"230",label:"230 V"},{value:"240",label:"240 V"}],risk:"medium"},
+  output_frequency:{group:"output",label:"输出频率",desc:"系统运行频率，50 Hz 或 60 Hz。",type:"enum",options:[{value:"50",label:"50 Hz"},{value:"60",label:"60 Hz"}],hint:"仅待机模式或市电输出模式可设置（当前为市电模式，可修改）。",risk:"medium"},
+  work_mode:{group:"output",label:"工作模式",desc:"决定市电、太阳能与电池之间的供电优先级。",type:"cards",options:[{value:"UTI",label:"市电优先",sub:"优先使用市电，电池作为后备"},{value:"SUB",label:"太阳能优先",sub:"优先使用太阳能，不足时切换市电"},{value:"SBU",label:"电池优先",sub:"优先使用电池，电量不足时切换市电"}],risk:"medium",riskText:"切换工作模式会改变供电来源"},
+  grid_range:{group:"output",label:"市电输入范围",desc:"市电输入允许的电压与频率窗口。",type:"enum",options:[{value:"APL",label:"APL 宽范围"},{value:"UPS",label:"UPS 窄范围"}],risk:"medium"},
+  battery_type:{group:"battery",label:"电池类型",desc:"AGM 与 FLD 使用设备固定的充电电压；只有「自定义」可修改恒压、浮充与低电锁机电压。",type:"cards",options:[{value:"AGM",label:"AGM 铅酸",sub:"恒压 14.1 V / 浮充 13.5 V（每节）"},{value:"FLD",label:"FLD 注水",sub:"恒压 14.6 V / 浮充 13.5 V（每节）"},{value:"USER",label:"自定义",sub:"允许设置充电电压与锁机电压"}],risk:"medium",riskText:"切换电池类型会改变充电策略"},
+  max_charge_current:{group:"battery",label:"最大充电电流",desc:"电池允许的最大总充电电流。",type:"int",unit:"A",min:10,max:80,step:1,precision:0,risk:"medium"},
+  grid_charge_current:{group:"battery",label:"市电充电电流",desc:"从市电给电池充电时允许的最大电流。",type:"int",unit:"A",min:10,max:60,step:1,precision:0,risk:"medium"},
+  charge_voltage:{group:"battery",label:"恒压充电电压",desc:"电池充电进入恒压阶段的电压设定点，必须高于浮充充电电压。",type:"num",unit:"V",min:48,max:62,step:0.1,precision:1,risk:"medium"},
+  float_voltage:{group:"battery",label:"浮充充电电压",desc:"电池充满后的浮充维持电压，必须低于恒压充电电压。",type:"num",unit:"V",min:48,max:62,step:0.1,precision:1,risk:"medium"},
+  low_voltage:{group:"battery",label:"低电锁机电压",desc:"电池模式下电池电压降至该值时逆变器关机。",type:"num",unit:"V",min:42,max:50,step:0.1,precision:1,risk:"medium"},
+  bms_control:{group:"battery",label:"BMS 控制",desc:"开启后逆变器按 BMS 上报的电压、电流与 SOC 限制充放电；关闭后不再按 BMS 限制执行。",type:"bool",risk:"medium",riskText:"关闭 BMS 控制会改变充放电保护策略"},
+  switch_buzzer:{group:"switch",label:"蜂鸣器",desc:"按键或状态提示时发出蜂鸣声。",type:"bool",risk:"medium",readback:"可回读"},
+  switch_overload_bypass:{group:"switch",label:"市电下过载转旁路",desc:"市电供电时过载后自动切换到旁路输出。",type:"bool",risk:"medium",readback:"可回读"},
+  switch_overload_restart:{group:"switch",label:"过载后自动重启",desc:"输出过载保护后自动尝试重新启动。",type:"bool",risk:"medium",readback:"可回读"},
+  switch_overtemp_restart:{group:"switch",label:"过温后自动重启",desc:"设备过温保护后自动尝试重新启动。",type:"bool",risk:"medium",readback:"可回读"},
+  switch_backlight:{group:"switch",label:"LCD 背光",desc:"设备 LCD 屏幕背光。",type:"bool",risk:"medium",readback:"可回读"}
+};
+const GROUPS = [
+  {id:"output",name:"输出设置",icon:"output",desc:"输出电压、频率与工作模式；修改会影响接入负载。"},
+  {id:"battery",name:"电池设置",icon:"battery",desc:"充电电流、电池类型与充电电压；电池类型为自定义时可修改电压。"},
+  {id:"switch",name:"开关控制",icon:"switches",desc:"可回读的设备行为开关，修改后以设备回读状态为准。"},
+  {id:"maintenance",name:"维护操作",icon:"maintenance",desc:"开机、复位、清除发电量与设备校时。"}
+];
+const MAINTENANCE = [
+  {id:"son",name:"解除远程关机 / 开机",desc:"发送 SON，让逆变器退出远程关机并进入市电模式或电池模式。",btn:"执行",tone:"normal",risk:"medium"},
+  {id:"reset",name:"系统复位",desc:"发送 PF，逆变器复位并重新启动。复位期间设备会短暂离线。",btn:"复位",tone:"danger",risk:"high",riskText:"复位会中断当前输出"},
+  {id:"clear_energy",name:"清除发电量",desc:"发送清除发电量指令，日、月、年与累计发电量清零且不可恢复。",btn:"清除",tone:"danger",risk:"high",riskText:"清除后发电量数据不可恢复"},
+  {id:"sync_time",name:"同步设备时钟",desc:"将设备时钟设置为当前时间，用于发电量按日/月/年统计。",btn:"同步",tone:"normal",risk:"medium"}
+];
+const history = [
+  {time:"10:18:04",name:"读取全部设置",res:"成功",ok:true},
+  {time:"09:52:31",name:"设置最大充电电流",res:"成功",ok:true},
+  {time:"昨天 21:07",name:"设置工作模式",res:"失败",ok:false}
+];
+function labelOf(key,value){const d=DEFS[key];if(d.type==="enum"||d.type==="cards"){const o=d.options.find(x=>x.value===value);return o?o.label:(value===undefined?"":String(value));}if(d.type==="bool")return value?"开启":"关闭";const n=Number(value);return (Number.isFinite(n)?n.toFixed(d.precision||0):value)+" "+(d.unit||"");}
+function rangeHint(d){const p=d.precision||0;return "范围 "+Number(d.min).toFixed(p)+" – "+Number(d.max).toFixed(p)+" "+(d.unit||"");}
+function disabledReason(key){if((key==="charge_voltage"||key==="float_voltage"||key==="low_voltage") && draft.battery_type!=="USER")return "请先把电池类型切换为「自定义」";return "";}
+function fieldError(key){const d=DEFS[key];if(disabledReason(key))return "";const v=draft[key];if(d.type==="int"||d.type==="num"){if(v===null||v===undefined||v===""||!Number.isFinite(Number(v)))return "请输入数值";const n=Number(v);if(n<d.min||n>d.max)return rangeHint(d);}if(key==="charge_voltage"&&Number(draft.charge_voltage)<=Number(draft.float_voltage))return "恒压充电电压必须大于浮充充电电压";if(key==="float_voltage"&&Number(draft.charge_voltage)<=Number(draft.float_voltage))return "浮充充电电压必须低于恒压充电电压";return "";}
+function isChanged(key){if(disabledReason(key))return false;const d=DEFS[key];if(d.type==="int"||d.type==="num")return Number(draft[key])!==Number(snapshot[key]);return draft[key]!==snapshot[key];}
+function getChanges(){return Object.keys(DEFS).filter(isChanged).map(k=>({key:k,def:DEFS[k],from:snapshot[k],to:draft[k]}));}
+function allErrors(){return Object.keys(DEFS).map(k=>({key:k,msg:fieldError(k)})).filter(e=>e.msg);}
+function renderHistory(){const el=document.getElementById("historyList");el.innerHTML=history.slice(0,5).map(h=>`<div class="hist-item"><span class="hist-time">${h.time}</span><div class="hist-body"><div class="hist-name">${h.name}</div><div class="hist-res ${h.ok?"":"bad"}">${h.res}</div></div></div>`).join("");}
+function renderGroupTabs(){const el=document.getElementById("groupTabs");el.innerHTML=GROUPS.map(g=>{const count=g.id==="maintenance"?MAINTENANCE.length:Object.keys(DEFS).filter(k=>DEFS[k].group===g.id).length;return `<button class="group-tab ${activeGroup===g.id?"active":""}" data-group="${g.id}" role="tab" aria-selected="${activeGroup===g.id}">${ICONS[g.icon]}<span>${g.name}</span><span class="group-count">${count}</span></button>`;}).join("");}
+function controlHtml(key){const d=DEFS[key];const v=draft[key];const dis=!!disabledReason(key);if(d.type==="enum"){return `<div class="seg">${d.options.map(o=>`<button class="seg-btn ${String(v)===o.value?"active":""}" data-field="${key}" data-value="${o.value}" ${dis?"disabled":""}>${o.label}</button>`).join("")}</div>`;}
+  if(d.type==="cards"){return `<div class="opt-cards">${d.options.map(o=>`<button class="opt-card ${v===o.value?"active":""}" data-field="${key}" data-value="${o.value}" ${dis?"disabled":""}><b>${o.label}</b><span>${o.sub}</span></button>`).join("")}</div>`;}
+  if(d.type==="bool"){return `<div class="switch-wrap"><label class="switch"><input type="checkbox" data-field="${key}" ${v?"checked":""} ${dis?"disabled":""}><span class="switch-track"></span></label><span class="switch-state">${v?"开启":"关闭"}</span></div>`;}
+  return `<div><div class="num-field"><button class="num-btn" data-step="-1" data-field="${key}" ${dis?"disabled":""} aria-label="减少">−</button><input type="number" data-field="${key}" value="${v}" min="${d.min}" max="${d.max}" step="${d.step}" ${dis?"disabled":""}><span class="unit">${d.unit||""}</span><button class="num-btn" data-step="1" data-field="${key}" ${dis?"disabled":""} aria-label="增加">+</button></div><div class="range-hint">${rangeHint(d)}</div></div>`;
+}
+function fieldRowHtml(key){const d=DEFS[key];const dis=disabledReason(key);const err=fieldError(key);const changed=isChanged(key);let hints="";if(d.hint)hints+=`<div class="field-hint">${d.hint}</div>`;if(dis)hints+=`<div class="field-hint warn">${dis}，当前不可修改。</div>`;if(changed){hints+=`<div class="changed-line">已修改：${labelOf(key,draft[key])}（原 ${labelOf(key,snapshot[key])}）</div>`;}if(err)hints+=`<div class="field-error">${err}</div>`;
+  return `<div class="field-row ${dis?"disabled":""}"><div class="field-info"><div class="field-label">${d.label}${changed?`<span class="tag tag-changed">未应用</span>`:""}${d.readback?`<span class="tag tag-info">${d.readback}</span>`:""}</div><div class="field-desc">${d.desc}</div>${hints}</div><div class="field-control">${controlHtml(key)}</div></div>`;
+}
+function maintenanceHtml(){return `<div class="card"><div class="section-head"><div><h3>维护操作</h3><div class="section-desc">会改变设备当前运行状态的操作；执行前需要确认，并会记录到操作历史。</div></div></div>${MAINTENANCE.map(m=>`<div class="field-row"><div class="field-info"><div class="field-label">${m.name}${m.risk==="high"?`<span class="tag tag-danger">${m.riskText||"高风险"}</span>`:""}</div><div class="field-desc">${m.desc}</div></div><div class="field-control"><button class="btn ${m.tone==="danger"?"danger":""}" data-action="${m.id}">${m.btn}</button></div></div>`).join("")}</div>`;}
+function renderGroup(){const g=GROUPS.find(x=>x.id===activeGroup)||GROUPS[0];const el=document.getElementById("groupContent");if(g.id==="maintenance"){el.innerHTML=maintenanceHtml();return;}const keys=Object.keys(DEFS).filter(k=>DEFS[k].group===g.id);let banner="";if(g.id==="battery")banner=`<div class="info-banner"><span>电池类型为「自定义」时才可修改恒压、浮充与低电锁机电压；AGM / FLD 的充电电压由设备固定。</span></div>`;if(g.id==="switch")banner=`<div class="info-banner"><span>以下开关的当前状态来自设备 HEEP1 回读；修改后逐项写入并回读校验。</span></div>`;el.innerHTML=`<div class="card"><div class="section-head"><div><h3>${g.name}</h3><div class="section-desc">${g.desc}</div></div>${g.id==="battery"?`<span class="section-chip">电池系统 48 V</span>`:""}</div>${banner}${keys.map(fieldRowHtml).join("")}</div>`;}
+function updateChrome(){const changes=getChanges();const errors=allErrors();document.getElementById("dirtyHint").textContent=changes.length?`已修改 ${changes.length} 项`:"尚未修改";document.getElementById("snapTime").textContent=snapshotTime;document.getElementById("sideTime").textContent=snapshotTime;const bar=document.getElementById("applyBar");const applyBtn=document.getElementById("applyBtn");if(changes.length===0){bar.classList.remove("show");applyBtn.disabled=false;document.getElementById("applyCount").textContent="已修改 0 项";document.getElementById("applySummary").textContent="";return;}bar.classList.add("show");document.getElementById("applyCount").textContent=`已修改 ${changes.length} 项`;const txt=changes.slice(0,2).map(c=>`${c.def.label} ${labelOf(c.key,c.from)} → ${labelOf(c.key,c.to)}`).join("；")+(changes.length>2?" 等":"");document.getElementById("applySummary").textContent=errors.length?`有 ${errors.length} 项需要修正：${txt}`:txt;applyBtn.disabled=errors.length>0;}
+function setDraftValue(key,value){draft[key]=value;renderGroup();updateChrome();}
+function clampStep(key,delta){const d=DEFS[key];const cur=Number(draft[key]);const next=Math.min(d.max,Math.max(d.min,cur+delta*(d.step||1)));const rounded=Number(next.toFixed(d.precision||0));setDraftValue(key,rounded);}
+document.getElementById("groupTabs").addEventListener("click",e=>{const btn=e.target.closest("[data-group]");if(!btn)return;activeGroup=btn.dataset.group;renderGroupTabs();renderGroup();updateChrome();});
+document.getElementById("groupContent").addEventListener("click",e=>{const opt=e.target.closest("[data-field][data-value]");if(opt){const key=opt.dataset.field;const val=opt.dataset.value;if(disabledReason(key))return;if(key==="battery_type"&&val!=="USER"){["charge_voltage","float_voltage","low_voltage"].forEach(k=>{draft[k]=snapshot[k];});}setDraftValue(key,val);return;}
+  const stepBtn=e.target.closest(".num-btn[data-step]");if(stepBtn){clampStep(stepBtn.dataset.field,Number(stepBtn.dataset.step));return;}
+  const actBtn=e.target.closest("[data-action]");if(actBtn){const m=MAINTENANCE.find(x=>x.id===actBtn.dataset.action);if(m)openMaintenanceConfirm(m);return;}
+});
+document.getElementById("groupContent").addEventListener("change",e=>{const input=e.target.closest("input[data-field]");if(!input)return;const key=input.dataset.field;if(disabledReason(key))return;const value=input.type==="checkbox"?input.checked:(input.value===""?null:Number(input.value));setTimeout(()=>setDraftValue(key,value),0);});
+document.getElementById("groupContent").addEventListener("input",e=>{const input=e.target.closest("input[type=number][data-field]");if(!input)return;const key=input.dataset.field;if(disabledReason(key))return;draft[key]=input.value===""?null:Number(input.value);updateChrome();});
+function showToast(msg){const el=document.getElementById("toast");el.textContent=msg;el.classList.add("show");clearTimeout(showToast.t);showToast.t=setTimeout(()=>el.classList.remove("show"),2200);}
+function changeRowHtml(c,showRisk){return `<div class="change-item"><span class="change-name">${c.def.label}</span><div class="change-values"><span class="old">${labelOf(c.key,c.from)}</span><span class="arrow">→</span><span class="new">${labelOf(c.key,c.to)}</span>${(showRisk&&c.def.riskText)?`<span class="tag tag-risk" title="${c.def.riskText}">需确认</span>`:""}</div></div>`;}
+function openConfirm(){pendingChanges=getChanges();if(!pendingChanges.length)return;const errors=allErrors();if(errors.length){showToast(`请先修正 ${errors.length} 项输入`);return;}pendingAction=null;document.getElementById("confirmTitle").textContent="确认应用修改";document.getElementById("confirmSub").textContent=`将修改以下 ${pendingChanges.length} 项设置，并通过回读确认设备已生效`;document.getElementById("confirmBody").innerHTML=`<div class="change-list">${pendingChanges.map(c=>changeRowHtml(c,true)).join("")}</div><div class="warn-box">设备会逐项写入设置并回读校验；已写入成功的项不会因后续项失败而回滚。确认前请核对新旧值。</div>`;document.getElementById("confirmApply").textContent="确认应用";document.getElementById("confirmModal").classList.add("open");}
+function openMaintenanceConfirm(m){pendingAction=m;document.getElementById("confirmTitle").textContent=`确认${m.name}`;document.getElementById("confirmSub").textContent="该操作会影响设备当前运行状态";document.getElementById("confirmBody").innerHTML=`<div class="change-list"><div class="change-item"><span class="change-name">${m.name}</span><div class="change-values"><span class="new">${m.risk==="high"?(m.riskText||"高风险"):"需确认"}</span></div></div></div><div class="warn-box">${m.desc}</div>`;document.getElementById("confirmApply").textContent="确认执行";document.getElementById("confirmModal").classList.add("open");}
+function closeConfirm(){document.getElementById("confirmModal").classList.remove("open");}
+function openProgress(title,sub,items){document.getElementById("progressTitle").textContent=title;document.getElementById("progressSub").textContent=sub;document.getElementById("progressList").innerHTML=items.map(it=>`<div class="progress-item" data-id="${it.id}"><span class="spinner"></span><span class="progress-name">${it.name}</span><span class="progress-state" data-state="${it.id}">等待写入</span></div>`).join("");document.getElementById("progressDone").style.display="none";document.getElementById("progressWarn").style.display="";document.getElementById("progressModal").classList.add("open");}
+function finishProgressItem(id,text){const row=document.querySelector(`.progress-item[data-id="${id}"]`);if(!row)return;const sp=row.querySelector(".spinner");if(sp)sp.outerHTML=`<span class="check">✓</span>`;const st=document.querySelector(`.progress-state[data-state="${id}"]`);if(st){st.textContent=text;st.classList.add("ok");}}
+function applyChanges(){const items=pendingChanges.map(c=>({id:c.key,name:`${c.def.label} → ${labelOf(c.key,c.to)}`}));if(!items.length)return;closeConfirm();openProgress("正在应用修改","逐项写入并回读校验设备设置",items);let i=0;function next(){if(i>=pendingChanges.length){pendingChanges.forEach(c=>{snapshot[c.key]=c.to;});draft=Object.assign({},snapshot);renderGroupTabs();renderGroup();updateChrome();const now=new Date();const hh=String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0");history.unshift({time:hh,name:`应用 ${items.length} 项设置`,res:"成功",ok:true});renderHistory();document.getElementById("progressTitle").textContent="修改已生效";document.getElementById("progressSub").textContent=`设备已回读确认，共 ${items.length} 项全部成功`;document.getElementById("progressWarn").style.display="none";document.getElementById("progressDone").style.display="inline-flex";showToast("修改已生效并通过回读校验");return;}const c=pendingChanges[i];const row=document.querySelector(`.progress-item[data-id="${c.key}"] .progress-state`);if(row)row.textContent="正在写入…";setTimeout(()=>{finishProgressItem(c.key,"已回读一致");i++;next();},520);}setTimeout(next,420);}
+function applyMaintenance(){const m=pendingAction;if(!m)return;closeConfirm();openProgress(`正在执行：${m.name}`,"等待设备响应",[{id:m.id,name:m.name}]);setTimeout(()=>{finishProgressItem(m.id,"已提交");document.getElementById("progressTitle").textContent="操作已完成";document.getElementById("progressSub").textContent="操作结果已写入操作记录";document.getElementById("progressWarn").style.display="none";document.getElementById("progressDone").style.display="inline-flex";const now=new Date();const hh=String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0");history.unshift({time:hh,name:m.name,res:"已提交",ok:true});renderHistory();},600);}
+document.getElementById("confirmClose").addEventListener("click",closeConfirm);
+document.getElementById("confirmCancel").addEventListener("click",closeConfirm);
+document.getElementById("confirmModal").addEventListener("click",e=>{if(e.target.id==="confirmModal")closeConfirm();});
+document.getElementById("confirmApply").addEventListener("click",()=>{if(pendingAction)applyMaintenance();else applyChanges();});
+document.getElementById("progressDone").addEventListener("click",()=>document.getElementById("progressModal").classList.remove("open"));
+document.getElementById("applyBtn").addEventListener("click",openConfirm);
+document.getElementById("discardBtn").addEventListener("click",()=>{draft=Object.assign({},snapshot);renderGroup();updateChrome();showToast("已放弃未应用的修改");});
+document.getElementById("reloadBtn").addEventListener("click",()=>{const btn=document.getElementById("reloadBtn");btn.disabled=true;btn.textContent="读取中…";setTimeout(()=>{draft=Object.assign({},snapshot);const now=new Date();snapshotTime=String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0")+":"+String(now.getSeconds()).padStart(2,"0");btn.disabled=false;btn.textContent="重新读取";renderGroup();updateChrome();showToast("已重新读取设备设置");},650);});
+document.querySelectorAll(".tab").forEach(btn=>{btn.addEventListener("click",()=>{const tab=btn.dataset.tab;activeTab=tab;document.querySelectorAll(".tab").forEach(b=>{const on=b.dataset.tab===tab;b.classList.toggle("active",on);b.setAttribute("aria-selected",String(on));});document.getElementById("overviewPane").classList.toggle("active",tab==="overview");document.getElementById("settingsPane").classList.toggle("active",tab==="settings");});});
+function renderAll(){renderGroupTabs();renderGroup();renderHistory();updateChrome();}
+renderAll();
+</script>
+</body>
+</html>

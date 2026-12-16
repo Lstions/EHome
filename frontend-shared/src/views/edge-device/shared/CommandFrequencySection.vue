@@ -467,14 +467,22 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
 .cf-title { font-size: 15px; font-weight: 600; color: var(--el-text-color-primary); }
 .cf-badge { flex: 0 0 auto; }
 
-.command-frequency-card { margin-top: 20px; }
+.command-frequency-card {
+  margin-top: 14px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  box-shadow: var(--dp-shadow);
+}
+.command-frequency-card:not(.embedded-card) :deep(.el-card__header) { padding: 16px 18px 10px; border-bottom: 0; }
+.command-frequency-card:not(.embedded-card) :deep(.el-card__body) { padding: 0 18px 16px; }
 .command-frequency-card.embedded-card { margin-top: 0; border: 0; box-shadow: none; }
 .command-frequency-card.embedded-card :deep(.el-card__body) { padding: 4px 0 0; }
 
 .command-intervals {
-  padding: 12px;
-  background: var(--el-fill-color-lighter);
-  border-radius: 8px;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
   /* 容器查询的容器：下面 @container 规则按**内容宽**决定「两列 / 单列」，
      与视口宽度解耦（分屏、折叠面板内嵌、页面缩放都能正确降级）。 */
   container-type: inline-size;
@@ -482,7 +490,7 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
 /* 嵌入模式：去掉灰色面板底，指令行直接平铺，减少一层嵌套 */
 .command-intervals.embedded { padding: 0; background: transparent; border-radius: 0; }
 .section-desc { margin: 0 0 10px; font-size: 12px; line-height: 1.6; color: var(--el-text-color-secondary); }
-.command-list { display: flex; flex-direction: column; gap: 8px; }
+.command-list { display: flex; flex-direction: column; }
 
 /*
   行布局：默认两列（名称 | 控件）+ 描述独占整行。
@@ -497,12 +505,15 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
   grid-template-areas: 'name ctl' 'desc desc';
   align-items: center;
   gap: 6px 12px;
-  padding: 8px 10px;
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
+  padding: 10px 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border-color-light);
+  border-radius: 0;
   min-width: 0;
 }
+.command-item:first-child { border-top: 0; }
+.command-item.is-over { border-radius: 6px; padding-left: 8px; padding-right: 8px; }
 .command-item.disabled { opacity: 0.6; }
 .command-item.is-over { border-color: var(--el-color-warning-light-5); background: var(--el-color-warning-light-9); }
 
@@ -523,7 +534,7 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
 .cmd-desc {
   grid-area: desc;
   min-width: 0;
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.5;
   color: var(--el-text-color-secondary);
   /*
@@ -547,6 +558,7 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
   min-width: 0;
 }
 .interval-input { width: 104px; flex: 0 1 104px; min-width: 84px; }
+.interval-input :deep(.el-input__wrapper) { border-radius: 7px; }
 .interval-unit { font-size: 12px; color: var(--el-text-color-secondary); }
 /* 开关触控区扩到 ≥44px（规范 §4.4.5） */
 .enable-switch { padding: 10px 0; }
@@ -554,6 +566,10 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
 /* 容量告警 / 保存失败：常驻在卡片内（不随 toast 消失） */
 .capacity-alert,
 .save-error { margin: 0 0 10px; }
+.command-intervals :deep(.el-alert) { border: 0; border-radius: 8px; padding: 10px 12px; align-items: flex-start; }
+.command-intervals :deep(.el-alert--warning.is-light) { background: var(--el-color-warning-light-9); }
+.command-intervals :deep(.el-alert__title) { font-size: 12px; line-height: 18px; }
+.command-intervals :deep(.el-alert__description) { font-size: 12px; line-height: 18px; }
 .alert-detail { margin-top: 4px; font-size: 12px; line-height: 1.6; word-break: break-word; }
 .save-error-detail { margin-top: 4px; font-size: 12px; line-height: 1.6; word-break: break-word; }
 
@@ -586,8 +602,8 @@ onUnmounted(() => { operationGeneration++; stopSyncPoll() })
 
 /* ---- 窄屏（≤768px）：说明独占整行、「轮询中」标签与开关表达同一布尔值，隐藏省一行 ---- */
 @media (max-width: 768px) {
-  .command-intervals { padding: 10px; }
-  .command-item { padding: 6px 8px; row-gap: 2px; }
+  .command-intervals { padding: 0; }
+  .command-item { padding: 8px 0; row-gap: 2px; }
   .cmd-state { display: none; }
   .cmd-desc { font-size: 11px; }
   .interval-input { width: 104px; }

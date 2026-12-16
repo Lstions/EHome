@@ -1,7 +1,7 @@
 <template>
   <!-- 指标卡 -->
   <section class="row metrics">
-    <MetricStatCard label="SOC 剩余电量" :value="fmt(soc, 1)" unit="%" tone="success" :progress="socProgress" sub-text="健康区间 20% – 90%" :loading="realtimeLoading">
+    <MetricStatCard class="metric-soc" label="SOC 剩余电量" :value="fmt(soc, 1)" unit="%" tone="success" :progress="socProgress" sub-text="健康区间 20% – 90%" :loading="realtimeLoading">
       <template #icon><el-icon :size="22"><PieChart /></el-icon></template>
     </MetricStatCard>
     <MetricStatCard label="剩余容量" :value="fmt(remainingCapacity, 2)" unit="Ah" tone="primary" :sub-text="capacitySubText" :loading="realtimeLoading">
@@ -46,29 +46,71 @@ defineProps<{
 
 <style scoped>
 /*
-  四个指标卡：等权重自动折行。
+  四个指标卡：设计稿 bms.html .metric-grid（4 列 / gap 12 / 卡内距 14 16 / 图标 36 软底）。
 
-  ⚠ flex-basis 与 min-width 的取值有实测依据（2026-10-20 二次复审修正）：
-    v2 用 flex-basis:140 / min-width:0 → 在 **769~809px** 区间容器约 473px，
-    140*3 + gap32 = 452 < 473 ⇒ 排成 3+1，每张仅 147px ⇒ 「8.34Ah」「51.71V」
-    被省略号吃掉（实测 63>33 / 67>33）。769px 只比 768px 宽 1px 就崩，属悬崖式回归。
-    修正：basis 回到 160、min-width 回到 150（放不下就折成 2 列而不是硬塞 3 列），
-    窄屏 2 列由下方 @media (max-width:768px) 显式接管。 */
-.metrics > .metric-card { flex: 1 1 160px; min-width: 150px; }
+  共享组件 MetricStatCard 由 lead 统一维护；本页在自己的作用域内用 :deep 覆写视觉
+  （圆角/阴影/内距/图标软底/字号/进度条 4px），不修改 common/**。
+  取值保留 2026-10-20 的断崖式回归教训：
+    · 宽屏固定 4 等分（flex-basis calc(25% - 9px)）；
+    · ≤1100px 固定 2 列（避免 3+1 挤到 147px 把数值省略）；
+    · ≤768px 2 列；≤360px 单列。 */
+.row.metrics { gap: 12px; margin-bottom: 14px; }
+.metrics > :deep(.metric-card) {
+  flex: 1 1 calc(25% - 9px);
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 16px;
+  gap: 12px;
+  border-radius: var(--radius-md);
+  border-color: var(--card-border);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-sm);
+  transition: none;
+}
+.metrics > :deep(.metric-card:hover) {
+  transform: none;
+  box-shadow: var(--shadow-sm);
+}
+/* 左侧 36px 圆角 9px 软底图标：主色软底对应 primary-soft，SOC 用 success-bg */
+.metrics :deep(.metric-icon) {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--el-color-primary-light-9);
+  font-size: 15px;
+}
+.metrics :deep(.metric-icon .el-icon) { font-size: 18px; }
+.metrics :deep(.metric-card.metric-soc .metric-icon) { background: var(--el-color-success-light-9); }
+.metrics :deep(.metric-label) { font-size: 12px; line-height: 18px; }
+.metrics :deep(.metric-value) { font-size: 20px; line-height: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.metrics :deep(.metric-unit) { font-size: 12px; margin-left: 3px; }
+.metrics :deep(.metric-aux) { margin-top: 2px; font-size: 11px; line-height: 16px; }
+.metrics :deep(.metric-sub) { font-size: 11px; line-height: 16px; }
+/* SOC 进度条：4px 高圆角 2px，绿色填充 */
+.metrics :deep(.metric-progress) { margin-top: 6px; }
+.metrics :deep(.metric-progress .el-progress-bar__outer) {
+  height: 4px !important;
+  border-radius: 2px;
+  background: var(--el-fill-color);
+}
+.metrics :deep(.metric-progress .el-progress-bar__inner) {
+  border-radius: 2px;
+  background: var(--el-color-success);
+}
 
 /* 平板/窄桌面（769~1100）：指标卡固定 2 列。
    为什么需要单独一档：这个区间容器宽度刚好能塞下 3 张 160px 的卡，
    但每张只剩 ~147px，数值会被省略号吃掉（复审实测 N1）。宁可 2 列宽松，
    不要 3 列挤爆。 */
 @media (max-width: 1100px) {
-  .metrics > .metric-card { flex: 1 1 calc(50% - 8px); min-width: 0; }
+  .metrics > :deep(.metric-card) { flex: 1 1 calc(50% - 8px); min-width: 0; }
 }
 
 @media (max-width: 768px) {
   /* ── 指标卡：窄屏 2×2（此前是 1 列 × 4 行，白占 386px 高度） ──
      用 flex-basis 50% 而非 grid：与上面的 .row 流式模型保持一致。
      实测目标：区块 226 → ≤180px（4 张卡 2 行，每行约 82px）。 */
-  .metrics > .metric-card { flex: 1 1 calc(50% - 8px); min-width: 0; }
+  .metrics > :deep(.metric-card) { flex: 1 1 calc(50% - 8px); min-width: 0; }
 
   /*
     指标卡内部再压一档：MetricStatCard 的移动端样式是按"卡片独占一行"设计的
@@ -84,7 +126,7 @@ defineProps<{
     已经让底边对齐，但**卡片自身高度仍不同**，视觉上像"一张卡悬空"。
     这里给固定 min-height 让两张卡实体等高，内容少的居中。
   */
-  .row.metrics :deep(.metric-card) { padding: 8px 6px; gap: 8px; min-height: 84px; }
+  .row.metrics :deep(.metric-card) { padding: 8px 6px; gap: 8px; min-height: 84px; border-radius: 10px; }
   .row.metrics :deep(.metric-icon) { width: 28px; height: 28px; border-radius: 7px; }
   .row.metrics :deep(.metric-icon .el-icon) { font-size: 18px; }
   .row.metrics :deep(.metric-label) { font-size: 12px; }
@@ -99,7 +141,7 @@ defineProps<{
     360px 以下本身已是小屏设备，单列可读性优先于紧凑度。
   */
   @media (max-width: 360px) {
-    .metrics > .metric-card { flex: 1 1 100%; }
+    .metrics > :deep(.metric-card) { flex: 1 1 100%; }
   }
 }
 </style>

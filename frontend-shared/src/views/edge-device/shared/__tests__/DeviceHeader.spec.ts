@@ -99,8 +99,8 @@ describe('DeviceHeader 移动端 ⋯ 溢出菜单（编辑 / 同步到 HA / 删�
     expect(actStart).toBeGreaterThan(-1)
     const mobileActions = source.slice(actStart, source.indexOf('</div>', actStart))
     expect(mobileActions).toContain('device-header-more-popover')
-    expect(mobileActions).toContain('刷新数据')
-    expect(source).toMatch(/<el-dropdown-item v-if="showEdit" command="edit"[\s\S]*?编辑<\/el-dropdown-item>/)
+    expect(mobileActions).toContain('刷新')
+    expect(source).toMatch(/<el-dropdown-item v-if="showEdit" command="edit"[\s\S]*?编辑设备<\/el-dropdown-item>/)
     expect(source).toMatch(/<el-dropdown-item v-if="showSync" command="syncToHA"[\s\S]*?同步到 HA[\s\S]*?<\/el-dropdown-item>/)
     expect(source).toMatch(/<el-dropdown-item v-if="showDelete" command="delete"[\s\S]*?删除[\s\S]*?<\/el-dropdown-item>/)
     // 同一组 handler：编辑 / 删除再按 builtinDialogs 分流到内置弹窗或 emit 给父页

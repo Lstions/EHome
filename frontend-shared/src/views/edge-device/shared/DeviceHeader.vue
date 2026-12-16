@@ -27,7 +27,7 @@
               :type="t.type || 'info'"
               :effect="t.effect || 'plain'"
               size="small"
-            >{{ t.text }}</el-tag>
+            ><i v-if="t.type === 'success'" class="dh-tag-dot" aria-hidden="true"></i>{{ t.text }}</el-tag>
           </div>
         </div>
         <div v-if="subtitle || $slots.subtitle" class="dh-sub">
@@ -41,14 +41,14 @@
           <el-icon :size="12"><Connection /></el-icon>
           <span>实时连接</span>
         </el-tag>
-        <el-button v-if="showEdit" :icon="Edit" @click="onEdit">编辑</el-button>
-        <el-button v-if="showSync" :icon="Upload" :loading="syncingHA" :disabled="!canOperate" @click="$emit('syncToHA')">
+        <el-button v-if="showSync" class="dh-action" :loading="syncingHA" :disabled="!canOperate" @click="$emit('syncToHA')">
           同步到 HA
         </el-button>
-        <el-button v-if="showRefresh" type="primary" :icon="Refresh" :loading="refreshing" @click="$emit('refresh')">
-          刷新数据
+        <el-button v-if="showRefresh" class="dh-action" :loading="refreshing" @click="$emit('refresh')">
+          刷新
         </el-button>
-        <el-button v-if="showDelete" type="danger" text :icon="Delete" :aria-label="`删除 ${title}`" @click="onDelete">删除</el-button>
+        <el-button v-if="showEdit" class="dh-action" @click="onEdit">编辑设备</el-button>
+        <el-button v-if="showDelete" class="dh-action dh-delete-btn" :aria-label="`删除 ${title}`" @click="onDelete">删除</el-button>
       </div>
 
     </div>
@@ -69,12 +69,10 @@
       </el-tag>
       <el-button
         v-if="showRefresh"
-        type="primary"
-        :icon="Refresh"
         :loading="refreshing"
         class="dh-refresh"
         @click="$emit('refresh')"
-      >刷新数据</el-button>
+      >刷新</el-button>
       <!-- ⋯ 溢出菜单（编辑 / 同步 / 删除）：放在操作行而非身份行。
            2026-10-21 独立复核实测：⋯ 占 44+10px 后身份行只剩 152px（320 视口），
            导致 BMS 的 2 个标签折 2 行、副文本折 2 行，页头从 103px 涨到 202px。
@@ -83,7 +81,7 @@
         <el-button class="dh-more" :icon="MoreFilled" circle aria-label="更多设备操作" />
         <template #dropdown>
           <el-dropdown-menu>
-            <el-dropdown-item v-if="showEdit" command="edit" :icon="Edit">编辑</el-dropdown-item>
+            <el-dropdown-item v-if="showEdit" command="edit" :icon="Edit">编辑设备</el-dropdown-item>
             <el-dropdown-item v-if="showSync" command="syncToHA" :icon="Upload" :disabled="!canOperate">同步到 HA</el-dropdown-item>
             <el-dropdown-item v-if="showDelete" command="delete" :icon="Delete" divided>
               <span class="dh-danger">删除</span>
@@ -144,7 +142,7 @@ import { computed, ref, watch, onUnmounted } from 'vue'
 import { feedback } from '@/utils/feedback'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Refresh, Connection, Edit, Upload, Delete, MoreFilled } from '@element-plus/icons-vue'
+import { ArrowLeft, Connection, Edit, Upload, Delete, MoreFilled } from '@element-plus/icons-vue'
 import { useResponsive } from '@/composables/useResponsive'
 import { edgeDeviceApi, type EdgeDevice } from '@/api/edgeDevice'
 import { useEdgeDeviceStore } from '@/stores/edgeDevice'
@@ -297,9 +295,9 @@ onUnmounted(() => {
 </script>
 <style scoped>
 .device-header {
-  background: var(--el-bg-color);
-  border-bottom: 1px solid var(--el-border-color);
-  padding: 12px 24px 12px;
+  background: transparent;
+  border-bottom: 0;
+  padding: 4px 0 0;
   margin-bottom: 16px;
 }
 
@@ -331,16 +329,16 @@ onUnmounted(() => {
 .dh-name-line {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
   row-gap: 6px;
   min-width: 0;
 }
 .dh-name {
   margin: 0;
-  font-size: 20px;
-  font-weight: 500;
-  line-height: 1.3;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 30px;
   color: var(--el-text-color-primary);
   /* 设备名是身份信息：**不允许按字符折断**（旧版 -webkit-line-clamp + word-break:break-word
      在 320px 上把 inter 拆成 int/er），只在必要时按词换行 */
@@ -355,9 +353,30 @@ onUnmounted(() => {
   flex-wrap: wrap;
   min-width: 0;
 }
+.dh-tags :deep(.el-tag) {
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 11px;
+  font-size: 12px;
+}
+.dh-tags :deep(.el-tag__content) { display: inline-flex; align-items: center; gap: 5px; }
+.dh-tags :deep(.el-tag--success) { background: var(--el-color-success-light-9); color: var(--el-color-success); }
+.dh-tags :deep(.el-tag--info) { background: var(--el-fill-color-light); color: var(--el-text-color-regular); }
+.dh-tag-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: block; }
+.dh-back {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border-color: var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-color-regular);
+}
+.dh-back:hover { background: var(--hover-bg); color: var(--el-color-primary); }
 .dh-conn-tag :deep(.el-tag__content) { display: inline-flex; align-items: center; gap: 4px; }
+.dh-conn-tag { height: 26px; border: 0; border-radius: 13px; background: var(--el-color-success-light-9); color: var(--el-color-success); }
 .dh-sub {
-  margin-top: 6px;
+  margin-top: 5px;
   font-size: 12px;
   line-height: 1.5;
   color: var(--el-text-color-secondary);
@@ -369,7 +388,7 @@ onUnmounted(() => {
 .dh-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
   /*
@@ -380,11 +399,43 @@ onUnmounted(() => {
   min-width: 0;
   max-width: 100%;
 }
+.dh-actions :deep(.el-button) {
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 7px;
+  border-color: var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-color-primary);
+  font-size: 13px;
+  font-weight: 400;
+  box-shadow: none;
+}
+.dh-actions :deep(.el-button:hover) { background: var(--hover-bg); }
+.dh-actions :deep(.el-button.is-disabled) { background: var(--el-fill-color-light); color: var(--text-color-placeholder); }
+.dh-delete-btn {
+  color: var(--el-color-danger) !important;
+  border-color: var(--el-color-danger-light-7) !important;
+}
+.dh-delete-btn:hover { background: var(--el-color-danger-light-9) !important; }
 .dh-more {
   width: 36px;
   height: 36px;
   flex: 0 0 auto;
+  border-radius: 7px;
+  border-color: var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-color-regular);
 }
+.dh-mobile-actions :deep(.el-button) {
+  border-radius: 7px;
+  border-color: var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-color-primary);
+  font-size: 13px;
+  font-weight: 400;
+  box-shadow: none;
+}
+.dh-mobile-actions :deep(.el-button:hover) { background: var(--hover-bg); }
 .dh-danger { color: var(--el-color-danger); }
 .dh-delete-tip { margin: 0; }
 .dh-delete-tip--hint { margin-top: 8px; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6; }

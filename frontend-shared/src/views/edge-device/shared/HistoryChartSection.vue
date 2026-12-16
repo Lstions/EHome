@@ -221,6 +221,14 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.el-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  box-shadow: var(--dp-shadow);
+}
+:deep(.el-card__header) { padding: 16px 18px 10px; border-bottom: 0; }
+:deep(.el-card__body) { padding: 0 18px 16px; }
 /* 空态说明：给出「查了什么范围 + 可能原因」，而不是只说「暂无」 */
 .chart-sub-empty {
   margin: 0;
@@ -256,7 +264,7 @@ onUnmounted(() => {
   gap: 10px 12px;
   flex-wrap: wrap;
 }
-.hist-title { font-size: 16px; font-weight: 500; color: var(--el-text-color-primary); }
+.hist-title { font-size: 15px; font-weight: 600; color: var(--el-text-color-primary); }
 .header-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 /*

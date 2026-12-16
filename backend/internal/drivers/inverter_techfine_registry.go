@@ -153,9 +153,8 @@ var techfineCommands = []techfineCommand{
 		ID: "read_eeprom", Name: "读取 EEPROM 设置", Wire: "HEEP1\r",
 		Description: "持久化配置与 BMS SOC 阈值",
 		Parser:      (*TechfineInverterDriver).parseHEEP1,
-		// 历史缺陷：这里曾写 15，而 parseHEEP1 只产出 4 个 ⇒ 动作永不可达。
-		// 4 是 parseHEEP1 的固定产出数（见该函数），MinSensors 必须等于它。
-		MinSensors: 4,
+		// 完整 HEEP1 应答产出 22 个设置字段（parseHEEP1 固定产出 22 个）。
+		MinSensors: 22,
 		Family:     []string{"eeprom_"},
 	},
 	{

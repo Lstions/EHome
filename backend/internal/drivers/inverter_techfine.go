@@ -93,7 +93,10 @@ func (d *TechfineInverterDriver) HardwareTypes() []string { return []string{"uar
 //
 // RXTimeoutMS remains the hard bound so a silent inverter still fails.
 func (d *TechfineInverterDriver) ControlActions() []ControlAction {
-	return techfineControlActions()
+	actions := techfineControlActions()
+	actions = append(actions, techfineSettingActions()...)
+	actions = append(actions, techfineMaintenanceActions()...)
+	return actions
 }
 
 // techfineControlActions 从命令注册表派生动作目录 —— 不再手抄第二份命令表。
@@ -122,6 +125,12 @@ func techfineReadAction(c *techfineCommand) ControlAction {
 // share the same wire shape, so using generic ParseData here would lose PV1/PV2
 // identity and could persist data under the wrong sensor names.
 func (d *TechfineInverterDriver) VerifyControlAction(actionID string, params json.RawMessage, raw []byte) ([]SensorData, error) {
+	if sensors, handled, err := d.verifyTechfineMaintenance(actionID, raw); handled {
+		return sensors, err
+	}
+	if _, ok := techfineSettingByID[actionID]; ok {
+		return d.verifyTechfineSetting(actionID, params, raw)
+	}
 	if string(params) != "{}" {
 		return nil, fmt.Errorf("techfine action %q does not accept parameters", actionID)
 	}
@@ -293,13 +302,29 @@ func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
 		{Name: "bms_discharge_voltage_limit", Unit: "V"},
 		{Name: "bms_charge_current_limit", Unit: "A"},
 		{Name: "bms_temp", Unit: "°C"},
-		// EEPROM（read_eeprom 动作产出。2026-10-21 补齐：此前 4 个字段
-		// 一直被解析并写库，却从未在这里声明 —— 前端拿不到单位，
-		// HA Discovery 也发现不了它们）
-		{Name: "eeprom_work_mode", Unit: ""},
-		{Name: "eeprom_max_charge_current", Unit: "A"},
-		{Name: "eeprom_output_voltage", Unit: "V"},
-		{Name: "eeprom_output_frequency", Unit: "Hz"},
+		// EEPROM（read_eeprom 动作产出，对应 HEEP1 全量字段）
+		{Name: "eeprom_work_mode", Unit: "", LabelZh: "工作模式", ValueType: "enum"},
+		{Name: "eeprom_max_charge_current", Unit: "A", LabelZh: "最大总充电电流", ValueType: "number"},
+		{Name: "eeprom_grid_charge_current", Unit: "A", LabelZh: "市电最大充电电流", ValueType: "number"},
+		{Name: "eeprom_grid_input_range", Unit: "", LabelZh: "市电输入范围", ValueType: "enum"},
+		{Name: "eeprom_battery_type", Unit: "", LabelZh: "电池类型", ValueType: "enum"},
+		{Name: "eeprom_overload_restart", Unit: "", LabelZh: "过载重启功能", ValueType: "boolean"},
+		{Name: "eeprom_overtemp_restart", Unit: "", LabelZh: "过温重启功能", ValueType: "boolean"},
+		{Name: "eeprom_output_voltage", Unit: "V", LabelZh: "输出设定电压", ValueType: "number"},
+		{Name: "eeprom_output_frequency", Unit: "Hz", LabelZh: "输出设定频率", ValueType: "number"},
+		{Name: "eeprom_charge_priority", Unit: "", LabelZh: "充电优先顺序", ValueType: "enum"},
+		{Name: "eeprom_buzzer", Unit: "", LabelZh: "蜂鸣器功能", ValueType: "boolean"},
+		{Name: "eeprom_lcd_backlight", Unit: "", LabelZh: "LCD 背光", ValueType: "boolean"},
+		{Name: "eeprom_overload_bypass", Unit: "", LabelZh: "过载转旁路功能", ValueType: "boolean"},
+		{Name: "eeprom_output_mode", Unit: "", LabelZh: "输出模式", ValueType: "enum"},
+		{Name: "eeprom_bms_control", Unit: "", LabelZh: "BMS 通信控制功能", ValueType: "boolean"},
+		{Name: "eeprom_bms_low_soc", Unit: "%", LabelZh: "BMS 低电 SOC", ValueType: "number"},
+		{Name: "eeprom_bms_mains_return_soc", Unit: "%", LabelZh: "BMS 返回市电模式 SOC", ValueType: "number"},
+		{Name: "eeprom_bms_battery_return_soc", Unit: "%", LabelZh: "BMS 返回电池模式 SOC", ValueType: "number"},
+		{Name: "eeprom_bms_auto_on_soc", Unit: "%", LabelZh: "BMS 低电后自动开机 SOC", ValueType: "number"},
+		{Name: "eeprom_charge_voltage", Unit: "V", LabelZh: "强充（恒压）电压", ValueType: "number"},
+		{Name: "eeprom_float_voltage", Unit: "V", LabelZh: "浮充电压", ValueType: "number"},
+		{Name: "eeprom_low_voltage", Unit: "V", LabelZh: "低电锁机电压", ValueType: "number"},
 		// Version
 		{Name: "software_version", Unit: ""},
 		{Name: "software_date", Unit: ""},
@@ -1271,31 +1296,19 @@ func (d *TechfineInverterDriver) parseHIMSG1(fields []string) ([]SensorData, err
 }
 
 // ============================================================================
-// parseHEEP1 — EEPROM settings (basic parse, stores key fields)
+// parseHEEP1 — 完整 EEPROM 设置解析（协议 V0.5 的 22 个设置字段 + 尾部标志）
 // ============================================================================
 // Format: (A BBB CCC D E F G HHH I J K L M N P QQQ RRR SSS TTT UUU.U VVV.V XXX.X O
-//   A     – 工作模式：0=UTI（市电优先）、1=SUB（太阳能优先）、2=SBU（电池优先）
-//           协议 V0.5「HEEP1 响应与写后核对字段」表：A | 工作模式：0 UTI、1 SUB、2 SBU
-//           旧代码把它叫 eeprom_model_source（机型来源），名称与语义都不对
-//   BBB   – max charge current
-//   CCC   – (config data)
-//   D     – input voltage range
-//   E     – battery type
-//   F     – (config)
-//   G     – (config)
-//   HHH   – output voltage
-//   I     – output frequency
-//   ... remaining fields are EEPROM settings
-//
-// This is a basic parser that stores selected fields. Full EEPROM parsing
-// can be extended as needed.
+// 枚举值同时写入 Value（原始数值）与 StringValue（规范值，供前端/动作回读比较）。
+// 字段数不足或字段格式/枚举越界都返回错误，不猜测性补零。
 
 func (d *TechfineInverterDriver) parseHEEP1(fields []string) ([]SensorData, error) {
-	if len(fields) < 15 {
-		return nil, fmt.Errorf("techfine HEEP1: need >=15 fields, got %d", len(fields))
+	const minFields = 22
+	if len(fields) < minFields {
+		return nil, fmt.Errorf("techfine HEEP1: need >=%d fields, got %d", minFields, len(fields))
 	}
 
-	workMode, err := parseRequiredFloat(fields, 0, "eeprom_work_mode")
+	workMode, workModeStr, err := techfineEnumField(fields, 0, "eeprom_work_mode", []string{"UTI", "SUB", "SBU"})
 	if err != nil {
 		return nil, err
 	}
@@ -1303,31 +1316,140 @@ func (d *TechfineInverterDriver) parseHEEP1(fields []string) ([]SensorData, erro
 	if err != nil {
 		return nil, err
 	}
+	gridChargeCurrent, err := parseRequiredFloat(fields, 2, "eeprom_grid_charge_current")
+	if err != nil {
+		return nil, err
+	}
+	gridRange, gridRangeStr, err := techfineEnumField(fields, 3, "eeprom_grid_input_range", []string{"APL", "UPS"})
+	if err != nil {
+		return nil, err
+	}
+	batteryType, batteryTypeStr, err := techfineEnumField(fields, 4, "eeprom_battery_type", []string{"AGM", "FLD", "USER"})
+	if err != nil {
+		return nil, err
+	}
+	overloadRestart, err := techfineBoolField(fields, 5, "eeprom_overload_restart")
+	if err != nil {
+		return nil, err
+	}
+	overtempRestart, err := techfineBoolField(fields, 6, "eeprom_overtemp_restart")
+	if err != nil {
+		return nil, err
+	}
 	outputVoltage, err := parseRequiredFloat(fields, 7, "eeprom_output_voltage")
 	if err != nil {
 		return nil, err
 	}
-	freqFlag, err := parseRequiredFloat(fields, 8, "eeprom_output_frequency_flag")
+	freqFlag, err := techfineBoolField(fields, 8, "eeprom_output_frequency_flag")
 	if err != nil {
 		return nil, err
 	}
-
-	// fields[8] = output frequency flag (0=50Hz, 1=60Hz)
 	freqValue := 50.0
 	if freqFlag == 1 {
 		freqValue = 60.0
 	}
-
-	// 注意：本 parser 固定产出 4 个传感器，注册表里的 MinSensors 必须等于 4。
-	// 2026-10-21 前注册表写的是 15，导致 read_eeprom 动作永远不可能成功。
-	result := []SensorData{
-		{Name: "eeprom_work_mode", Value: workMode, Unit: ""},
-		{Name: "eeprom_max_charge_current", Value: maxChargeCurrent, Unit: "A"},
-		{Name: "eeprom_output_voltage", Value: outputVoltage, Unit: "V"},
-		{Name: "eeprom_output_frequency", Value: freqValue, Unit: "Hz"},
+	chargePriority, chargePriorityStr, err := techfineEnumField(fields, 9, "eeprom_charge_priority", []string{"CUT", "CSO", "SNU", "OSO"})
+	if err != nil {
+		return nil, err
+	}
+	buzzer, err := techfineBoolField(fields, 10, "eeprom_buzzer")
+	if err != nil {
+		return nil, err
+	}
+	backlight, err := techfineBoolField(fields, 11, "eeprom_lcd_backlight")
+	if err != nil {
+		return nil, err
+	}
+	overloadBypass, err := techfineBoolField(fields, 12, "eeprom_overload_bypass")
+	if err != nil {
+		return nil, err
+	}
+	outputMode, outputModeStr, err := techfineEnumField(fields, 13, "eeprom_output_mode", []string{"SIG", "PAL", "3P1", "3P2", "3P3"})
+	if err != nil {
+		return nil, err
+	}
+	bmsControl, err := techfineBoolField(fields, 14, "eeprom_bms_control")
+	if err != nil {
+		return nil, err
+	}
+	bmsLowSoc, err := parseRequiredFloat(fields, 15, "eeprom_bms_low_soc")
+	if err != nil {
+		return nil, err
+	}
+	bmsMainsReturnSoc, err := parseRequiredFloat(fields, 16, "eeprom_bms_mains_return_soc")
+	if err != nil {
+		return nil, err
+	}
+	bmsBatteryReturnSoc, err := parseRequiredFloat(fields, 17, "eeprom_bms_battery_return_soc")
+	if err != nil {
+		return nil, err
+	}
+	bmsAutoOnSoc, err := parseRequiredFloat(fields, 18, "eeprom_bms_auto_on_soc")
+	if err != nil {
+		return nil, err
+	}
+	chargeVoltage, err := parseRequiredFloat(fields, 19, "eeprom_charge_voltage")
+	if err != nil {
+		return nil, err
+	}
+	floatVoltage, err := parseRequiredFloat(fields, 20, "eeprom_float_voltage")
+	if err != nil {
+		return nil, err
+	}
+	lowVoltage, err := parseRequiredFloat(fields, 21, "eeprom_low_voltage")
+	if err != nil {
+		return nil, err
 	}
 
-	return result, nil
+	return []SensorData{
+		{Name: "eeprom_work_mode", Value: workMode, StringValue: workModeStr},
+		{Name: "eeprom_max_charge_current", Value: maxChargeCurrent, Unit: "A"},
+		{Name: "eeprom_grid_charge_current", Value: gridChargeCurrent, Unit: "A"},
+		{Name: "eeprom_grid_input_range", Value: gridRange, StringValue: gridRangeStr},
+		{Name: "eeprom_battery_type", Value: batteryType, StringValue: batteryTypeStr},
+		{Name: "eeprom_overload_restart", Value: overloadRestart},
+		{Name: "eeprom_overtemp_restart", Value: overtempRestart},
+		{Name: "eeprom_output_voltage", Value: outputVoltage, Unit: "V"},
+		{Name: "eeprom_output_frequency", Value: freqValue, Unit: "Hz"},
+		{Name: "eeprom_charge_priority", Value: chargePriority, StringValue: chargePriorityStr},
+		{Name: "eeprom_buzzer", Value: buzzer},
+		{Name: "eeprom_lcd_backlight", Value: backlight},
+		{Name: "eeprom_overload_bypass", Value: overloadBypass},
+		{Name: "eeprom_output_mode", Value: outputMode, StringValue: outputModeStr},
+		{Name: "eeprom_bms_control", Value: bmsControl},
+		{Name: "eeprom_bms_low_soc", Value: bmsLowSoc, Unit: "%"},
+		{Name: "eeprom_bms_mains_return_soc", Value: bmsMainsReturnSoc, Unit: "%"},
+		{Name: "eeprom_bms_battery_return_soc", Value: bmsBatteryReturnSoc, Unit: "%"},
+		{Name: "eeprom_bms_auto_on_soc", Value: bmsAutoOnSoc, Unit: "%"},
+		{Name: "eeprom_charge_voltage", Value: chargeVoltage, Unit: "V"},
+		{Name: "eeprom_float_voltage", Value: floatVoltage, Unit: "V"},
+		{Name: "eeprom_low_voltage", Value: lowVoltage, Unit: "V"},
+	}, nil
+}
+
+// techfineEnumField 解析一个取值受限的整数枚举字段，并返回原始数值与规范值。
+func techfineEnumField(fields []string, idx int, what string, labels []string) (float64, string, error) {
+	value, err := parseRequiredFloat(fields, idx, what)
+	if err != nil {
+		return 0, "", err
+	}
+	index := int(value)
+	if value != float64(index) || index < 0 || index >= len(labels) {
+		return 0, "", fmt.Errorf("techfine HEEP1: %s=%q is not one of declared enum values", what, safeField(fields, idx))
+	}
+	return value, labels[index], nil
+}
+
+// techfineBoolField 解析 0/1 标志字段，非 0/1 直接拒绝。
+func techfineBoolField(fields []string, idx int, what string) (float64, error) {
+	value, err := parseRequiredFloat(fields, idx, what)
+	if err != nil {
+		return 0, err
+	}
+	if value != 0 && value != 1 {
+		return 0, fmt.Errorf("techfine HEEP1: %s=%q must be 0 or 1", what, safeField(fields, idx))
+	}
+	return value, nil
 }
 
 // ============================================================================
