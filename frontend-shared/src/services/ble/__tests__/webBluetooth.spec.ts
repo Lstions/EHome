@@ -1,0 +1,534 @@
+import { describe, expect, it, vi } from 'vitest'
+import {
+  GATT_BUSY_RETRY_DELAYS_MS,
+  WebBluetoothTransport,
+  isGattBusyError,
+  type BluetoothCharacteristicLike,
+  type BluetoothLike,
+} from '../webBluetooth'
+import { BLE_GATT } from '../types'
+
+/**
+ * Web Bluetooth 传输层 GATT 串行/重试与错误映射门禁。
+ *
+ * Chrome/BlueZ 同一时刻只允许一个 GATT 操作：
+ *   · 并发操作（如 Promise.all 同时 getCharacteristic）会抛 NetworkError
+ *     "GATT operation already in progress"，连接却并未断开；
+ *   · 服务发现/startNotifications 刚结束后的首次写入也可能瞬时 busy，重试可恢复。
+ * 传输层必须严格顺序 await，且只对明确的 busy 文案做有限重试。
+ */
+
+function networkError(message: string): Error {
+  const error = new Error(message)
+  ;(error as { name?: string }).name = 'NetworkError'
+  return error
+}
+
+function nameError(name: string, message: string): Error {
+  const error = new Error(message)
+  ;(error as { name?: string }).name = name
+  return error
+}
+
+const ZERO_DELAYS = [0, 0, 0]
+
+function makeSleepSpy() {
+  return vi.fn(async (_ms: number) => {})
+}
+
+function makeFakeBluetooth(writeImpl: () => Promise<void>) {
+  const characteristic: BluetoothCharacteristicLike = {
+    value: null,
+    writeValueWithResponse: vi.fn(writeImpl),
+    startNotifications: vi.fn(async () => characteristic),
+    stopNotifications: vi.fn(async () => characteristic),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }
+  const server = {
+    connected: true,
+    connect: async () => {
+      server.connected = true
+      return server
+    },
+    disconnect: vi.fn(() => {
+      server.connected = false
+    }),
+    getPrimaryService: async () => ({ getCharacteristic: async () => characteristic }),
+  }
+  const device = {
+    id: 'dev-1',
+    name: 'EHome-node-test',
+    gatt: server,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }
+  return {
+    bluetooth: { requestDevice: async () => device } as BluetoothLike,
+    server,
+    characteristic,
+  }
+}
+
+async function connectTransport(
+  writeImpl: () => Promise<void>,
+  options: { retryDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> } = {},
+) {
+  const fake = makeFakeBluetooth(writeImpl)
+  const transport = new WebBluetoothTransport({
+    bluetooth: fake.bluetooth,
+    retryDelaysMs: options.retryDelaysMs ?? ZERO_DELAYS,
+    sleep: options.sleep,
+  })
+  await transport.connect()
+  return { ...fake, transport }
+}
+
+type GattOp = 'connect' | 'service' | 'rx' | 'tx' | 'notify' | 'write'
+
+interface TrackedFixtureOptions {
+  /** 每个操作在成功前先抛 busy 的次数 */
+  busy?: Partial<Record<GattOp, number>>
+  /** 该操作每次都抛该错误（非 busy，用于验证不重试） */
+  fail?: Partial<Record<GattOp, Error>>
+  /** 依次注入到 write 调用中的错误（用完后成功） */
+  writeFailures?: Error[]
+}
+
+/**
+ * 模拟 Chrome 的单 GATT 操作限制：同一时刻有并发操作时抛 busy；
+ * 记录调用顺序与最大并发数，用于验证 connect 全流程串行。
+ */
+function makeTrackedBluetooth(options: TrackedFixtureOptions = {}) {
+  const remainingBusy: Partial<Record<GattOp, number>> = { ...options.busy }
+  const writeFailures = [...(options.writeFailures ?? [])]
+  const events: GattOp[] = []
+  let active = 0
+  let maxActive = 0
+
+  async function op<T>(name: GattOp, fn: () => Promise<T>): Promise<T> {
+    events.push(name)
+    active += 1
+    maxActive = Math.max(maxActive, active)
+    try {
+      // 让出微任务：若上层并发发起多个 GATT 操作，会在此处同时处于 active 状态。
+      await Promise.resolve()
+      if (active > 1) throw networkError('GATT operation already in progress')
+      const busyLeft = remainingBusy[name] ?? 0
+      if (busyLeft > 0) {
+        remainingBusy[name] = busyLeft - 1
+        throw networkError('GATT operation already in progress')
+      }
+      const failure = options.fail?.[name]
+      if (failure) throw failure
+      return await fn()
+    } finally {
+      active -= 1
+    }
+  }
+
+  const rx: BluetoothCharacteristicLike = {
+    value: null,
+    writeValueWithResponse: vi.fn(() =>
+      op('write', async () => {
+        const failure = writeFailures.shift()
+        if (failure) throw failure
+      }),
+    ),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }
+  const tx: BluetoothCharacteristicLike = {
+    value: null,
+    startNotifications: vi.fn(() => op('notify', async () => tx)),
+    stopNotifications: vi.fn(async () => tx),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }
+  const service = {
+    getCharacteristic: vi.fn((uuid: string) =>
+      uuid === BLE_GATT.rx ? op('rx', async () => rx) : op('tx', async () => tx),
+    ),
+  }
+  const server = {
+    connected: true,
+    connect: vi.fn(() =>
+      op('connect', async () => {
+        server.connected = true
+        return server
+      }),
+    ),
+    disconnect: vi.fn(() => {
+      server.connected = false
+    }),
+    getPrimaryService: vi.fn((_uuid: string) => op('service', async () => service)),
+  }
+  const device = {
+    id: 'dev-1',
+    name: 'EHome-node-test',
+    gatt: server,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }
+  const bluetooth = { requestDevice: vi.fn(async () => device) } as unknown as BluetoothLike
+  return {
+    bluetooth,
+    server,
+    device,
+    rx,
+    tx,
+    events,
+    get maxActive() {
+      return maxActive
+    },
+  }
+}
+
+async function connectTracked(
+  fixture: ReturnType<typeof makeTrackedBluetooth>,
+  options: { retryDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> } = {},
+) {
+  const transport = new WebBluetoothTransport({
+    bluetooth: fixture.bluetooth,
+    retryDelaysMs: options.retryDelaysMs ?? ZERO_DELAYS,
+    sleep: options.sleep,
+  })
+  await transport.connect()
+  return transport
+}
+
+describe('WebBluetoothTransport 写入错误映射', () => {
+  it('GATT operation already in progress（连接仍在）→ write-failed/busy，不报断开', async () => {
+    const { transport, server, characteristic } = await connectTransport(async () => {
+      throw networkError('GATT operation already in progress')
+    })
+    expect(server.connected).toBe(true)
+    await expect(transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'write-failed',
+      detail: 'busy',
+    })
+    // 默认最多重试 3 次（合计 4 次尝试）后仍失败，不误报断开。
+    expect(characteristic.writeValueWithResponse).toHaveBeenCalledTimes(4)
+  })
+
+  it('错误明确 GATT Server is disconnected → disconnected', async () => {
+    const { transport } = await connectTransport(async () => {
+      throw networkError('GATT Server is disconnected. Cannot perform GATT operations.')
+    })
+    await expect(transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'disconnected',
+    })
+  })
+
+  it('transport 已断开（gatt.connected=false）时写入失败 → disconnected', async () => {
+    const { transport, server } = await connectTransport(async () => {
+      throw networkError('GATT operation already in progress')
+    })
+    server.connected = false
+    await expect(transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'disconnected',
+    })
+  })
+
+  it('成功写入走 writeValueWithResponse；其它 NetworkError 保留原文案且不重试', async () => {
+    const ok = await connectTransport(async () => {})
+    await expect(ok.transport.write(new Uint8Array([1]))).resolves.toBeUndefined()
+    expect(ok.characteristic.writeValueWithResponse).toHaveBeenCalledTimes(1)
+
+    const sleep = makeSleepSpy()
+    const failed = await connectTransport(
+      async () => {
+        throw networkError('GATT operation failed for unknown reason')
+      },
+      { sleep },
+    )
+    await expect(failed.transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'write-failed',
+      message: expect.stringContaining('GATT operation failed for unknown reason'),
+    })
+    expect(failed.characteristic.writeValueWithResponse).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+})
+
+describe('GATT busy 识别', () => {
+  it('默认退避为 80/160/320ms', () => {
+    expect(GATT_BUSY_RETRY_DELAYS_MS).toEqual([80, 160, 320])
+  })
+
+  it.each([
+    'GATT operation already in progress',
+    'Already has a pending command',
+    'GATT operation in progress',
+  ])('识别明确 busy 文案：%s', (message) => {
+    expect(isGattBusyError(networkError(message))).toBe(true)
+  })
+
+  it.each([
+    'GATT Server is disconnected. Cannot perform GATT operations.',
+    'GATT operation failed for unknown reason',
+    'Bluetooth device is no longer in range',
+  ])('不把其它错误当 busy：%s', (message) => {
+    expect(isGattBusyError(networkError(message))).toBe(false)
+  })
+})
+
+describe('WebBluetoothTransport connect 串行化', () => {
+  it('connect / service / rx / tx / startNotifications 严格顺序执行，无并发 GATT 操作', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = await connectTracked(fixture)
+    expect(fixture.events).toEqual(['connect', 'service', 'rx', 'tx', 'notify'])
+    expect(fixture.maxActive).toBe(1)
+    expect(transport.connected).toBe(true)
+  })
+})
+
+describe('WebBluetoothTransport 瞬时 busy 重试', () => {
+  it('connect 前两次 busy 后成功（退避 80/160ms）', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { connect: 2 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).resolves.toMatchObject({ deviceId: 'dev-1' })
+    expect(fixture.events.filter((e) => e === 'connect')).toHaveLength(3)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160])
+    expect(fixture.maxActive).toBe(1)
+  })
+
+  it('getPrimaryService 前两次 busy 后成功', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { service: 2 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).resolves.toMatchObject({ deviceId: 'dev-1' })
+    expect(fixture.events.filter((e) => e === 'service')).toHaveLength(3)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160])
+  })
+
+  it('getCharacteristic(rx) 前两次 busy 后成功', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { rx: 2 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).resolves.toMatchObject({ deviceId: 'dev-1' })
+    expect(fixture.events.filter((e) => e === 'rx')).toHaveLength(3)
+    expect(fixture.events.indexOf('rx')).toBeLessThan(fixture.events.indexOf('tx'))
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160])
+  })
+
+  it('getCharacteristic(tx) 前两次 busy 后成功', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { tx: 2 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).resolves.toMatchObject({ deviceId: 'dev-1' })
+    expect(fixture.events.filter((e) => e === 'tx')).toHaveLength(3)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160])
+  })
+
+  it('startNotifications 前两次 busy 后成功', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { notify: 2 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).resolves.toMatchObject({ deviceId: 'dev-1' })
+    expect(fixture.events.filter((e) => e === 'notify')).toHaveLength(3)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160])
+  })
+
+  it('write 前两次 busy 后成功（拒绝的操作不会重复执行）', async () => {
+    const fixture = makeTrackedBluetooth({
+      writeFailures: [
+        networkError('GATT operation already in progress'),
+        networkError('Already has a pending command'),
+      ],
+    })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await transport.connect()
+    await expect(transport.write(new Uint8Array([1, 2, 3]))).resolves.toBeUndefined()
+    expect(fixture.rx.writeValueWithResponse).toHaveBeenCalledTimes(3)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160])
+  })
+
+  it('write 持续 busy 耗尽后报 write-failed/busy，不报断开', async () => {
+    const fixture = makeTrackedBluetooth({
+      writeFailures: [
+        networkError('GATT operation in progress'),
+        networkError('GATT operation in progress'),
+        networkError('GATT operation in progress'),
+        networkError('GATT operation in progress'),
+      ],
+    })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await transport.connect()
+    await expect(transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'write-failed',
+      detail: 'busy',
+      message: expect.stringContaining('蓝牙正在处理上一条 GATT 操作'),
+    })
+    expect(fixture.rx.writeValueWithResponse).toHaveBeenCalledTimes(4)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160, 320])
+  })
+
+  it('startNotifications 持续 busy 耗尽后报 connect-failed/busy', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { notify: 10 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).rejects.toMatchObject({
+      code: 'connect-failed',
+      detail: 'busy',
+      message: expect.stringContaining('蓝牙正在处理上一条操作'),
+    })
+    expect(fixture.events.filter((e) => e === 'notify')).toHaveLength(4)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160, 320])
+  })
+
+  it('getPrimaryService 持续 busy 耗尽后报 connect-failed/busy', async () => {
+    const fixture = makeTrackedBluetooth({ busy: { service: 10 } })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).rejects.toMatchObject({
+      code: 'connect-failed',
+      detail: 'busy',
+      message: expect.stringContaining('蓝牙正在处理上一条操作'),
+    })
+    expect(fixture.events.filter((e) => e === 'service')).toHaveLength(4)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80, 160, 320])
+  })
+})
+
+describe('WebBluetoothTransport 非 busy 不重试', () => {
+  it('getPrimaryService NotFoundError 立即失败，不重试', async () => {
+    const fixture = makeTrackedBluetooth({
+      fail: { service: nameError('NotFoundError', 'Service not found') },
+    })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).rejects.toMatchObject({ code: 'service-not-found' })
+    expect(fixture.events.filter((e) => e === 'service')).toHaveLength(1)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+
+  it('getCharacteristic NotFoundError 立即失败，不重试', async () => {
+    const fixture = makeTrackedBluetooth({
+      fail: { tx: nameError('NotFoundError', 'Characteristic not found') },
+    })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await expect(transport.connect()).rejects.toMatchObject({ code: 'service-not-found' })
+    expect(fixture.events.filter((e) => e === 'tx')).toHaveLength(1)
+    expect(fixture.events.filter((e) => e === 'notify')).toHaveLength(0)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+
+  it('write 真实断开文案不重试', async () => {
+    const fixture = makeTrackedBluetooth({
+      fail: { write: networkError('GATT Server is disconnected. Cannot perform GATT operations.') },
+    })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await transport.connect()
+    await expect(transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'disconnected',
+    })
+    expect(fixture.rx.writeValueWithResponse).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+
+  it('write 其它 NetworkError 不重试并保留原文案', async () => {
+    const fixture = makeTrackedBluetooth({
+      fail: { write: networkError('GATT operation failed for unknown reason') },
+    })
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await transport.connect()
+    await expect(transport.write(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'write-failed',
+      message: expect.stringContaining('GATT operation failed for unknown reason'),
+    })
+    expect(fixture.rx.writeValueWithResponse).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+})
+
+describe('WebBluetoothTransport 复用已选设备（用户手势约束）', () => {
+  it('首次 connect 调用 requestDevice；disconnect 清理 GATT/通知；reuseDevice 重连不重复 requestDevice', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    await transport.connect()
+    expect(fixture.bluetooth.requestDevice).toHaveBeenCalledTimes(1)
+    transport.subscribe(() => {})
+    transport.disconnect()
+    expect(transport.connected).toBe(false)
+    expect(fixture.server.disconnect).toHaveBeenCalledTimes(1)
+    expect(fixture.device.removeEventListener).toHaveBeenCalledWith(
+      'gattserverdisconnected',
+      expect.any(Function),
+    )
+    expect(fixture.tx.removeEventListener).toHaveBeenCalledWith(
+      'characteristicvaluechanged',
+      expect.any(Function),
+    )
+    await transport.connect({ reuseDevice: true })
+    expect(fixture.bluetooth.requestDevice).toHaveBeenCalledTimes(1)
+    expect(transport.connected).toBe(true)
+    await expect(transport.write(new Uint8Array([1]))).resolves.toBeUndefined()
+    // 复用重连重新执行 GATT 连接/服务发现/特征发现/订阅
+    expect(fixture.events.filter((event) => event === 'connect')).toHaveLength(2)
+    expect(fixture.events.filter((event) => event === 'notify')).toHaveLength(2)
+  })
+
+  it('reuseDevice 但没有已选设备：失败且不调用 requestDevice（不能绕过用户手势）', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    await expect(transport.connect({ reuseDevice: true })).rejects.toMatchObject({
+      code: 'connect-failed',
+      detail: 'no-device',
+    })
+    expect(fixture.bluetooth.requestDevice).not.toHaveBeenCalled()
+    expect(fixture.server.connect).not.toHaveBeenCalled()
+  })
+
+  it('新建 transport（页面新建 client）仍需重新 requestDevice，不能复用其它实例已选设备', async () => {
+    const fixture = makeTrackedBluetooth()
+    const first = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    await first.connect()
+    first.disconnect()
+    const second = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    await expect(second.connect({ reuseDevice: true })).rejects.toMatchObject({
+      detail: 'no-device',
+    })
+    await second.connect()
+    expect(fixture.bluetooth.requestDevice).toHaveBeenCalledTimes(2)
+  })
+
+  it('GATT connect 失败后清理连接，reuseDevice 重连同一设备成功', async () => {
+    const fixture = makeTrackedBluetooth()
+    let failOnce = true
+    const original = fixture.server.connect.getMockImplementation()
+    fixture.server.connect.mockImplementation(() => {
+      if (failOnce) {
+        failOnce = false
+        return Promise.reject(networkError('GATT operation failed for unknown reason'))
+      }
+      return original ? original() : Promise.resolve(fixture.server)
+    })
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    await expect(transport.connect()).rejects.toMatchObject({ code: 'connect-failed' })
+    expect(transport.connected).toBe(false)
+    expect(fixture.server.disconnect).toHaveBeenCalled()
+    await transport.connect({ reuseDevice: true })
+    expect(fixture.bluetooth.requestDevice).toHaveBeenCalledTimes(1)
+    expect(transport.connected).toBe(true)
+  })
+
+  it('onStage 上报 request-device/gatt-connect/discover/subscribe；复用重连不重复 request-device', async () => {
+    const fixture = makeTrackedBluetooth()
+    const stages: string[] = []
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    transport.onStage = (stage) => stages.push(stage)
+    await transport.connect()
+    expect(stages).toEqual(['request-device', 'gatt-connect', 'discover', 'subscribe'])
+    transport.disconnect()
+    stages.length = 0
+    await transport.connect({ reuseDevice: true })
+    expect(stages).toEqual(['gatt-connect', 'discover', 'subscribe'])
+  })
+})

@@ -96,6 +96,11 @@ export const REGISTERED_ROUTE_EXCLUSIONS: Record<string, string> = {
   'node/:id': '参数化详情路由：需要实体 ID，契约 §4 约定由列表页进入审计，不进冻结清单',
   'node/:id/overview': '参数化详情路由（同上）',
   'edge-device/:id': '参数化详情路由（同上）',
+  // 2026-12-17：蓝牙本地管理页（Web Bluetooth 直连设备做配网/证书/运维）。
+  // 它同样是**参数化详情路由**（:id 为节点标识，用于换取 BLE 鉴权密钥），
+  // 且依赖浏览器 Web Bluetooth + 真实蓝牙设备，e2e 无法审计（CI 无 BLE 适配器），
+  // 按本文件既有先例登记为例外；页面自身的行为由 views/device-ble/__tests__ 覆盖。
+  'node/:id/ble': '蓝牙本地管理（Web Bluetooth）：参数化详情路由 + 依赖真实 BLE 设备，e2e 无法审计',
 }
 
 /**

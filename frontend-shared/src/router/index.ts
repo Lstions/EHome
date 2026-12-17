@@ -58,6 +58,16 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '节点总览', hidden: true },
       },
       {
+        // 蓝牙本地管理（方案 v0.2 §6 / §9.3）：手机/桌面浏览器通过 Web Bluetooth
+        // 直连设备，不依赖设备到后端的 mTLS 链路。:id 为节点标识（node_id 或数字 id），
+        // 用于向后端换取 BLE 鉴权密钥（GET /api/v1/nodes/:nodeId/ble-auth-key）。
+        // 不进侧栏菜单：它是“设备在身边”时的本地恢复入口，由节点相关页面/文档直达。
+        path: 'node/:id/ble',
+        name: 'NodeBleManage',
+        component: () => import('@/views/device-ble/BluetoothManage.vue'),
+        meta: { title: '蓝牙本地管理', hidden: true },
+      },
+      {
         path: 'channel',
         name: 'ChannelList',
         component: () => import('@/views/channel/ChannelList.vue'),

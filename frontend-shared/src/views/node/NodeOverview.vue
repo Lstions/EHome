@@ -96,6 +96,11 @@
           <button class="btn btn-plain" :disabled="refreshing" @click="refreshAll">
             <el-icon :size="14" :class="{ spin: refreshing }"><RefreshRight /></el-icon>{{ refreshing ? '刷新中...' : '刷新' }}
           </button>
+          <!-- 蓝牙本地管理（Web Bluetooth 直连设备）：设备失联/换网时做本地配网、
+               服务器地址修改与证书恢复。不依赖设备到后端的链路，故不随离线置灰。 -->
+          <button class="btn btn-plain" data-test="node-ble-entry" @click="goBleManage">
+            <el-icon :size="14"><Connection /></el-icon>蓝牙本地管理
+          </button>
         </div>
       </div>
 
@@ -796,6 +801,13 @@ function navigateToNodeChannels() {
 // 合法目标复用 —— 保留一个"推当前页"的别名只会给回退留后门，故不再提供任何别名。
 
 function goBack() { router.push('/node') }
+
+/** 进入该节点的蓝牙本地管理页（路由 /node/:id/ble）。 */
+function goBleManage() {
+  const serial = nodeSerial.value
+  if (!serial) return
+  router.push({ name: 'NodeBleManage', params: { id: serial } })
+}
 
 function viewDevice(row: any) {
   router.push(`/edge-device/${row.id}`)
