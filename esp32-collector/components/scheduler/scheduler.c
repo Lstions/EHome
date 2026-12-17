@@ -216,6 +216,12 @@ void scheduler_init(void)
         if (s_channels == NULL) {
             ESP_LOGE(TAG, "scheduler channel table allocation failed (%u bytes)",
                      (unsigned)SCHED_CHANNELS_BYTES);
+        } else {
+            /* 新分配的堆块未初始化：必须先清零再进入下面的
+             * sched_free_all_commands()（否则会按随机 edge_device_count
+             * 去 free 随机指针 → heap_caps_free assert）。仅首次分配时清零；
+             * 已有表在后续 init 中仍走 free → memset 的正常路径。 */
+            memset(s_channels, 0, SCHED_CHANNELS_BYTES);
         }
     }
 #endif
