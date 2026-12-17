@@ -84,6 +84,33 @@ target_include_directories(ota_confirm_due_tests PRIVATE
 target_compile_options(ota_confirm_due_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ota_confirm_due_tests COMMAND ota_confirm_due_tests)
 
+# 方案 v0.2 §4.2/§4.3：单 blob replay 元数据编解码（纯 C）与落盘策略
+# （含 NVS 写失败不阻塞、10% 进度不写 NVS、损坏/半写≠collision）。
+add_executable(ota_nvs_meta_tests
+    ota_nvs_meta_tests.c
+    ../components/ota/ota_nvs_meta.c
+)
+target_include_directories(ota_nvs_meta_tests PRIVATE
+    stubs
+    ../components/ota)
+target_compile_options(ota_nvs_meta_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ota_nvs_meta_tests COMMAND ota_nvs_meta_tests)
+
+add_executable(ota_replay_tests
+    ota_replay_tests.c
+    ../components/ota/ota_nvs_meta.c
+    # 评审 P2#7：ota_replay.c 用 FreeRTOS 互斥量保护 s_meta；宿主侧用真
+    # （pthread 支撑）信号量桩，并发用例才有意义。
+    stubs/freertos_sem_stub.c
+)
+target_include_directories(ota_replay_tests PRIVATE
+    stubs
+    ../components/ota)
+target_compile_definitions(ota_replay_tests PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(ota_replay_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ota_replay_tests PRIVATE pthread)
+add_test(NAME ota_replay_tests COMMAND ota_replay_tests)
+
 add_executable(bus_queue_policy_tests bus_queue_policy_tests.c)
 target_include_directories(bus_queue_policy_tests PRIVATE
     ../components/bus_worker/include
@@ -408,7 +435,6 @@ add_test(NAME perf_metrics_encode_tests COMMAND perf_metrics_encode_tests)
 
 add_executable(handler_data_tests ../components/report_stats/report_stats.c
     handler_data_tests.c
-    msg_handler_hooks_stubs.c
     ../components/frame/frame_codec.c
     ../components/msg_handler/data_report_codec.c
     ../components/msg_handler/data_batch_codec.c

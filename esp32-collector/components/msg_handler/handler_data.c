@@ -61,6 +61,27 @@
 
 /* === Receive: OtaCmd (0x0A) === */
 
+/*
+ * OtaCmd 被拒绝时的失败回执（方案 v0.2 §4.3）。
+ *
+ * 为什么必须回执：平台侧 SendOtaCommand() 把「30 秒内没有 OtaProg」当成可重试条件，
+ * 三次之后才报一个笼统的 "no ack after 3 attempts" —— 运维看到的是网络问题的样子，
+ * 而真实原因（busy / collision / 内存门禁 / 命令不合法）只在设备日志里。
+ * 只要能解析出 ota_id，就立刻回一条 status=3（失败）的 OtaProg，平台立即失败并
+ * 显示原因；拿不到 ota_id 时无法定位会话，只能记日志。
+ */
+static void handler_data_reject_ota(const char *ota_id, ota_reject_reason_t reason)
+{
+    if (ota_id && ota_id[0] != '\0') {
+        ESP_LOGW(TAG, "OTA rejected: id=%s reason=%s", ota_id,
+                 ota_reject_reason_str(reason));
+        msg_handler_send_ota_prog(ota_id, 3, 0, ota_reject_reason_str(reason));
+    } else {
+        ESP_LOGW(TAG, "OTA rejected without ota_id (reason=%s); nothing to ack",
+                 ota_reject_reason_str(reason));
+    }
+}
+
 void handler_data_process_ota(frame_decoder_t *dec)
 {
     /* Heap-allocate to avoid static buffer concurrency issues */
@@ -110,7 +131,8 @@ void handler_data_process_ota(frame_decoder_t *dec)
     ESP_LOGI(TAG, "OtaCmd: id=%s, url=%s, size=%llu", 
              cmd->ota_id, cmd->firmware_url, (unsigned long long)cmd->size_bytes);
     
-    ota_cmd_class_t cmd_class = ota_classify_cmd(cmd);
+    ota_reject_reason_t reject_reason = OTA_REJECT_NONE;
+    ota_cmd_class_t cmd_class = ota_classify_cmd(cmd, &reject_reason);
     if (cmd_class == OTA_CMD_EXACT_REPLAY) {
         ESP_LOGW(TAG, "OTA duplicate replayed: %s", cmd->ota_id);
         ota_replay_last_progress(cmd->ota_id);
@@ -118,17 +140,26 @@ void handler_data_process_ota(frame_decoder_t *dec)
         return;
     }
     if (cmd_class == OTA_CMD_COLLISION || cmd_class == OTA_CMD_BUSY) {
-        ESP_LOGW(TAG, "OTA command rejected: id=%s class=%d", cmd->ota_id, (int)cmd_class);
+        handler_data_reject_ota(cmd->ota_id, reject_reason);
         free(cmd);
         return;
     }
     /* WS-E water gate: an OTA that cannot fit is refused at admission, with
      * an explicit log, instead of failing later mid-download.  The command is
-     * released and the server sees no OtaProg (its documented retry path). */
+     * released and the server gets a failed OtaProg carrying the reason. */
     if (!ehome_mem_can_start(OTA_CMD_MEM_NEED_BYTES)) {
         ESP_LOGE(TAG, "[memgate] phase=admission step=ota need=%u rc=REJECT",
                  (unsigned)OTA_CMD_MEM_NEED_BYTES);
-        goto reject;
+        /* 评审 P2#6：ota_classify_cmd() 对 NEW 命令已经把身份写进 replay
+         * 元数据（并尽力落盘）。门禁拒绝后如果不撤销这份身份，平台上同一条
+         * OtaCmd 的重试（同 ota_id + 同摘要）会被判成 EXACT_REPLAY，只回放
+         * 失败进度而永远不会重新下载。⇒ 拒绝前忘掉刚接受的身份。
+         * 注意只在 NEW 被接受后走到这里；COLLISION/BUSY 已在上面返回，
+         * 不能对它们调用 forget，否则会误清同 ota_id 的既有元数据。 */
+        ota_forget_duplicate(cmd->ota_id);
+        handler_data_reject_ota(cmd->ota_id, OTA_REJECT_MEMORY);
+        free(cmd);
+        return;
     }
     char ota_id_copy[sizeof(cmd->ota_id)];
     memcpy(ota_id_copy, cmd->ota_id, sizeof(ota_id_copy));
@@ -136,7 +167,9 @@ void handler_data_process_ota(frame_decoder_t *dec)
     if (ota_start(cmd) != ESP_OK) ota_forget_duplicate(ota_id_copy);
     return;
 reject:
-    ESP_LOGW(TAG, "Rejecting malformed OtaCmd");
+    /* 走到这里：命令不合法（缺字段/字段超长/重复字段/解码失败）。
+     * ota_id 已经在解析过程中填好时仍然回执 —— 平台才知道是这条命令失败。 */
+    handler_data_reject_ota(cmd->ota_id, OTA_REJECT_MALFORMED);
     free(cmd);
 }
 

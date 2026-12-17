@@ -183,7 +183,13 @@ const config_template_t *config_mgr_get_template(uint32_t id) {
  * sync_manager / ota / wifi_mgr stubs
  * ===================================================================== */
 sync_state_enum_t sync_manager_get_state_enum(void) { return SYNC_STATE_IDLE; }
-ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd) { (void)cmd; return OTA_CMD_NEW; }
+ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd, ota_reject_reason_t *reason_out)
+{
+    (void)cmd;
+    if (reason_out) *reason_out = OTA_REJECT_NONE;
+    return OTA_CMD_NEW;
+}
+const char *ota_reject_reason_str(ota_reject_reason_t reason) { (void)reason; return ""; }
 esp_err_t ota_start(const ota_cmd_t *cmd) { (void)cmd; return ESP_OK; }
 void ota_replay_last_progress(const char *id) { (void)id; }
 void ota_forget_duplicate(const char *id) { (void)id; }

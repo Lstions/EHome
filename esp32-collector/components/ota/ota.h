@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
+#include "ota_nvs_meta.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,19 +37,45 @@ void ota_init(void);
 esp_err_t ota_start(const ota_cmd_t *cmd);
 bool ota_is_upgrading(void);
 
-/**
- * @brief Check if the given ota_id is a duplicate of the last processed OTA.
- * @param ota_id The OTA ID to check
- * @return true if duplicate (should be ignored), false if new
- */
-bool ota_is_duplicate(const char *ota_id);
 typedef enum {
     OTA_CMD_NEW = 0,
     OTA_CMD_EXACT_REPLAY,
     OTA_CMD_COLLISION,
     OTA_CMD_BUSY,
 } ota_cmd_class_t;
-ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd);
+
+/**
+ * @brief OtaCmd 被拒绝的原因（方案 v0.2 §4.3）。
+ *
+ * OTA_REJECT_NONE 追加在最后：前 4 个取值与方案文档一致，仍然可用于回执分类。
+ */
+typedef enum {
+    OTA_REJECT_MALFORMED = 0,
+    OTA_REJECT_BUSY,
+    OTA_REJECT_COLLISION,
+    OTA_REJECT_MEMORY,
+    OTA_REJECT_NONE,          /* 未被拒绝（NEW / EXACT_REPLAY） */
+} ota_reject_reason_t;
+
+/** 拒绝原因的可读文案（用于 OtaProg 失败回执，平台直接展示给运维）。 */
+const char *ota_reject_reason_str(ota_reject_reason_t reason);
+
+/**
+ * @brief 判定收到的 OtaCmd 与已持久化 replay 身份的关系。
+ *
+ * 语义（方案 v0.2 §4.2）：
+ *   - 同 ota_id + 相同身份摘要 ⇒ OTA_CMD_EXACT_REPLAY（重放最近一次 OtaProg，
+ *     不重复下载；**签名 URL 重签不影响**身份）；
+ *   - 同 ota_id + 不同身份摘要 ⇒ OTA_CMD_COLLISION（reason=COLLISION）；
+ *   - 只有正在升级时才 OTA_CMD_BUSY（reason=BUSY）；
+ *   - 其余 ⇒ OTA_CMD_NEW，并尽力把新身份写入 NVS 单 blob。
+ *     **写失败仍然返回 NEW**：replay 持久化失败只关闭本次持久化，绝不阻塞升级。
+ *   - 元数据损坏/半写 ⇒ 视为无 replay（NEW），不是 COLLISION。
+ *
+ * @param reason_out 非 NULL 时写入拒绝原因（未被拒绝时 OTA_REJECT_NONE）
+ */
+ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd,
+                                 ota_reject_reason_t *reason_out);
 void ota_forget_duplicate(const char *ota_id);
 void ota_replay_last_progress(const char *ota_id);
 
@@ -57,6 +84,22 @@ void ota_replay_last_progress(const char *ota_id);
  * @return ota_state: 0=none, 1=downloading, 2=verifying
  */
 uint8_t ota_get_nvs_state(void);
+
+/* ============================================================================
+ * replay 元数据：`ota` 命名空间单 key 单 blob（方案 v0.2 §4.2 / §4.3）
+ * ----------------------------------------------------------------------------
+ * 格式见 ota_nvs_meta.h（不含签名 URL；损坏/半写 = 无 replay，不是 collision）。
+ * 落盘策略见 ota_replay.c：只在状态变化时写，10% 进度不写 NVS。
+ * ============================================================================ */
+
+/** @brief 读取 replay 元数据。ESP_ERR_NVS_NOT_FOUND = 从未升级；ESP_ERR_INVALID_CRC = 损坏/半写。 */
+esp_err_t ota_meta_load(ota_nvs_meta_t *out);
+
+/** @brief 写 replay 元数据（单个 blob，一次 nvs_set_blob + commit）。 */
+esp_err_t ota_meta_save(const ota_nvs_meta_t *meta);
+
+/** @brief 清除 replay 元数据（幂等）。 */
+esp_err_t ota_meta_clear(void);
 
 /**
  * @brief Confirm current app is valid and cancel rollback.

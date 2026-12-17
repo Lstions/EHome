@@ -39,6 +39,7 @@
 #include "ehome_tcp.h"
 #endif
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_ota_ops.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"   /* 8.3: Task watchdog initialization */
@@ -799,6 +800,112 @@ void on_modbus_scan_req_received(const char *request_id,
 }
 
 /* ================================================================== */
+/*  NVS 启动策略（方案 v0.2 §4.1）                                       */
+/* ================================================================== */
+
+/* 为什么不再 nvs_flash_erase()
+ * -----------------------------
+ * 旧代码在 nvs_flash_init() 返回 NO_FREE_PAGES / NEW_VERSION_FOUND 时直接
+ * `ESP_ERROR_CHECK(nvs_flash_erase())` —— 这会把整片 NVS 连同 `eh_tls`（尚未
+ * 迁移到 certs 分区的设备证书）、`wifi_cfg`、`phy` 校准数据和配置元数据一起
+ * 抹掉。设备随即失去身份材料，只能拆机 USB 恢复；而这台设备恰恰是"远程不可达
+ * 时最需要 OTA/远程恢复"的那一类。
+ *
+ * 现在的策略：**永不自动擦**。记录精确错误码后按降级模式继续启动 —— 各子系统
+ * 读 NVS 失败会各自记录并用编译期默认值运行（WiFi 有编译期默认凭据，链路地址
+ * 有 Kconfig 默认值），设备仍可上线/可被串口或 BLE 访问。整片擦除只能是明确的
+ * 运维动作（恢复出厂），见 factory_reset.c。
+ *
+ * 启动成功后统计 NVS 用量；空闲 entry 低于保留水位时只**告警**，不再自动擦除
+ * 任何命名空间（评审 P2 #8）。
+ *
+ * 为什么连 "ota"/"crashdiag" 都不自动整片擦：
+ *   - `ota` 命名空间在新实现里是单 key 单 blob（`ota_nvs_meta.h`），同一份记录
+ *     里同时承载 replay 身份、下载/校验状态与最近进度 —— 它不是可以随手丢弃的
+ *     "缓存"，而是 OTA 中断后的恢复元数据；整片 `nvs_erase_all("ota")` 会把
+ *     恢复状态一并抹掉。需要清 replay 时由 ota 组件按 ota_id 精确清除
+ *     （ota_meta_clear / ota_replay_forget），不在启动路径上无差别擦。
+ *   - `crashdiag` 可能存有尚未上报的崩溃证据，启动时静默擦掉会让现场问题无法回溯。
+ *   - 低空间本身不影响 PENDING_VERIFY 的 boot 确认/回退（那在 otadata 分区），
+ *     但擦 NVS 会丢恢复上下文，因此这里只保留可观测的告警。
+ * 真正需要整片清 NVS 的场景只有运维/恢复出厂（factory_reset，显式动作）。
+ * eh_tls / wifi_cfg / phy / config 同样永远不在自动擦除范围内。 */
+#define NVS_FREE_ENTRIES_RESERVE  32U  /* 低于此值打印告警（仅告警，不自动擦） */
+
+/* NVS 是否可用。不可用时设备进入降级模式（仍然启动、仍然可被发现）。 */
+static bool s_nvs_ready;
+
+static void nvs_log_usage(const char *stage, const nvs_stats_t *stats)
+{
+    ESP_LOGI(TAG, "NVS %s: used=%u free=%u total=%u namespaces=%u",
+             stage,
+             (unsigned)stats->used_entries,
+             (unsigned)stats->free_entries,
+             (unsigned)stats->total_entries,
+             (unsigned)stats->namespace_count);
+}
+
+/**
+ * @brief 启动后统计 NVS 用量；空闲 entry 低于保留水位时**只告警**。
+ *
+ * 刻意不自动擦除 `ota` / `crashdiag` / 其他任何命名空间（评审 P2 #8）：
+ *   - `ota` 的 meta blob 同时承载 replay 身份与 OTA 恢复状态（下载/校验/进度），
+ *     整片擦除会丢掉中断升级的恢复上下文；需要清某条 replay 时由 ota 组件按
+ *     ota_id 精确清理（ota_replay_forget / ota_meta_clear）。
+ *   - `crashdiag` 可能还有未上报的崩溃证据。
+ * 低空间由运维/恢复出厂（显式动作）处理；启动路径保持只读，不改写 NVS。
+ */
+static void nvs_reclaim_if_needed(void)
+{
+    nvs_stats_t stats;
+    esp_err_t err = nvs_get_stats(NULL, &stats);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS stats unavailable: %s", esp_err_to_name(err));
+        return;
+    }
+    nvs_log_usage("boot", &stats);
+
+    if (stats.free_entries >= NVS_FREE_ENTRIES_RESERVE) return;
+
+    ESP_LOGW(TAG, "NVS free entries below reserve (%u < %u): NOT auto-erasing "
+                  "any namespace (ota recovery metadata and crashdiag evidence "
+                  "are preserved). Free space must be reclaimed by an explicit "
+                  "maintenance action (factory reset / USB) if writes start "
+                  "failing.",
+             (unsigned)stats.free_entries, (unsigned)NVS_FREE_ENTRIES_RESERVE);
+}
+
+/**
+ * @brief NVS 初始化 + 启动清理。永不自动擦整片（方案 v0.2 §4.1）。
+ */
+static void nvs_boot_init(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK) {
+        s_nvs_ready = false;
+        ESP_LOGE(TAG, "NVS init FAILED: %s (0x%x); NOT erasing the partition — "
+                      "eh_tls / wifi_cfg / phy / config are preserved. "
+                      "Continuing in DEGRADED mode: subsystems fall back to "
+                      "compiled-in defaults and the device stays reachable for "
+                      "serial/BLE recovery.",
+                 esp_err_to_name(err), (unsigned)err);
+        if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+            ESP_LOGE(TAG, "NVS partition has no free pages: needs an explicit "
+                          "maintenance erase (factory reset / USB), not an "
+                          "automatic one at boot");
+        } else if (err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            ESP_LOGE(TAG, "NVS format is newer than this firmware: this "
+                          "firmware cannot read the partition; upgrade the "
+                          "firmware instead of erasing the data");
+        }
+        return;
+    }
+
+    s_nvs_ready = true;
+    nvs_reclaim_if_needed();
+}
+
+/* ================================================================== */
 /*  app_main                                                          */
 /* ================================================================== */
 
@@ -807,12 +914,13 @@ void app_main(void)
     ESP_LOGI(TAG, "EHomeSystem v%s unified bus DMA", get_firmware_version());
 
     /* ---- NVS ---- */
-    esp_err_t r = nvs_flash_init();
-    if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        r = nvs_flash_init();
+    /* 初始化失败不再 ESP_ERROR_CHECK（那会 abort 重启 → 无限重启循环），
+     * 也不自动擦整片（会丢 eh_tls / wifi_cfg / phy）。见 nvs_boot_init()。 */
+    nvs_boot_init();
+    if (!s_nvs_ready) {
+        ESP_LOGW(TAG, "NVS unavailable: starting in degraded mode "
+                      "(wifi/OTA/cert NVS reads will fail soft; partition preserved)");
     }
-    ESP_ERROR_CHECK(r);
 
     /* ---- OTA: boot validation ---- */
     /* 只**读**运行分区状态，不在这里确认（方案 §6.6）。

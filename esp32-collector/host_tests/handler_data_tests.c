@@ -147,12 +147,44 @@ int wifi_mgr_get_rssi_dbm(void) { return g_mock_rssi_dbm; }
  * ===================================================================== */
 static int g_ota_start_count = 0;
 static int g_ota_replay_count = 0;
+static int g_ota_forget_count = 0;
+static char g_ota_forget_id[64];
 static ota_cmd_class_t g_ota_class = OTA_CMD_NEW;
+static ota_reject_reason_t g_ota_reason = OTA_REJECT_NONE;
 
-ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd) { (void)cmd; return g_ota_class; }
+/* 本 target 不再链接 msg_handler_hooks_stubs.c：内存门禁需要按用例控制
+ * （验证内存门禁拒绝时回执且只回一次）。 */
+static bool g_mem_allow = true;
+bool ehome_mem_can_start(size_t need_bytes)
+{
+    (void)need_bytes;
+    return g_mem_allow;
+}
+
+ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd, ota_reject_reason_t *reason_out)
+{
+    (void)cmd;
+    if (reason_out) *reason_out = g_ota_reason;
+    return g_ota_class;
+}
+const char *ota_reject_reason_str(ota_reject_reason_t reason)
+{
+    switch (reason) {
+    case OTA_REJECT_MALFORMED: return "malformed OtaCmd";
+    case OTA_REJECT_BUSY: return "OTA busy";
+    case OTA_REJECT_COLLISION: return "OTA collision";
+    case OTA_REJECT_MEMORY: return "insufficient memory";
+    case OTA_REJECT_NONE: break;
+    }
+    return "";
+}
 esp_err_t ota_start(const ota_cmd_t *cmd) { (void)cmd; g_ota_start_count++; return ESP_OK; }
 void ota_replay_last_progress(const char *id) { (void)id; g_ota_replay_count++; }
-void ota_forget_duplicate(const char *id) { (void)id; }
+void ota_forget_duplicate(const char *id)
+{
+    g_ota_forget_count++;
+    snprintf(g_ota_forget_id, sizeof(g_ota_forget_id), "%s", id ? id : "");
+}
 
 /* =====================================================================
  * Include handler_data.c directly
@@ -424,10 +456,71 @@ static void test_ota_prog_encoding(void) {
 /* =====================================================================
  * Test 8: OTA command processing — valid command
  * ===================================================================== */
+static size_t build_ota_cmd(uint8_t *buf, size_t cap, bool include_id)
+{
+    frame_encoder_t enc;
+    frame_encoder_init(&enc, buf, cap, MSG_OTA_CMD);
+    if (include_id) frame_encode_string(&enc, 1, "fw-001");
+    frame_encode_string(&enc, 2, "http://example.com/fw.bin");
+    frame_encode_string(&enc, 3, "abc123def456");
+    frame_encode_varint(&enc, 4, 1048576);
+    frame_encode_string(&enc, 5, "1.2.3");
+    frame_encode_varint(&enc, 6, 1);
+    return frame_encoder_size(&enc);
+}
+
+typedef struct {
+    char ota_id[64];
+    uint32_t status;
+    uint32_t pct;
+    char error[160];
+} ota_prog_decoded_t;
+
+static void decode_ota_prog(const uint8_t *buf, size_t len, ota_prog_decoded_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    frame_decoder_t dec;
+    frame_decoder_init(&dec, buf, len);
+    frame_field_t f;
+    while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+        switch (f.field_num) {
+        case 1:
+            if (f.wire_type == WIRE_LENGTH_DELIMITED)
+                (void)frame_field_get_string(&f, out->ota_id, sizeof(out->ota_id));
+            break;
+        case 2: {
+            uint64_t v = 0;
+            if (frame_field_get_varint(&f, &v) == FRAME_OK) out->status = (uint32_t)v;
+            break;
+        }
+        case 3: {
+            uint64_t v = 0;
+            if (frame_field_get_varint(&f, &v) == FRAME_OK) out->pct = (uint32_t)v;
+            break;
+        }
+        case 4:
+            if (f.wire_type == WIRE_LENGTH_DELIMITED)
+                (void)frame_field_get_string(&f, out->error, sizeof(out->error));
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void feed_ota_cmd(const uint8_t *buf, size_t len)
+{
+    frame_decoder_t dec;
+    frame_decoder_init(&dec, buf, len);
+    handler_data_process_ota(&dec);
+}
+
 static void test_ota_cmd_valid(void) {
     reset_publish();
     g_ota_start_count = 0;
     g_ota_replay_count = 0;
+    g_ota_forget_count = 0;
+    g_ota_forget_id[0] = '\0';
     g_ota_class = OTA_CMD_NEW;
 
     /* Build a valid OtaCmd frame */
@@ -448,6 +541,7 @@ static void test_ota_cmd_valid(void) {
 
     CHECK(g_ota_start_count == 1, "valid OTA cmd should trigger ota_start");
     CHECK(g_ota_replay_count == 0, "new cmd should not replay");
+    CHECK(g_ota_forget_count == 0, "accepted cmd must not forget replay identity");
 }
 
 /* =====================================================================
@@ -457,6 +551,7 @@ static void test_ota_cmd_replay(void) {
     reset_publish();
     g_ota_start_count = 0;
     g_ota_replay_count = 0;
+    g_ota_forget_count = 0;
     g_ota_class = OTA_CMD_EXACT_REPLAY;
 
     uint8_t buf[512];
@@ -476,6 +571,7 @@ static void test_ota_cmd_replay(void) {
 
     CHECK(g_ota_start_count == 0, "replay should not trigger ota_start");
     CHECK(g_ota_replay_count == 1, "replay should trigger replay_last_progress");
+    CHECK(g_ota_forget_count == 0, "replay must not forget replay identity");
 }
 
 /* =====================================================================
@@ -484,8 +580,10 @@ static void test_ota_cmd_replay(void) {
 static void test_ota_cmd_malformed(void) {
     reset_publish();
     g_ota_start_count = 0;
+    g_ota_class = OTA_CMD_NEW;
+    g_ota_reason = OTA_REJECT_NONE;
 
-    /* Missing URL field */
+    /* Missing URL field, but ota_id was already parsed. */
     uint8_t buf[256];
     frame_encoder_t enc;
     frame_encoder_init(&enc, buf, sizeof(buf), MSG_OTA_CMD);
@@ -496,12 +594,106 @@ static void test_ota_cmd_malformed(void) {
     frame_encode_string(&enc, 5, "1.0");
     frame_encode_varint(&enc, 6, 1);
 
-    frame_decoder_t dec;
-    frame_decoder_init(&dec, frame_encoder_data(&enc),
-                       frame_encoder_size(&enc));
-    handler_data_process_ota(&dec);
+    feed_ota_cmd(frame_encoder_data(&enc), frame_encoder_size(&enc));
 
     CHECK(g_ota_start_count == 0, "malformed OTA cmd should be rejected");
+    CHECK(g_publish_count == 1, "malformed cmd with ota_id sends one failed OtaProg");
+    CHECK(g_published[0] == MSG_OTA_PROG, "malformed receipt is OtaProg");
+    ota_prog_decoded_t p;
+    decode_ota_prog(g_published, g_published_len, &p);
+    CHECK(strcmp(p.ota_id, "fw-001") == 0, "malformed receipt carries parsed ota_id");
+    CHECK(p.status == 3, "malformed receipt status is failed (3)");
+    CHECK(strcmp(p.error, ota_reject_reason_str(OTA_REJECT_MALFORMED)) == 0,
+          "malformed receipt carries malformed reason");
+}
+
+/* =====================================================================
+ * Test 10b: malformed without ota_id — nothing to acknowledge
+ * ===================================================================== */
+static void test_ota_cmd_malformed_without_id(void) {
+    reset_publish();
+    g_ota_start_count = 0;
+
+    uint8_t buf[256];
+    frame_encoder_t enc;
+    frame_encoder_init(&enc, buf, sizeof(buf), MSG_OTA_CMD);
+    /* no field 1 (ota_id) */
+    frame_encode_string(&enc, 2, "http://example.com/fw.bin");
+    frame_encode_string(&enc, 3, "abc123");
+    frame_encode_varint(&enc, 4, 1024);
+    frame_encode_string(&enc, 5, "1.0");
+    frame_encode_varint(&enc, 6, 1);
+
+    feed_ota_cmd(frame_encoder_data(&enc), frame_encoder_size(&enc));
+
+    CHECK(g_ota_start_count == 0, "malformed OTA cmd without id rejected");
+    CHECK(g_publish_count == 0, "no receipt when ota_id cannot be recovered");
+}
+
+/* =====================================================================
+ * Test 10c: rejected OtaCmd always carries a failed OtaProg receipt
+ * ===================================================================== */
+static void test_ota_cmd_reject_receipt(ota_cmd_class_t cls,
+                                        ota_reject_reason_t reason)
+{
+    reset_publish();
+    g_ota_start_count = 0;
+    g_ota_forget_count = 0;
+    g_ota_class = cls;
+    g_ota_reason = reason;
+
+    uint8_t buf[512];
+    size_t n = build_ota_cmd(buf, sizeof(buf), true);
+    feed_ota_cmd(buf, n);
+
+    CHECK(g_ota_start_count == 0, "rejected cmd must not start OTA");
+    CHECK(g_ota_forget_count == 0,
+          "collision/busy reject must not clear the existing replay identity");
+    CHECK(g_publish_count == 1, "rejected cmd sends exactly one receipt");
+    CHECK(g_published_len > 0 && g_published[0] == MSG_OTA_PROG,
+          "reject receipt is OtaProg");
+    ota_prog_decoded_t p;
+    decode_ota_prog(g_published, g_published_len, &p);
+    CHECK(strcmp(p.ota_id, "fw-001") == 0, "reject receipt carries ota_id");
+    CHECK(p.status == 3, "reject receipt status is failed (3)");
+    CHECK(p.pct == 0, "reject receipt progress is 0");
+    CHECK(strcmp(p.error, ota_reject_reason_str(reason)) == 0,
+          "reject receipt carries reject reason");
+}
+
+static void test_ota_cmd_reject_collision_and_busy(void) {
+    test_ota_cmd_reject_receipt(OTA_CMD_COLLISION, OTA_REJECT_COLLISION);
+    test_ota_cmd_reject_receipt(OTA_CMD_BUSY, OTA_REJECT_BUSY);
+}
+
+static void test_ota_cmd_reject_memory(void) {
+    reset_publish();
+    g_ota_start_count = 0;
+    g_ota_forget_count = 0;
+    g_ota_forget_id[0] = '\0';
+    g_ota_class = OTA_CMD_NEW;
+    g_ota_reason = OTA_REJECT_NONE;
+    g_mem_allow = false;
+
+    uint8_t buf[512];
+    size_t n = build_ota_cmd(buf, sizeof(buf), true);
+    feed_ota_cmd(buf, n);
+
+    CHECK(g_ota_start_count == 0, "memgate rejection must not start OTA");
+    /* 评审 P2#6：NEW 已写入 replay 身份后被门禁拒绝 ⇒ 必须撤销，否则同一
+     * ota_id 的重试被判 EXACT_REPLAY 而永不重新下载。 */
+    CHECK(g_ota_forget_count == 1,
+          "memgate rejection must forget the just-accepted replay identity");
+    CHECK(strcmp(g_ota_forget_id, "fw-001") == 0,
+          "forget must target the rejected ota_id");
+    CHECK(g_publish_count == 1, "memgate rejection sends exactly one receipt (not two)");
+    ota_prog_decoded_t p;
+    decode_ota_prog(g_published, g_published_len, &p);
+    CHECK(strcmp(p.ota_id, "fw-001") == 0, "memgate receipt carries ota_id");
+    CHECK(p.status == 3, "memgate receipt status is failed (3)");
+    CHECK(strcmp(p.error, ota_reject_reason_str(OTA_REJECT_MEMORY)) == 0,
+          "memgate receipt carries memory reason");
+    g_mem_allow = true;
 }
 
 /* =====================================================================
@@ -630,6 +822,9 @@ int main(void)
     test_ota_cmd_valid();
     test_ota_cmd_replay();
     test_ota_cmd_malformed();
+    test_ota_cmd_malformed_without_id();
+    test_ota_cmd_reject_collision_and_busy();
+    test_ota_cmd_reject_memory();
     test_status_report_sync_id();
     test_send_data_batch_production_path();
 

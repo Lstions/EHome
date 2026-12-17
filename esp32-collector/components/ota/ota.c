@@ -5,6 +5,7 @@
 
 #include "ota.h"
 #include "ota_internal.h"
+#include "ota_replay.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_http_client.h"
@@ -27,22 +28,6 @@
 
 #define TAG "OTA"
 
-/* OTA NVS state machine
- *   0 = none (idle / completed)
- *   1 = downloading
- *   2 = verifying
- */
-#define OTA_NVS_NAMESPACE "ota"
-#define OTA_NVS_KEY_STATE   "ota_state"
-#define OTA_NVS_KEY_VERSION "ota_version"
-#define OTA_NVS_KEY_CHECKSUM "ota_checksum"
-#define OTA_NVS_KEY_ID "replay_id"
-#define OTA_NVS_KEY_URL "replay_url"
-#define OTA_NVS_KEY_SIZE "replay_size"
-#define OTA_NVS_KEY_SEQ "replay_seq"
-#define OTA_NVS_KEY_STATUS "replay_status"
-#define OTA_NVS_KEY_PCT "replay_pct"
-#define OTA_NVS_KEY_ERROR "replay_error"
 
 /* Stack for the OTA worker task, in bytes.
  *
@@ -155,18 +140,10 @@ typedef enum {
 } ota_nvs_state_t;
 
 static bool s_upgrading = false;
-static char s_last_ota_id[64] = {0};
-static ota_cmd_t s_last_ota_cmd;
-static bool s_have_last_ota_cmd = false;
-static uint8_t s_last_progress_status;
-static uint8_t s_last_progress_pct;
-static char s_last_progress_error[96];
-static portMUX_TYPE s_ota_cache_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_download_ota_id[64] = {0};  /* set before download for progress reporting */
 
 /* --- Progress callback injection (decouples from msg_handler) --- */
 static ota_progress_cb_t s_progress_cb = NULL;
-static esp_err_t ota_nvs_persist_replay(const ota_cmd_t *cmd);
 
 void ota_set_progress_callback(ota_progress_cb_t cb)
 {
@@ -176,18 +153,12 @@ void ota_set_progress_callback(ota_progress_cb_t cb)
 static void ota_report_progress(const char *ota_id, uint8_t status,
                                  uint8_t progress_pct, const char *error_msg)
 {
-    bool matches = false;
-    ota_cmd_t snapshot = {0};
-    taskENTER_CRITICAL(&s_ota_cache_lock);
-    if (ota_id && strcmp(s_last_ota_id, ota_id) == 0) {
-		matches = true;
-        s_last_progress_status = status;
-        s_last_progress_pct = progress_pct;
-        snprintf(s_last_progress_error, sizeof(s_last_progress_error), "%s", error_msg ? error_msg : "");
-		snapshot = s_last_ota_cmd;
+    /* 进度缓存/落盘只作用于「当前 replay 身份」；其它 ota_id 的进度只转发。
+     * 具体落盘时机由 ota_replay_report_progress() 决定：只在状态变化时写，
+     * 10% 进度只发 OtaProg（方案 v0.2 §4.2）。 */
+    if (ota_replay_identity_is(ota_id)) {
+        ota_replay_report_progress(status, progress_pct, error_msg);
     }
-    taskEXIT_CRITICAL(&s_ota_cache_lock);
-	if (matches && snapshot.ota_id[0]) (void)ota_nvs_persist_replay(&snapshot);
     if (s_progress_cb) {
         s_progress_cb(ota_id, status, progress_pct, error_msg);
     }
@@ -196,95 +167,64 @@ static void ota_report_progress(const char *ota_id, uint8_t status,
 void ota_replay_last_progress(const char *ota_id)
 {
     uint8_t status = 0, pct = 0;
-    char error[sizeof(s_last_progress_error)] = {0};
-    bool matches;
-    taskENTER_CRITICAL(&s_ota_cache_lock);
-    matches = ota_id && strcmp(s_last_ota_id, ota_id) == 0;
-    if (matches) { status = s_last_progress_status; pct = s_last_progress_pct; memcpy(error, s_last_progress_error, sizeof(error)); }
-    taskEXIT_CRITICAL(&s_ota_cache_lock);
-    if (matches && s_progress_cb) s_progress_cb(ota_id, status, pct, error[0] ? error : NULL);
+    char error[OTA_NVS_META_ERROR_MAX] = {0};
+    if (!ota_replay_get_progress(ota_id, &status, &pct, error, sizeof(error))) return;
+    if (s_progress_cb) s_progress_cb(ota_id, status, pct, error[0] ? error : NULL);
 }
 
-/* --- NVS helpers --- */
+/* --- replay 元数据（`ota` 命名空间单 blob；落盘策略见 ota_replay.c） --- */
 
-static esp_err_t ota_nvs_set_state(ota_nvs_state_t state)
+static void ota_nvs_set_state(ota_nvs_state_t state)
 {
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "NVS open failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    err = nvs_set_u8(handle, OTA_NVS_KEY_STATE, (uint8_t)state);
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "NVS set state %d failed: %s", state, esp_err_to_name(err));
-    } else {
-        ESP_LOGI(TAG, "NVS ota_state <- %d", state);
-    }
-    return err;
+    /* 状态与 replay 身份同处一个原子 blob：一次 nvs_set_blob + commit。
+     * 写失败只记录并关闭本次持久化，绝不阻塞升级（方案 v0.2 §4.2）。 */
+    ota_replay_set_state((uint8_t)state);
 }
 
-static esp_err_t ota_nvs_set_meta(const char *version, const char *checksum)
+static void sha256_update_le(mbedtls_sha256_context *ctx, uint64_t value, size_t bytes)
 {
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) return err;
-    if (version && version[0]) {
-        nvs_set_str(handle, OTA_NVS_KEY_VERSION, version);
-    }
-    if (checksum && checksum[0]) {
-        nvs_set_str(handle, OTA_NVS_KEY_CHECKSUM, checksum);
-    }
-    err = nvs_commit(handle);
-    nvs_close(handle);
-    return err;
+    uint8_t buf[8];
+    for (size_t i = 0; i < bytes; i++) buf[i] = (uint8_t)((value >> (8 * i)) & 0xFFU);
+    mbedtls_sha256_update(ctx, buf, bytes);
 }
 
-static esp_err_t ota_nvs_persist_replay(const ota_cmd_t *cmd)
+static void sha256_update_len_prefixed(mbedtls_sha256_context *ctx, const char *s)
 {
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) return err;
-    err = nvs_set_str(handle, OTA_NVS_KEY_ID, cmd->ota_id);
-    if (err == ESP_OK) err = nvs_set_str(handle, OTA_NVS_KEY_URL, cmd->firmware_url);
-    if (err == ESP_OK) err = nvs_set_str(handle, OTA_NVS_KEY_CHECKSUM, cmd->checksum);
-    if (err == ESP_OK) err = nvs_set_str(handle, OTA_NVS_KEY_VERSION, cmd->version);
-    if (err == ESP_OK) err = nvs_set_u64(handle, OTA_NVS_KEY_SIZE, cmd->size_bytes);
-    if (err == ESP_OK) err = nvs_set_u32(handle, OTA_NVS_KEY_SEQ, cmd->sequence);
-    if (err == ESP_OK) err = nvs_set_u8(handle, OTA_NVS_KEY_STATUS, s_last_progress_status);
-    if (err == ESP_OK) err = nvs_set_u8(handle, OTA_NVS_KEY_PCT, s_last_progress_pct);
-    if (err == ESP_OK) err = nvs_set_str(handle, OTA_NVS_KEY_ERROR, s_last_progress_error);
-    if (err == ESP_OK) err = nvs_commit(handle);
-    nvs_close(handle);
-    return err;
+    size_t n = s ? strlen(s) : 0;
+    sha256_update_le(ctx, (uint64_t)n, 4);
+    if (n > 0) mbedtls_sha256_update(ctx, (const unsigned char *)s, n);
 }
 
-static void ota_nvs_load_replay(void)
+/**
+ * @brief 命令身份摘要（16 字节）：判断「是不是同一条 OtaCmd 的重试」。
+ *
+ * 只覆盖定义性字段：ota_id / version / checksum / size / sequence。
+ * **不覆盖 firmware_url** —— 签名 URL 每次重试都会重签（131~164 字节），
+ * 把它算进身份会让「同一份下载、新 URL」的重试被判成 collision；
+ * 而 URL 本身也不必再存进 NVS（这正是省下 164 字节的原因，方案 §4.2）。
+ *
+ * 每个字段带长度前缀，避免「字段拼接歧义」（"ab"+"c" 与 "a"+"bc"）。
+ */
+static void ota_identity_digest(const ota_cmd_t *cmd,
+                                uint8_t out[OTA_NVS_META_DIGEST_LEN])
 {
-    nvs_handle_t handle;
-    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return;
-    ota_cmd_t loaded = {0};
-    size_t id_len = sizeof(loaded.ota_id), url_len = sizeof(loaded.firmware_url);
-    size_t checksum_len = sizeof(loaded.checksum), version_len = sizeof(loaded.version);
-    size_t error_len = sizeof(s_last_progress_error);
-    esp_err_t err = nvs_get_str(handle, OTA_NVS_KEY_ID, loaded.ota_id, &id_len);
-    if (err == ESP_OK) err = nvs_get_str(handle, OTA_NVS_KEY_URL, loaded.firmware_url, &url_len);
-    if (err == ESP_OK) err = nvs_get_str(handle, OTA_NVS_KEY_CHECKSUM, loaded.checksum, &checksum_len);
-    if (err == ESP_OK) err = nvs_get_str(handle, OTA_NVS_KEY_VERSION, loaded.version, &version_len);
-    if (err == ESP_OK) err = nvs_get_u64(handle, OTA_NVS_KEY_SIZE, &loaded.size_bytes);
-    if (err == ESP_OK) err = nvs_get_u32(handle, OTA_NVS_KEY_SEQ, &loaded.sequence);
-    if (err == ESP_OK) err = nvs_get_u8(handle, OTA_NVS_KEY_STATUS, &s_last_progress_status);
-    if (err == ESP_OK) err = nvs_get_u8(handle, OTA_NVS_KEY_PCT, &s_last_progress_pct);
-    if (err == ESP_OK) err = nvs_get_str(handle, OTA_NVS_KEY_ERROR, s_last_progress_error, &error_len);
-    nvs_close(handle);
-    if (err == ESP_OK && loaded.ota_id[0] && loaded.sequence) {
-        s_last_ota_cmd = loaded; s_have_last_ota_cmd = true;
-        snprintf(s_last_ota_id, sizeof(s_last_ota_id), "%s", loaded.ota_id);
-    }
+    static const char identity_tag[] = "EHOME-OTA-IDENTITY-V1";
+    mbedtls_sha256_context ctx;
+    uint8_t hash[32];
+
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    mbedtls_sha256_update(&ctx, (const unsigned char *)identity_tag,
+                          sizeof(identity_tag) - 1);
+    sha256_update_len_prefixed(&ctx, cmd->ota_id);
+    sha256_update_len_prefixed(&ctx, cmd->version);
+    sha256_update_len_prefixed(&ctx, cmd->checksum);
+    sha256_update_le(&ctx, cmd->size_bytes, 8);
+    sha256_update_le(&ctx, cmd->sequence, 4);
+    mbedtls_sha256_finish(&ctx, hash);
+    mbedtls_sha256_free(&ctx);
+
+    memcpy(out, hash, OTA_NVS_META_DIGEST_LEN);
 }
 
 /* --- Public API --- */
@@ -292,73 +232,30 @@ static void ota_nvs_load_replay(void)
 void ota_init(void)
 {
     s_upgrading = false;
-    ota_nvs_load_replay();
-    ESP_LOGI(TAG, "OTA initialized");
+    ota_replay_init();
+    ESP_LOGI(TAG, "OTA initialized (replay state=%u, replay persist %s)",
+             (unsigned)ota_get_nvs_state(),
+             ota_replay_persist_disabled() ? "disabled after write failure" : "enabled");
 }
 
-bool ota_is_duplicate(const char *ota_id)
+ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd,
+                                 ota_reject_reason_t *reason_out)
 {
-    if (s_last_ota_id[0] && strcmp(s_last_ota_id, ota_id) == 0) {
-        return true;
-    }
-    strncpy(s_last_ota_id, ota_id, sizeof(s_last_ota_id) - 1);
-    s_last_ota_id[sizeof(s_last_ota_id) - 1] = '\0';
-    return false;
-}
-
-ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd)
-{
-    if (!cmd) return OTA_CMD_COLLISION;
-    if (s_have_last_ota_cmd && strcmp(s_last_ota_cmd.ota_id, cmd->ota_id) == 0) {
-        bool exact = strcmp(s_last_ota_cmd.firmware_url, cmd->firmware_url) == 0 &&
-                     strcmp(s_last_ota_cmd.checksum, cmd->checksum) == 0 &&
-                     strcmp(s_last_ota_cmd.version, cmd->version) == 0 &&
-                     s_last_ota_cmd.size_bytes == cmd->size_bytes &&
-                     s_last_ota_cmd.sequence == cmd->sequence;
-        return exact ? OTA_CMD_EXACT_REPLAY : OTA_CMD_COLLISION;
-    }
-    if (s_upgrading) return OTA_CMD_BUSY;
-    s_last_progress_status = 0;
-    s_last_progress_pct = 0;
-    s_last_progress_error[0] = '\0';
-    if (ota_nvs_persist_replay(cmd) != ESP_OK) return OTA_CMD_BUSY;
-    s_last_ota_cmd = *cmd;
-    s_have_last_ota_cmd = true;
-    strncpy(s_last_ota_id, cmd->ota_id, sizeof(s_last_ota_id) - 1);
-    s_last_ota_id[sizeof(s_last_ota_id) - 1] = '\0';
-    return OTA_CMD_NEW;
+    uint8_t digest[OTA_NVS_META_DIGEST_LEN] = {0};
+    if (cmd) ota_identity_digest(cmd, digest);
+    return ota_replay_classify(cmd, digest, s_upgrading, reason_out);
 }
 
 void ota_forget_duplicate(const char *ota_id)
 {
-    if (ota_id && strcmp(s_last_ota_id, ota_id) == 0) {
-        s_last_ota_id[0] = '\0';
-        memset(&s_last_ota_cmd, 0, sizeof(s_last_ota_cmd));
-        s_have_last_ota_cmd = false;
-		nvs_handle_t handle;
-		if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
-			nvs_erase_key(handle, OTA_NVS_KEY_ID);
-			nvs_erase_key(handle, OTA_NVS_KEY_URL);
-			nvs_erase_key(handle, OTA_NVS_KEY_SIZE);
-			nvs_erase_key(handle, OTA_NVS_KEY_SEQ);
-			nvs_erase_key(handle, OTA_NVS_KEY_STATUS);
-			nvs_erase_key(handle, OTA_NVS_KEY_PCT);
-			nvs_erase_key(handle, OTA_NVS_KEY_ERROR);
-			nvs_commit(handle);
-			nvs_close(handle);
-		}
-    }
+    /* ota_start() 失败后撤销「已接受」：否则同一条命令的重试会被判成
+     * EXACT_REPLAY 而永不真正重试。 */
+    ota_replay_forget(ota_id);
 }
 
 uint8_t ota_get_nvs_state(void)
 {
-    nvs_handle_t handle;
-    uint8_t state = OTA_STATE_NONE;
-    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
-        nvs_get_u8(handle, OTA_NVS_KEY_STATE, &state);
-        nvs_close(handle);
-    }
-    return state;
+    return ota_replay_state();
 }
 
 esp_err_t ota_confirm_valid(void)
@@ -373,13 +270,19 @@ esp_err_t ota_confirm_valid(void)
          *   esp_ota_mark_app_valid_cancel_rollback() 在 state==VALID 时也不会
          *   重写 otadata，所以这条早退纯粹是为了省一次 NVS 读改写。 */
         ESP_LOGD(TAG, "Image already VALID; nothing to cancel");
-        return ota_nvs_set_state(OTA_STATE_NONE);
+        ota_nvs_set_state(OTA_STATE_NONE);
+        return ESP_OK;
     }
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "App marked valid, rollback cancelled");
-		err = ota_nvs_set_state(OTA_STATE_NONE);
-		if (err != ESP_OK) ESP_LOGE(TAG, "Failed to clear OTA recovery state: %s", esp_err_to_name(err));
+        ota_nvs_set_state(OTA_STATE_NONE);
+        /* 状态落盘失败不阻塞确认（方案 v0.2 §4.2）：ota_replay 已记录精确错误并
+         * 关闭本次持久化；这里只在真的失败时补一条可追踪日志。 */
+        if (ota_replay_persist_disabled()) {
+            ESP_LOGW(TAG, "OTA recovery state not persisted: %s",
+                     esp_err_to_name(ota_replay_last_error()));
+        }
     } else {
         ESP_LOGW(TAG, "mark_app_valid failed: %s", esp_err_to_name(err));
     }
@@ -858,7 +761,6 @@ static esp_err_t ota_try_download(const char *ota_id, const char *url,
 
     /* Write NVS: downloading */
     ota_nvs_set_state(OTA_STATE_DOWNLOADING);
-    ota_nvs_set_meta(version, checksum);
     snprintf(s_download_ota_id, sizeof(s_download_ota_id), "%s", ota_id);
     ota_report_progress(ota_id, 0, 0, NULL);
 
@@ -935,8 +837,9 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
          * at the device. Observed 2026-10-01 on 30EDA0A9A808, where the real
          * cause was a 16 KB stack request against 14.3 KB of free heap.
          *
-         * ota_id must still match s_last_ota_id for ota_report_progress() to
-         * forward the callback, which ota_classify_cmd() already set. */
+         * ota_id must still match the persisted replay identity for
+         * ota_report_progress() to forward the callback, which
+         * ota_classify_cmd() already set. */
         ESP_LOGE(TAG, "Failed to create ota_task (static): need %u bytes .bss "
                       "(this should be unreachable); free=%u largest=%u min_ever=%u (internal)",
                  (unsigned)OTA_TASK_STACK_BYTES,

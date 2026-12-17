@@ -1,4 +1,4 @@
-idf_component_register(SRCS "ota.c"
+idf_component_register(SRCS "ota.c" "ota_nvs_meta.c" "ota_replay.c"
                        INCLUDE_DIRS "."
                        REQUIRES app_update esp_http_client mbedtls nvs_flash
                        PRIV_REQUIRES esp-tls)
