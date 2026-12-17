@@ -233,6 +233,24 @@ transport_t *session_transport_create(session_t *s);
 /** 注销并释放 transport 包装（**不**销毁 `s`）。幂等。 */
 void session_transport_destroy(transport_t *t);
 
+/**
+ * task-13：让已注册的 transport **跟随**当前会话（会话重建安全点调用）。
+ *
+ * 语义（与 sess_tx_send / sess_tx_is_connected 用同一把锁串行）：
+ *   - `session_transport_rebind(t, NULL)`：解绑当前会话。函数返回时，
+ *     没有任何在途 send/is_connected 仍在引用旧会话 ⇒ 调用方随后可以安全地
+ *     `session_destroy(old)`（不会 UAF）；解绑期间 is_connected()==false、
+ *     send() 返回 NOT_READY（不触碰旧指针）。
+ *   - `session_transport_rebind(t, new_s)`：绑定新会话；之后 is_connected/send
+ *     全部走新会话。
+ *
+ * 会话重建顺序（device_link_wiring 安全点）：
+ *     rebind(t, NULL) -> session_destroy(old) -> session_create(new) -> rebind(t, new)
+ *
+ * `t` 为 NULL 或不是 session transport 时 no-op（幂等）。
+ */
+void session_transport_rebind(transport_t *t, session_t *s);
+
 /* === task-21：上行仲裁闸（**唯一**一处把"能不能上行"与"该不该走 TCP"合起来）===
  *
  * 为什么需要闸：`transport_broadcast` 对**每个** is_connected() 为真的 transport

@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "session_transport.h"
 /* devlink_encode_frame —— **上行成帧的唯一实现**（P4：不在这里写第二个）。
@@ -243,6 +244,13 @@ static esp_err_t sess_tx_send(transport_t *t, const uint8_t *data, size_t len)
     }
     xSemaphoreTake(p->tx_lock, portMAX_DELAY);
 
+    /* task-13：会话重建时 transport 先被解绑（p->sess=NULL）再销毁旧会话；
+     * 解绑/绑定与发送共用 tx_lock ⇒ 这里拿到锁后看到的 sess 一定不是已释放指针。 */
+    if (p->sess == NULL) {
+        xSemaphoreGive(p->tx_lock);
+        return stx_to_esp_err(STX_SEND_NOT_READY);
+    }
+
     /* ⭐ task-32：走**宿主可测**的编排（成帧 + 发送）。
      * 之前这里直接 session_send(data) —— 线上没有 12 B 头，
      * 后端 DecodeHeader 一律 ErrMagic ⇒ 链路永远进不了 READY。 */
@@ -327,7 +335,16 @@ static bool sess_tx_is_connected(transport_t *t)
      * ⚠ 复用的是同一个 session_transport_ready()，**没有第二份定义**（P4）。
      * ⚠ 闸为 NULL 时退化为只判 1 ⇒ 与 task-21 之前逐位相同。 */
     bool gate_open = (s_gate == NULL) ? true : s_gate();
-    return session_transport_connected(session_state(p->sess), gate_open);
+    /* task-13：读 p->sess / session_state 与 rebind 串行（同一把 tx_lock），
+     * 避免会话重建销毁旧 session 时这里还在解引用它（UAF）。 */
+    if (p->tx_lock == NULL) return false;
+    xSemaphoreTake(p->tx_lock, portMAX_DELAY);
+    bool ok = false;
+    if (p->sess != NULL) {
+        ok = session_transport_connected(session_state(p->sess), gate_open);
+    }
+    xSemaphoreGive(p->tx_lock);
+    return ok;
 }
 
 static const transport_ops_t s_sess_tx_ops = {
@@ -338,6 +355,22 @@ static const transport_ops_t s_sess_tx_ops = {
     .is_connected = sess_tx_is_connected,
     .deinit       = NULL,          /* 幂等：无运行时资源需清理 */
 };
+
+void session_transport_rebind(transport_t *t, session_t *s)
+{
+    if (t == NULL || t->priv_data == NULL) return;
+    if (t->ops != &s_sess_tx_ops) return;
+    sess_tx_priv_t *p = (sess_tx_priv_t *)t->priv_data;
+    if (p->tx_lock == NULL) {
+        p->sess = s;
+        return;
+    }
+    /* 与 send/is_connected 同一把锁 ⇒ 返回时旧 session 已无并发引用。
+     * 调用方可在返回后安全 session_destroy(old)（见头文件契约）。 */
+    xSemaphoreTake(p->tx_lock, portMAX_DELAY);
+    p->sess = s;
+    xSemaphoreGive(p->tx_lock);
+}
 
 transport_t *session_transport_create(session_t *s)
 {

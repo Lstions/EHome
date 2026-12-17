@@ -1011,6 +1011,23 @@ static uint64_t devlink_now_epoch(void)
 /* ── 运行期状态 ── */
 
 static session_t *s_session;
+/* task-13：会话生命周期变更回调（main 注册 -> session_transport_rebind）。 */
+static device_link_session_change_cb_t s_session_change_cb;
+static void *s_session_change_ctx;
+
+static void devlink_notify_session(session_t *s)
+{
+    if (s_session_change_cb != NULL) {
+        s_session_change_cb((struct session *)s, s_session_change_ctx);
+    }
+}
+
+void device_link_set_session_change_cb(device_link_session_change_cb_t cb, void *ctx)
+{
+    s_session_change_cb = cb;
+    s_session_change_ctx = ctx;
+}
+
 static uint8_t   *s_rx_buf;
 /* task-34：定界器缓冲（纯数据，可放 PSRAM，见 devlink_buf_place 的说明）。 */
 static uint8_t   *s_delim_buf;
@@ -1503,6 +1520,12 @@ static void devlink_task(void *arg)
             if (do_reload || do_cfg) {
                 ESP_LOGI(TAG, "重建设备链路：cfg_change=%d reload_certs=%d",
                          (int)do_cfg, (int)do_reload);
+                /* task-13：先让 session transport 解绑旧会话（同步等待在途
+                 * send/is_connected 退出），再销毁旧 session。否则 transport
+                 * 仍持有旧 session 指针 -> 重建后 is_connected/send 走已释放
+                 * 会话（UAF/广播失败，StatusReport 不再发出）。重建成功后
+                 * 再通知绑定新 session。 */
+                devlink_notify_session(NULL);
                 if (s_session != NULL) {
                     session_destroy(s_session);
                     s_session = NULL;
@@ -1571,6 +1594,7 @@ static void devlink_task(void *arg)
                     continue;
                 }
                 s = s_session;
+                devlink_notify_session(s_session);
                 last = SESSION_DOWN;
                 s_prev_state = SESSION_DOWN;
                 s_hello_sent = false;

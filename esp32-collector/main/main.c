@@ -988,6 +988,22 @@ static void cert_store_install_tx_lock(void)
     ESP_LOGI(TAG, "cert_store tx lock installed (FreeRTOS mutex)");
 }
 
+/* task-13：3.0 session transport 跟随 device_link_wiring 的当前 session。
+ * main 保存唯一 transport 句柄；device_link_wiring 在会话重建安全点（销毁旧
+ * 会话之前/新会话创建之后）回调这里，由 session_transport_rebind 串行更新。 */
+static transport_t *s_sess_transport;
+static SemaphoreHandle_t s_sess_bind_lock;
+
+static void on_devlink_session_change(struct session *new_session, void *ctx)
+{
+    (void)ctx;
+    if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
+    if (s_sess_transport != NULL) {
+        session_transport_rebind(s_sess_transport, (session_t *)new_session);
+    }
+    if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
+}
+
 /* ================================================================== */
 /*  app_main                                                          */
 /* ================================================================== */
@@ -1248,6 +1264,9 @@ void app_main(void)
      *   提前分配只是让堆**先被切碎**。⇒ **顺序改变不了总量**：
      *   7×4096 栈 + TLS 缓冲之和本身就超出可用连续块。详见设计文档 §155。
      * 默认关闭（CONFIG_EHOME_DEVICE_LINK_ENABLED=n）⇒ 本段对默认构建无影响。 */
+    /* task-13：注册会话生命周期回调（必须在 init 之前，确保重建路径不漏通知）。 */
+    if (s_sess_bind_lock == NULL) s_sess_bind_lock = xSemaphoreCreateMutex();
+    device_link_set_session_change_cb(on_devlink_session_change, NULL);
     device_link_wiring_init();
 
     /* task-21：把 3.0 会话注册成一条 transport，并注入**仲裁闸**。
@@ -1273,6 +1292,15 @@ void app_main(void)
                 /* ⚠ 2026-10-08（§194）：MQTT 已移除 ⇒ 这里**没有兜底**了。
                  * 注册失败就是**完全没有上行**，必须响亮报错（不再说"仍走 MQTT"）。 */
                 ESP_LOGE(TAG, "3.0 transport 注册失败 ⇒ **没有任何可用上行**（MQTT 已移除，无兜底）");
+            } else {
+                if (s_sess_bind_lock == NULL) s_sess_bind_lock = xSemaphoreCreateMutex();
+                xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
+                s_sess_transport = t3;
+                /* 创建期间若已发生重建（回调未见 transport），以此刻 wiring 当前
+                 * session 为准再绑定一次，避免仍指向旧会话。 */
+                session_transport_rebind(t3, device_link_wiring_session());
+                xSemaphoreGive(s_sess_bind_lock);
+                ESP_LOGI(TAG, "3.0 session transport registered (follows session rebuilds)");
             }
             /* 不再注入 session_transport_set_gate()：那个闸的唯一用途是
              * "在 MQTT 与 3.0 之间选一条以防双发"，只剩一条传输后无意义。 */

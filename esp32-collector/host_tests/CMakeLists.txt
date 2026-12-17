@@ -1313,6 +1313,32 @@ target_compile_options(session_transport_tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(session_transport_tests PRIVATE pthread)
 add_test(NAME session_transport_tests COMMAND session_transport_tests)
 
+# ---- task-13：会话重建后 session transport 必须跟随新 session（防 UAF）----
+# 与上面的纯判定用例不同：本 target **不定义** SESSION_TRANSPORT_HOST_TEST，
+# 因此编译的是真实 IDF 胶水段（session_transport_create/rebind/send/is_connected）
+# + 真实 components/transport/transport.c；session 用可注入阻塞 send 的假实现，
+# 覆盖 set_link_cfg/cert-reload 两条重建路径、解绑后再销毁、并发 rebind 等待在途 send。
+add_executable(session_transport_rebind_tests
+    session_transport_rebind_tests.c
+    ../main/session_transport.c
+    ../components/transport/transport.c
+    stubs/freertos_sem_stub.c
+)
+target_include_directories(session_transport_rebind_tests PRIVATE
+    stubs
+    ../main
+    ../components/session/include
+    ../components/link/include
+    ../components/link_tcp/include
+    ../components/rx_pump/include
+    ../components/wire/include
+    ../components/transport/include
+    ../components/variant/include
+)
+target_compile_options(session_transport_rebind_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(session_transport_rebind_tests PRIVATE pthread)
+add_test(NAME session_transport_rebind_tests COMMAND session_transport_rebind_tests)
+
 # 3.0 链路接线里的**判定**（main/device_link_wiring.c 的纯判定部分）。
 # 用 DEVICE_LINK_HOST_TEST=1 只编纯判定，不含任何 IDF 头 ——
 # 这样"有判断的部分"被真正跑到，而不是靠 EXEMPT 绕过覆盖率门禁。

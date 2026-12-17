@@ -380,6 +380,20 @@ const char *device_link_wiring_state_name(void);
 struct session;
 struct session *device_link_wiring_session(void);
 
+/**
+ * task-13：会话生命周期变更通知（用于让 session_transport 始终跟随当前会话）。
+ *
+ * 触发时机（均在链路任务的安全点、同步调用）：
+ *   1. 销毁旧会话**之前**：回调 `cb(NULL, ctx)` —— 接收方应把 transport 解绑
+ *      （session_transport_rebind(t, NULL)），它会等待在途 send/is_connected
+ *      退出，从而保证随后 session_destroy() 不会与 transport 并发 UAF；
+ *   2. 新会话创建成功**之后**：回调 `cb(new_session, ctx)` —— 接收方绑定新会话。
+ *
+ * 未注册回调时行为不变（本文件仍按原逻辑销毁/重建会话）。
+ */
+typedef void (*device_link_session_change_cb_t)(struct session *new_session, void *ctx);
+void device_link_set_session_change_cb(device_link_session_change_cb_t cb, void *ctx);
+
 /* ── ⭐ 3.0 上行**成帧**（task-31 修：生产上行此前完全不成帧）──
  *
  * ## 缺陷是什么（已实测）
