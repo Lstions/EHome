@@ -94,8 +94,10 @@ void wifi_mgr_init(void)
 
 void wifi_mgr_start(void)
 {
-    char ssid[32] = {0};
-    char password[64] = {0};
+    /* 33/65：NVS 字符串包含结尾 NUL。32 字节 SSID / 64 字节 PSK 在 32/64 缓冲里
+     * 会被 nvs_get_str 判 INVALID_LENGTH 而回退到编译期默认凭据（评审 P2 #11）。 */
+    char ssid[33] = {0};
+    char password[65] = {0};
 
     if (!wifi_mgr_load_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
         /* Fallback to sdkconfig defaults. */
@@ -116,9 +118,26 @@ void wifi_mgr_start(void)
     ESP_LOGI(TAG, "Connecting to SSID: %s", ssid);
 
     wifi_config_t wifi_config = {0};
-    strlcpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
-    strlcpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password));
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    /* wifi_config_t 的 ssid/password 是 32/64 字节定长数组，没有 NUL 预留；
+     * strlcpy 会截掉满长 SSID 的最后一字节 / 64 字节 PSK 的最后一字节。
+     * 用真实长度 memcpy，其余字节由零初始化保持 NUL 填充。 */
+    const size_t ssid_len = strnlen(ssid, sizeof(ssid));
+    const size_t password_len = strnlen(password, sizeof(password));
+    if (ssid_len > 0) {
+        memcpy(wifi_config.sta.ssid, ssid,
+               ssid_len < sizeof(wifi_config.sta.ssid) ? ssid_len
+                                                         : sizeof(wifi_config.sta.ssid));
+    }
+    if (password_len > 0) {
+        memcpy(wifi_config.sta.password, password,
+               password_len < sizeof(wifi_config.sta.password)
+                   ? password_len
+                   : sizeof(wifi_config.sta.password));
+    }
+    /* 开放网络（空密码）必须把门限设为 OPEN，否则 WPA2_PSK 门限会过滤掉开放 AP，
+     * 与 BLE WIFI_SET / 前端的"开放网络可留空"不一致。 */
+    wifi_config.sta.threshold.authmode =
+        (password[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -414,7 +433,7 @@ void wifi_mgr_clear_credentials(void)
 
 bool wifi_mgr_has_credentials(void)
 {
-    char ssid[32], password[64];
+    char ssid[33], password[65];
     return wifi_mgr_load_credentials(ssid, sizeof(ssid), password, sizeof(password));
 }
 

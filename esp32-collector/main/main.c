@@ -27,17 +27,21 @@
 #include "rgb_led.h"
 #include "factory_reset.h"
 #include "wifi_mgr.h"
+#include "esp_wifi.h"
 #include "cert_store.h"
 #include "link_cfg.h"
+#include "ble_mgr.h"
 #include "handler_cert.h"
 #include "transport.h"
 #include "bus_dma.h"
 #include "log_stream.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_async_memcpy.h"
 #include "freertos/semphr.h"
 #include <string.h>
+#include <stdlib.h>
 #ifdef CONFIG_DEBUG_TCP_ENABLED
 #include "ehome_tcp.h"
 #endif
@@ -342,6 +346,17 @@ static void status_task(void *pv)
          * 收到 1s 后这个偏差会放大 5 倍。取 app_state_uptime_sec_now()
          * 与周期无关，所以收紧周期不会让 uptime 失真。 */
         s->uptime_sec = app_state_uptime_sec_now();
+        /* 2026-12-17（task-10）：开机 10 s 后一次性打印内部 RAM 水位（此时 WiFi +
+         * mTLS 链路 + BLE 均已常驻），供内存基线/故障取证；不再周期性刷日志。 */
+        {
+            static bool s_steady_heap_logged = false;
+            if (!s_steady_heap_logged && s->uptime_sec >= 10) {
+                s_steady_heap_logged = true;
+                ESP_LOGI(TAG, "[heap] steady internal free=%u largest=%u",
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            }
+        }
         /* 刷新启动熔断的"本次存活多久"。只写 RTC_NOINIT（几次 SRAM 写，零 flash 代价），
          * 所以可以放在这个周期任务里随手调用。不要放进 NVS —— 每 1s 写一次会磨损 flash。
          * 见 main/boot_guard.h 的说明。 */
@@ -988,6 +1003,32 @@ static void cert_store_install_tx_lock(void)
     ESP_LOGI(TAG, "cert_store tx lock installed (FreeRTOS mutex)");
 }
 
+/* — BLE 本地管理 ops（ble_proto_ops_t）— */
+
+static SemaphoreHandle_t s_ble_cert_mutex;
+static uint8_t *s_ble_cert_buf;
+static size_t s_ble_cert_total;
+static size_t s_ble_cert_received;
+static uint8_t s_ble_cert_sha[32];
+static uint8_t s_ble_cert_hint;
+/* 评审 P2 #10：证书上传缓冲在 CERT_BEGIN 时按 total_len 分配（上限 16 KB，
+ * 内部 RAM）。客户端中途断开或超时不来 COMMIT 时，原实现会一直占着它直到
+ * 下一次 CERT_BEGIN（可能永远）。这里用 1 s 周期的看门任务回收：
+ *   - ble_mgr_is_connected() == false（断开/重连中）立即释放；
+ *   - 距最后一次 CERT_DATA 超过 BLE_CERT_IDLE_TIMEOUT_MS 释放。
+ * 计时器只在缓冲存活期间重新装载，空闲时不产生周期唤醒。 */
+static esp_timer_handle_t s_ble_cert_gc_timer;
+static TickType_t s_ble_cert_last_tick;
+#define BLE_CERT_GC_PERIOD_US        1000000LL
+#define BLE_CERT_IDLE_TIMEOUT_MS     60000u
+
+static SemaphoreHandle_t s_ble_commit_done;
+static esp_err_t s_ble_commit_err;
+static uint8_t s_ble_commit_slot;
+static uint32_t s_ble_commit_epoch;
+
+static bool s_ble_inited;
+
 /* task-13：3.0 session transport 跟随 device_link_wiring 的当前 session。
  * main 保存唯一 transport 句柄；device_link_wiring 在会话重建安全点（销毁旧
  * 会话之前/新会话创建之后）回调这里，由 session_transport_rebind 串行更新。 */
@@ -1002,6 +1043,651 @@ static void on_devlink_session_change(struct session *new_session, void *ctx)
         session_transport_rebind(s_sess_transport, (session_t *)new_session);
     }
     if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
+}
+
+/* WIFI_SCAN：直接调 esp_wifi（wifi_mgr 无扫描 API）。记录数组走堆，避免
+ * NimBLE host task（栈 4096 B）的栈帧超限。 */
+static esp_err_t ble_wifi_scan_impl(ble_wifi_ap_t *out, size_t max_aps, size_t *count)
+{
+    if (out == NULL || count == NULL) return ESP_ERR_INVALID_ARG;
+    *count = 0;
+    if (max_aps == 0) return ESP_OK;
+
+    esp_err_t err = esp_wifi_scan_start(NULL, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BLE WIFI_SCAN: esp_wifi_scan_start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    uint16_t ap_num = 0;
+    err = esp_wifi_scan_get_ap_num(&ap_num);
+    if (err != ESP_OK) return err;
+    if (ap_num == 0) return ESP_OK;
+
+    size_t want = (ap_num > max_aps) ? max_aps : (size_t)ap_num;
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)calloc(want, sizeof(*recs));
+    if (recs == NULL) return ESP_ERR_NO_MEM;
+    uint16_t got = (uint16_t)want;
+    err = esp_wifi_scan_get_ap_records(&got, recs);
+    if (err == ESP_OK) {
+        size_t n = (got > want) ? want : (size_t)got;
+        for (size_t i = 0; i < n; i++) {
+            memset(&out[i], 0, sizeof(out[i]));
+            memcpy(out[i].ssid, recs[i].ssid, sizeof(out[i].ssid) - 1);
+            out[i].ssid[sizeof(out[i].ssid) - 1] = 0;
+            out[i].rssi = recs[i].rssi;
+            out[i].authmode = (uint8_t)recs[i].authmode;
+        }
+        *count = n;
+    }
+    free(recs);
+    return err;
+}
+
+/* WIFI_SCAN 同样 offload 到独立 4 KB 栈任务：esp_wifi_scan_start(block=true)
+ * 会阻塞 1~3 s，且不能占用 NimBLE host task 的 4096 B 栈。 */
+typedef struct {
+    ble_wifi_ap_t *out;
+    size_t         max_aps;
+    size_t        *count;
+    esp_err_t      err;
+} ble_wifi_scan_job_t;
+
+static SemaphoreHandle_t s_ble_scan_done;
+
+static void ble_wifi_scan_task(void *arg)
+{
+    ble_wifi_scan_job_t *j = (ble_wifi_scan_job_t *)arg;
+    j->err = ble_wifi_scan_impl(j->out, j->max_aps, j->count);
+    xSemaphoreGive(s_ble_scan_done);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t ble_ops_wifi_scan(void *ctx, ble_wifi_ap_t *out, size_t max_aps, size_t *count)
+{
+    (void)ctx;
+    if (out == NULL || count == NULL) return ESP_ERR_INVALID_ARG;
+    *count = 0;
+    if (s_ble_scan_done == NULL) return ESP_ERR_INVALID_STATE;
+    while (xSemaphoreTake(s_ble_scan_done, 0) == pdTRUE) { /* drain stale */ }
+
+    ble_wifi_scan_job_t job = {
+        .out = out, .max_aps = max_aps, .count = count, .err = ESP_ERR_INVALID_STATE,
+    };
+    if (xTaskCreate(ble_wifi_scan_task, "ble_wifi_scan", 4096, &job, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(s_ble_scan_done, pdMS_TO_TICKS(20000)) != pdTRUE) {
+        ESP_LOGE(TAG, "BLE WIFI_SCAN timed out");
+        return ESP_ERR_TIMEOUT;
+    }
+    return job.err;
+}
+
+static esp_err_t ble_ops_wifi_set(void *ctx, const char *ssid, const char *password)
+{
+    (void)ctx;
+    if (ssid == NULL || ssid[0] == '\0') return ESP_ERR_INVALID_ARG;
+    const char *pwd = (password != NULL) ? password : "";
+    /* 评审 P2 #11：WiFi 协议允许 SSID 最长 32 字节、WPA2-PSK 最长 64 字节
+     * （64 位 hex）。wifi_config_t.sta.ssid/password 是**定长无 NUL 预留**的
+     * 数组（32/64 字节），strlcpy 会把满长 SSID 的第 32 字节 / 满长 PSK 的
+     * 第 64 字节截掉（strlcpy 始终为 NUL 预留 1 字节）。因此这里按真实长度
+     * 校验后用 memcpy 写入，剩余字节由 memset(0) 保持 NUL 填充（短串仍以 0
+     * 结尾，IDF 按 strnlen 取长度）。
+     * 开放网络：空密码合法，threshold.authmode 必须设为 WIFI_AUTH_OPEN，
+     * 否则 WPA2_PSK 门限会把开放 AP 过滤掉（与前端"开放网络可留空"一致）。 */
+    size_t ssid_len = strlen(ssid);
+    size_t pwd_len = strlen(pwd);
+    if (ssid_len == 0 || ssid_len > sizeof(((wifi_config_t *)0)->sta.ssid)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (pwd_len > sizeof(((wifi_config_t *)0)->sta.password)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!wifi_mgr_save_credentials(ssid, pwd)) {
+        ESP_LOGW(TAG, "BLE WIFI_SET: saving credentials failed (ssid_len=%u pwd_len=%u)",
+                 (unsigned)ssid_len, (unsigned)pwd_len);
+        return ESP_ERR_INVALID_ARG;
+    }
+    wifi_config_t wc;
+    memset(&wc, 0, sizeof(wc));
+    memcpy(wc.sta.ssid, ssid, ssid_len);
+    memcpy(wc.sta.password, pwd, pwd_len);
+    wc.sta.threshold.authmode = (pwd_len == 0) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err != ESP_OK) return err;
+    (void)esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BLE WIFI_SET: esp_wifi_connect returned %s (event path will retry)",
+                 esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "BLE WIFI_SET: credentials saved, reconnecting to SSID=%s", ssid);
+    return ESP_OK;
+}
+
+/* 链路状态码（GET_INFO field 15 / GET_STATUS field 14）：
+ * 0=DOWN/DISABLED, 1=WAIT_HANDSHAKE/BACKOFF, 2=READY, 3=FATAL。 */
+static uint8_t ble_link_state_code(void)
+{
+    const char *st = device_link_wiring_state_name();
+    if (st == NULL) return 0;
+    if (strcmp(st, "READY") == 0) return 2;
+    if (strcmp(st, "WAIT_HANDSHAKE") == 0 || strcmp(st, "BACKOFF") == 0) return 1;
+    if (strcmp(st, "FATAL") == 0) return 3;
+    return 0;
+}
+
+static esp_err_t ble_ops_link_cfg_get(void *ctx, ble_link_cfg_t *out)
+{
+    (void)ctx;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    link_cfg_t c;
+    memset(&c, 0, sizeof(c));
+    esp_err_t err = link_cfg_load(&c);
+    if (err != ESP_OK) return err;
+    memset(out, 0, sizeof(*out));
+    memcpy(out->host, c.host, sizeof(out->host));
+    out->port = c.port;
+    out->source = (uint8_t)link_cfg_get_source();
+    return ESP_OK;
+}
+
+static esp_err_t ble_ops_link_cfg_set(void *ctx, const char *host, uint16_t port, bool *applied)
+{
+    (void)ctx;
+    if (host == NULL || applied == NULL) return ESP_ERR_INVALID_ARG;
+    link_cfg_t c;
+    memset(&c, 0, sizeof(c));
+    size_t n = strlen(host);
+    if (n == 0 || n >= sizeof(c.host)) return ESP_ERR_INVALID_ARG;
+    memcpy(c.host, host, n + 1);
+    c.port = port;
+    if (!link_cfg_validate(&c)) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = link_cfg_save(&c);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BLE SET_LINK_CFG: link_cfg_save failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    *applied = false;
+    int ar = device_link_apply_cfg(&c);
+    if (ar == 0) {
+        *applied = true;
+        ESP_LOGI(TAG, "BLE SET_LINK_CFG: saved %s:%u and requested reconnect",
+                 c.host, (unsigned)c.port);
+    } else {
+        /* 方案 §6.3：保存成功但当前链路未启用/未创建时配置仍保留，BLE 可再次修改。 */
+        ESP_LOGW(TAG, "BLE SET_LINK_CFG: saved %s:%u; apply returned %s (config kept)",
+                 c.host, (unsigned)c.port, esp_err_to_name((esp_err_t)ar));
+    }
+    return ESP_OK;
+}
+
+static esp_err_t ble_ops_info_get(void *ctx, ble_info_t *out)
+{
+    (void)ctx;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    app_state_t *s = app_state_get();
+    if (s == NULL) return ESP_ERR_INVALID_STATE;
+    memset(out, 0, sizeof(*out));
+    strlcpy(out->node_id, s->node_id, sizeof(out->node_id));
+    strlcpy(out->hw_model, get_model_name(), sizeof(out->hw_model));
+    strlcpy(out->fw_version, get_firmware_version(), sizeof(out->fw_version));
+    out->uptime_sec = app_state_uptime_sec_now();
+    out->wifi_state = (uint8_t)wifi_mgr_get_state();
+    out->link_state = ble_link_state_code();
+
+    cert_store_status_t cs;
+    memset(&cs, 0, sizeof(cs));
+    if (cert_store_status_get(&cs) == ESP_OK &&
+        (cs.slot_state[0] != CERT_SLOT_EMPTY || cs.slot_state[1] != CERT_SLOT_EMPTY)) {
+        out->cert_active_slot = (uint8_t)cs.active;
+        out->cert_epoch = cs.epoch;
+    } else {
+        out->cert_active_slot = 0xFF;
+        out->cert_epoch = 0;
+    }
+    nvs_stats_t ns;
+    if (nvs_get_stats(NULL, &ns) == ESP_OK) {
+        out->nvs_free_entries = (uint32_t)ns.free_entries;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t ble_ops_status_get(void *ctx, ble_status_t *out)
+{
+    (void)ctx;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    out->free_heap = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    out->min_heap = (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    out->last_error = 0;
+    out->wifi_rssi = (int32_t)wifi_mgr_get_rssi_dbm();
+    out->link_connected = (ble_link_state_code() == 2) ? 1 : 0;
+    return ESP_OK;
+}
+
+/* 回收证书上传缓冲（评审 P2 #10）：先清零（缓冲含设备私钥 PEM）再释放。
+ * 调用方必须持有 s_ble_cert_mutex 且确认缓冲未被 COMMIT 任务接管
+ * （COMMIT 在进入事务前已把 s_ble_cert_buf 置 NULL）。 */
+static void ble_cert_buf_release_locked(void)
+{
+    if (s_ble_cert_buf != NULL) {
+        if (s_ble_cert_total > 0) memset(s_ble_cert_buf, 0, s_ble_cert_total);
+        free(s_ble_cert_buf);
+    }
+    s_ble_cert_buf = NULL;
+    s_ble_cert_total = 0;
+    s_ble_cert_received = 0;
+    s_ble_cert_hint = 0xFF;
+    memset(s_ble_cert_sha, 0, sizeof(s_ble_cert_sha));
+}
+
+/* 1 s 周期的看门回调：缓冲存活期间由 begin 启动并在每次 tick 自我续期；
+ * 缓冲为空/已被 COMMIT 接管时不续期，计时器自然停止。 */
+static void ble_cert_gc_tick(void *arg)
+{
+    (void)arg;
+    if (s_ble_cert_mutex == NULL) return;
+    if (xSemaphoreTake(s_ble_cert_mutex, 0) != pdTRUE) {
+        /* 恰好有 CERT_DATA/COMMIT 在持锁，下一秒再看。 */
+        if (s_ble_cert_gc_timer != NULL) {
+            (void)esp_timer_start_once(s_ble_cert_gc_timer, BLE_CERT_GC_PERIOD_US);
+        }
+        return;
+    }
+    bool rearm = false;
+    if (s_ble_cert_buf != NULL) {
+        const bool connected = ble_mgr_is_connected();
+        const TickType_t now = xTaskGetTickCount();
+        const uint32_t idle_ms = (uint32_t)((now - s_ble_cert_last_tick) * portTICK_PERIOD_MS);
+        if (!connected || idle_ms >= BLE_CERT_IDLE_TIMEOUT_MS) {
+            ESP_LOGW(TAG, "BLE cert upload buffer released (%s, idle=%u ms, %u bytes)",
+                     connected ? "timeout" : "client disconnected",
+                     (unsigned)idle_ms, (unsigned)s_ble_cert_total);
+            ble_cert_buf_release_locked();
+        } else {
+            rearm = true;
+        }
+    }
+    xSemaphoreGive(s_ble_cert_mutex);
+    if (rearm && s_ble_cert_gc_timer != NULL) {
+        (void)esp_timer_start_once(s_ble_cert_gc_timer, BLE_CERT_GC_PERIOD_US);
+    }
+}
+
+/* CERT_BEGIN/DATA/COMMIT：cert_store 的 BLE 流接口一次吃整条
+ * [u16 ca_len][ca_pem]... 流，因此这里在堆上缓冲整条流（上限 16 KB，
+ * s3p 上可落 PSRAM）；COMMIT 时校验 SHA-256 → stage_ble_stream → verify →
+ * load_slot → 试连 → activate → 重载会话。失败只丢弃非激活槽。 */
+static esp_err_t ble_ops_cert_begin(void *ctx, uint32_t total_len, const uint8_t sha256[32], uint8_t slot_hint)
+{
+    (void)ctx;
+    if (sha256 == NULL || total_len == 0 || total_len > BLE_PROTO_MAX_CERT_LEN) return ESP_ERR_INVALID_ARG;
+    if (slot_hint != 0xFF && slot_hint > 1) return ESP_ERR_INVALID_ARG;
+    if (s_ble_cert_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_ble_cert_mutex, portMAX_DELAY);
+    uint8_t *buf = (uint8_t *)malloc(total_len);
+    if (buf == NULL) {
+        xSemaphoreGive(s_ble_cert_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+    ble_cert_buf_release_locked();   /* 重传/重开会话：释放上一次的缓冲 */
+    s_ble_cert_buf = buf;
+    s_ble_cert_total = total_len;
+    s_ble_cert_received = 0;
+    memcpy(s_ble_cert_sha, sha256, 32);
+    s_ble_cert_hint = slot_hint;
+    s_ble_cert_last_tick = xTaskGetTickCount();
+    xSemaphoreGive(s_ble_cert_mutex);
+    if (s_ble_cert_gc_timer != NULL) {
+        (void)esp_timer_start_once(s_ble_cert_gc_timer, BLE_CERT_GC_PERIOD_US);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t ble_ops_cert_write(void *ctx, uint32_t offset, const uint8_t *data, size_t len)
+{
+    (void)ctx;
+    if (data == NULL || len == 0) return ESP_ERR_INVALID_ARG;
+    if (s_ble_cert_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    esp_err_t rc = ESP_OK;
+    xSemaphoreTake(s_ble_cert_mutex, portMAX_DELAY);
+    if (s_ble_cert_buf == NULL) {
+        rc = ESP_ERR_INVALID_STATE;
+    } else if (offset > s_ble_cert_received) {
+        rc = ESP_ERR_INVALID_ARG;   /* 偏移不连续：丢弃，让 App 重传 */
+    } else if ((uint64_t)offset + len > (uint64_t)s_ble_cert_total) {
+        rc = ESP_ERR_INVALID_ARG;
+    } else {
+        memcpy(s_ble_cert_buf + offset, data, len);
+        if ((size_t)offset + len > s_ble_cert_received) {
+            s_ble_cert_received = (size_t)offset + len;
+        }
+        s_ble_cert_last_tick = xTaskGetTickCount();   /* 续期超时回收 */
+    }
+    xSemaphoreGive(s_ble_cert_mutex);
+    return rc;
+}
+
+static void ble_cert_commit_task(void *arg)
+{
+    (void)arg;
+    uint8_t *buf = NULL;
+    size_t total = 0;
+    uint8_t hint = 0xFF;
+    uint8_t sha[32];
+    esp_err_t rc = ESP_OK;
+    bool cert_tx_locked = false;
+
+    xSemaphoreTake(s_ble_cert_mutex, portMAX_DELAY);
+    if (s_ble_cert_buf == NULL || s_ble_cert_total == 0 ||
+        s_ble_cert_received != s_ble_cert_total) {
+        xSemaphoreGive(s_ble_cert_mutex);
+        s_ble_commit_err = ESP_ERR_INVALID_STATE;
+        xSemaphoreGive(s_ble_commit_done);
+        vTaskDelete(NULL);
+        return;
+    }
+    buf = s_ble_cert_buf;
+    total = s_ble_cert_total;
+    hint = s_ble_cert_hint;
+    memcpy(sha, s_ble_cert_sha, sizeof(sha));
+    s_ble_cert_buf = NULL;
+    s_ble_cert_total = 0;
+    s_ble_cert_received = 0;
+    s_ble_cert_hint = 0xFF;
+    xSemaphoreGive(s_ble_cert_mutex);
+
+    uint8_t digest[32];
+    cert_store_sha256(buf, total, digest);
+    if (memcmp(digest, sha, sizeof(digest)) != 0) {
+        ESP_LOGE(TAG, "BLE cert commit: sha256 mismatch");
+        rc = ESP_ERR_INVALID_CRC;
+        goto done;
+    }
+
+    /* 评审 P1-4：与 handler_cert（mTLS CERT_PUSH）共用 cert_store 事务锁。
+     * 从读状态到 activate/回读状态整段持锁；锁不可重入，本函数内不嵌套
+     * 其他 cert_store_lock 调用（cert_store_* 普通接口内部不加锁）。
+     * 所有 goto done 分支都经 done: 统一解锁。 */
+    cert_store_lock();
+    cert_tx_locked = true;
+
+    cert_store_status_t st;
+    memset(&st, 0, sizeof(st));
+    rc = cert_store_status_get(&st);
+    if (rc != ESP_OK) goto done;
+    if (!st.partition_ready) {
+        ESP_LOGE(TAG, "BLE cert commit: certs partition unavailable");
+        rc = ESP_ERR_NOT_FOUND;
+        goto done;
+    }
+    cert_slot_t target = (hint <= 1) ? (cert_slot_t)hint : cert_store_other_slot(st.active);
+
+    rc = cert_store_stage_ble_stream(target, buf, total);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "BLE cert commit: stage %s failed: %s",
+                 cert_store_slot_name(target), esp_err_to_name(rc));
+        goto done;
+    }
+    rc = cert_store_verify(target);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "BLE cert commit: verify %s failed: %s",
+                 cert_store_slot_name(target), esp_err_to_name(rc));
+        (void)cert_store_discard(target);
+        goto done;
+    }
+
+    cert_bundle_t cand;
+    memset(&cand, 0, sizeof(cand));
+    rc = cert_store_load_slot(target, &cand);
+    if (rc != ESP_OK) {
+        (void)cert_store_discard(target);
+        goto done;
+    }
+    esp_err_t trial = (esp_err_t)device_link_try_connect_with(&cand);
+    cert_store_bundle_free(&cand);
+    if (trial != ESP_OK) {
+        ESP_LOGE(TAG, "BLE cert commit: trial connect failed: %s (%s) -> discard %s",
+                 esp_err_to_name(trial), device_link_try_connect_reason(),
+                 cert_store_slot_name(target));
+        (void)cert_store_discard(target);
+        rc = ESP_FAIL;
+        goto done;
+    }
+
+    rc = cert_store_activate(target);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "BLE cert commit: activate %s failed: %s",
+                 cert_store_slot_name(target), esp_err_to_name(rc));
+        goto done;
+    }
+    cert_store_status_t after;
+    memset(&after, 0, sizeof(after));
+    if (cert_store_status_get(&after) == ESP_OK) {
+        s_ble_commit_slot = (uint8_t)after.active;
+        s_ble_commit_epoch = after.epoch;
+    }
+    /* 事务结束：先解锁再重载在役会话（与 handler_cert 一致：apply 在锁外，
+     * 避免会话重建/网络等待拉长证书事务临界区）。 */
+    cert_store_unlock();
+    cert_tx_locked = false;
+    (void)device_link_reload_certs();
+    ESP_LOGI(TAG, "BLE cert commit: activated slot=%s epoch=%u",
+             cert_store_slot_name(after.active), (unsigned)after.epoch);
+
+done:
+    if (cert_tx_locked) {
+        cert_store_unlock();
+    }
+    if (buf != NULL && total > 0) {
+        memset(buf, 0, total);   /* 含设备私钥 PEM，释放前清零 */
+    }
+    free(buf);
+    s_ble_commit_err = rc;
+    xSemaphoreGive(s_ble_commit_done);
+    vTaskDelete(NULL);
+}
+
+/* BLE 证书 COMMIT 需要 TLS 试连（mbedTLS 握手栈用量超过 NimBLE host task
+ * 的 4096 B 栈），因此在独立 8 KB 栈任务里执行，host task 等完成信号。
+ * 与 handler_cert 共用 device_link_try_connect_with（同一判据）。 */
+static esp_err_t ble_ops_cert_commit(void *ctx, uint8_t *active_slot, uint32_t *epoch)
+{
+    (void)ctx;
+    if (active_slot == NULL || epoch == NULL) return ESP_ERR_INVALID_ARG;
+    if (s_ble_commit_done == NULL || s_ble_cert_mutex == NULL) return ESP_ERR_INVALID_STATE;
+    while (xSemaphoreTake(s_ble_commit_done, 0) == pdTRUE) { /* drain stale */ }
+    xSemaphoreTake(s_ble_cert_mutex, portMAX_DELAY);
+    bool ready = (s_ble_cert_buf != NULL && s_ble_cert_total > 0 &&
+                  s_ble_cert_received == s_ble_cert_total);
+    xSemaphoreGive(s_ble_cert_mutex);
+    if (!ready) return ESP_ERR_INVALID_STATE;
+
+    s_ble_commit_err = ESP_ERR_INVALID_STATE;
+    s_ble_commit_slot = 0xFF;
+    s_ble_commit_epoch = 0;
+    if (xTaskCreate(ble_cert_commit_task, "ble_cert_commit", 8192, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "BLE cert commit: failed to create worker task");
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(s_ble_commit_done, pdMS_TO_TICKS(60000)) != pdTRUE) {
+        ESP_LOGE(TAG, "BLE cert commit: worker timed out");
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_ble_commit_err == ESP_OK) {
+        *active_slot = s_ble_commit_slot;
+        *epoch = s_ble_commit_epoch;
+    }
+    return s_ble_commit_err;
+}
+
+static esp_err_t ble_ops_cert_status(void *ctx, ble_cert_status_t *out)
+{
+    (void)ctx;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    cert_store_status_t cs;
+    memset(&cs, 0, sizeof(cs));
+    esp_err_t err = cert_store_status_get(&cs);
+    if (err != ESP_OK) return err;
+    memset(out, 0, sizeof(*out));
+    out->slot_a_state = (uint8_t)cs.slot_state[0];
+    out->slot_b_state = (uint8_t)cs.slot_state[1];
+    if (cs.slot_state[0] != CERT_SLOT_EMPTY || cs.slot_state[1] != CERT_SLOT_EMPTY) {
+        out->active_slot = (uint8_t)cs.active;
+        out->epoch = cs.epoch;
+    } else {
+        out->active_slot = 0xFF;
+        out->epoch = 0;
+    }
+    out->legacy_nvs = cs.legacy_nvs ? 1 : 0;
+    return ESP_OK;
+}
+
+static void ble_delayed_restart_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(300));   /* 让 Notify 响应先发出 */
+    esp_restart();
+}
+
+static void ble_ops_reboot(void *ctx)
+{
+    (void)ctx;
+    if (xTaskCreate(ble_delayed_restart_task, "ble_reboot", 2048, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "BLE REBOOT: task create failed, restarting immediately");
+        esp_restart();
+    }
+}
+
+static void ble_delayed_factory_reset_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(300));   /* 先让响应发出 */
+    factory_reset_trigger();          /* 白名单 NVS 擦除 → 2 s → 重启；certs 槽保留 */
+    vTaskDelete(NULL);
+}
+
+static esp_err_t ble_ops_factory_reset(void *ctx)
+{
+    (void)ctx;
+    /* ble_proto 在 ops 返回后才发响应；factory_reset_trigger() 会阻塞 2 s 后
+     * 重启，因此必须异步执行，否则 App 永远收不到确认响应。 */
+    if (xTaskCreate(ble_delayed_factory_reset_task, "ble_factory", 3072, NULL, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+static const ble_proto_ops_t s_ble_ops = {
+    .ctx = NULL,
+    .wifi_scan = ble_ops_wifi_scan,
+    .wifi_set = ble_ops_wifi_set,
+    .link_cfg_get = ble_ops_link_cfg_get,
+    .link_cfg_set = ble_ops_link_cfg_set,
+    .info_get = ble_ops_info_get,
+    .status_get = ble_ops_status_get,
+    .cert_begin = ble_ops_cert_begin,
+    .cert_write = ble_ops_cert_write,
+    .cert_commit = ble_ops_cert_commit,
+    .cert_status = ble_ops_cert_status,
+    .reboot = ble_ops_reboot,
+    .factory_reset = ble_ops_factory_reset,
+};
+
+/* BLE 鉴权密钥 provider：从 cert_store 的 ble_auth_key 读取（密钥不编入固件）。
+ * 旧 NVS eh_tls 布局没有 ble_auth_key（且不调用 legacy loader，避免其
+ * 静态缓冲被重复加载覆盖/泄漏）：fail closed ⇒ has_key_out=false。 */
+static esp_err_t ble_auth_key_provider(void *ctx, uint8_t key_out[BLE_AUTH_KEY_LEN], bool *has_key_out)
+{
+    (void)ctx;
+    if (key_out == NULL || has_key_out == NULL) return ESP_ERR_INVALID_ARG;
+    *has_key_out = false;
+
+    cert_store_status_t st;
+    memset(&st, 0, sizeof(st));
+    if (cert_store_status_get(&st) != ESP_OK || !st.partition_ready) return ESP_OK;
+    if (st.slot_state[0] == CERT_SLOT_EMPTY && st.slot_state[1] == CERT_SLOT_EMPTY) return ESP_OK;
+
+    cert_bundle_t b;
+    memset(&b, 0, sizeof(b));
+    esp_err_t err = cert_store_load(&b, NULL);
+    if (err != ESP_OK) {
+        if (err == ESP_ERR_NOT_FOUND) return ESP_OK;
+        return err;
+    }
+    if (b.has_ble_auth_key) {
+        memcpy(key_out, b.ble_auth_key, BLE_AUTH_KEY_LEN);
+        *has_key_out = true;
+    }
+    cert_store_bundle_free(&b);
+    return ESP_OK;
+}
+
+/* 初始化/启动 BLE 本地管理（不阻塞：ble_mgr_start 只创建 host 任务）。 */
+static void ble_local_init(void)
+{
+    if (s_ble_inited) return;
+    app_state_t *s = app_state_get();
+    if (s == NULL || s->node_id[0] == '\0') {
+        ESP_LOGW(TAG, "BLE local management skipped: node_id unavailable");
+        return;
+    }
+    if (s_ble_cert_mutex == NULL) s_ble_cert_mutex = xSemaphoreCreateMutex();
+    if (s_ble_commit_done == NULL) s_ble_commit_done = xSemaphoreCreateBinary();
+    if (s_ble_scan_done == NULL) s_ble_scan_done = xSemaphoreCreateBinary();
+    if (s_ble_cert_mutex == NULL || s_ble_commit_done == NULL || s_ble_scan_done == NULL) {
+        ESP_LOGE(TAG, "BLE local management: failed to create mutexes");
+        return;
+    }
+    /* P2 #10：证书上传缓冲回收计时器（仅在缓冲存活期间自我续期）。创建失败
+     * 不致命：COMMIT/下一次 CERT_BEGIN 仍会释放，只是断开/超时回收失效。 */
+    if (s_ble_cert_gc_timer == NULL) {
+        const esp_timer_create_args_t targs = {
+            .callback = ble_cert_gc_tick,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "ble_cert_gc",
+            .skip_unhandled_events = true,
+        };
+        esp_err_t terr = esp_timer_create(&targs, &s_ble_cert_gc_timer);
+        if (terr != ESP_OK) {
+            ESP_LOGW(TAG, "BLE cert buffer GC timer create failed: %s "
+                          "(buffer will only be freed by COMMIT/next BEGIN)",
+                     esp_err_to_name(terr));
+            s_ble_cert_gc_timer = NULL;
+        }
+    }
+
+    ESP_LOGI(TAG, "BLE init: internal free=%u largest=%u (before init)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    ble_mgr_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = s->node_id;
+    cfg.ops = s_ble_ops;
+    cfg.key_provider = ble_auth_key_provider;
+    cfg.key_provider_ctx = NULL;
+
+    esp_err_t err = ble_mgr_init(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BLE local management init failed: %s (disabled/unsupported; device continues)",
+                 esp_err_to_name(err));
+        return;
+    }
+    err = ble_mgr_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "BLE local management start failed: %s", esp_err_to_name(err));
+        return;
+    }
+    s_ble_inited = true;
+    ESP_LOGI(TAG, "BLE local management started: advertising EHome-%s", s->node_id);
+    ESP_LOGI(TAG, "BLE init: internal free=%u largest=%u (after start)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 /* ================================================================== */
@@ -1195,6 +1881,12 @@ void app_main(void)
 
     log_boot_heap("before wifi");
     wifi_mgr_init();
+    /* BLE 本地管理：在 wifi_mgr_start() 之前启动（wifi_mgr_start 会阻塞等待连接
+     * 最长 30 s；若放在其后，WiFi 不可用时本地恢复通道会被一起拖延）。
+     * 依赖：NVS 已初始化、cert_store 已初始化、wifi 驱动初始化（scan 需要）。
+     * 失败非致命：仅记录日志，设备继续正常运行。 */
+    ble_local_init();
+    log_boot_heap("after ble_init");
     wifi_mgr_start();
     log_boot_heap("after wifi_start");
 
@@ -1344,7 +2036,10 @@ void app_main(void)
     }
 #endif
 
-    ESP_LOGI(TAG, "Init done, node=%s", s->node_id);
+    ESP_LOGI(TAG, "Init done, node=%s internal free=%u largest=%u",
+             s->node_id,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     /* ⚠ s_core_ready **不**在这里置位（2026-11-19 起）：它已前移到
      * wifi_mgr_start() 之前（见那里的注释）。本行以下若再增加关键初始化，

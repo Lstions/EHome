@@ -17,19 +17,19 @@
       "iram_remain_min": 4096
     },
     "s3p-n8": {
-      "dir_used_max": 151500,
+      "dir_used_max": 157000,
       "iram_remain_min": 4096
     },
     "s3p-n16": {
-      "dir_used_max": 151500,
+      "dir_used_max": 157000,
       "iram_remain_min": 4096
     },
     "c6-n8": {
-      "dir_used_max": 190000,
+      "dir_used_max": 224500,
       "dir_remain_min": 20480
     },
     "c6-n16": {
-      "dir_used_max": 190000,
+      "dir_used_max": 224500,
       "dir_remain_min": 20480
     }
   },
@@ -43,6 +43,9 @@
     "top_n": "仅影响报告展示，不影响退出码。",
     "provisional_2026_10_05": "2026-10-05 20:31 六 profile 全部构建通过后的实测：s3-n8=s3-n16=163,840；s3p-n8=s3p-n16=147,332（PSRAM 数据放置生效，比无 PSRAM 的 s3 还低 16.5 KiB）；c6-n8=c6-n16=180,305。阈值=实测+2-3%（s3=168,000；s3p=151,500；c6=185,000），用于挡住继续变胖。注意：task-3/task-5 仍在进行中，冻结后应把阈值收紧到最终实测附近。",
     "dir_remain_min_vacuous_2026_10_06": "D-25 修复（2026-10-06）：s3p-n8 / s3p-n16 的 dir_remain_min 原为 **0**，而其余四个 profile 都是 20,480。判据是 \"DIRAM remain >= dir_remain_min\"，取 0 意味着**恒真** —— 该 profile 的这条门禁**永远不会红**，即使只剩 1 字节。门禁打印 PASS 却什么都没检查（假绿）。\n\n排除\"有意放宽\"的可能：s3p 实测 DIRAM used **147,380** 是六个 profile 里**最低**的（PSRAM 数据放置生效），可用余量 194,380 B，**远大于** 20,480 —— 把它设成 0 既无依据也无收益。_notes 里也没有任何一条解释过它。\n\n处置：**删除该键**，让它继承 defaults.dir_remain_min=20,480（P4：一处定义）。实测仍 PASS（194,380 >= 20,480）。\n\n另加元门禁 tools/check_mem_budget_thresholds.py：拒绝\"恒真阈值\"（min 型=0、max 型超出该 profile 的物理容量），防止该形态再次出现。",
-    "_measured_2026_10_06": "三型号【干净构建】实测（D-28 补，2026-10-06）：\n  构建方式：BUILD_ROOT=/tmp/v3-clean-<profile> ./build_firmware.sh <profile>（从零，非增量）\n  s3-n16 : DIRAM used 168,288 / 阈值 172,000 ⇒ 余量  3,712 B (2.2%)；IRAM remain(true) 274,432\n  s3p-n16: DIRAM used 147,380 / 阈值 151,500 ⇒ 余量  4,120 B (2.8%)；IRAM remain(true) 270,080\n  c6-n16 : DIRAM used 184,681 / 阈值 190,000 ⇒ 余量  5,319 B (2.9%)；无独立 IRAM 段\n  三个 profile 均在构建内嵌的内存门禁下 PASS（构建内该门禁已接入，见 D-27）。\n\n口径说明：n8 与 n16 只有 flash 容量不同，**不影响 DIRAM**，故每型号只建一个变体。\n\n余量评价：三者余量 2.2%~2.9%。比 L-05 修前的 16 B / 559 B 健康得多，\n但仍属\"正常提交几次就会碰到\"的量级 —— 阈值应随代码增长**主动**上调，\n而不是等它变红（L-05 的教训）。"
+    "_measured_2026_10_06": "三型号【干净构建】实测（D-28 补，2026-10-06）：\n  构建方式：BUILD_ROOT=/tmp/v3-clean-<profile> ./build_firmware.sh <profile>（从零，非增量）\n  s3-n16 : DIRAM used 168,288 / 阈值 172,000 ⇒ 余量  3,712 B (2.2%)；IRAM remain(true) 274,432\n  s3p-n16: DIRAM used 147,380 / 阈值 151,500 ⇒ 余量  4,120 B (2.8%)；IRAM remain(true) 270,080\n  c6-n16 : DIRAM used 184,681 / 阈值 190,000 ⇒ 余量  5,319 B (2.9%)；无独立 IRAM 段\n  三个 profile 均在构建内嵌的内存门禁下 PASS（构建内该门禁已接入，见 D-27）。\n\n口径说明：n8 与 n16 只有 flash 容量不同，**不影响 DIRAM**，故每型号只建一个变体。\n\n余量评价：三者余量 2.2%~2.9%。比 L-05 修前的 16 B / 559 B 健康得多，\n但仍属\"正常提交几次就会碰到\"的量级 —— 阈值应随代码增长**主动**上调，\n而不是等它变红（L-05 的教训）。",
+    "ble_2026_12_17": "BLE 本地管理集成（方案 v0.2 §6/§9.3，task-7）后重新实测（IDF 6.1.1，干净构建）：\n  构建：BUILD_ROOT=/tmp/ehome-int-c6 DIST_ROOT=/tmp/ehome-int-dist FW_VERSION=2.10.0 ./build_firmware.sh c6-n8\n        BUILD_ROOT=/tmp/ehome-int-s3p DIST_ROOT=/tmp/ehome-int-dist FW_VERSION=2.10.0 EXTRA_SDKCONFIG_DEFAULTS=.dsbx-evidence/ble-validation/s3-sandbox.defaults ./build_firmware.sh s3p-n16\n  c6-n8  : DIRAM used 218,271 / 阈值 224,500 ⇒ 余量 6,229 B (2.85%)；DIRAM remain 233,841；无独立 IRAM 段；BLE 静态 DIRAM 主项 ble_app 23,087 B（标准 controller，未开 BT_CTRL_RUN_IN_FLASH_ONLY）\n  s3p-n16（task-7 初版，MEM_ALLOC_MODE_INTERNAL）：DIRAM used 160,176；真机启动后 internal free=17,455 / largest=7,680，ConfigManifest memgate 与 CERT_PUSH trial 均因 largest 不足失败（task-10）。\n  s3p-n16（task-10 优化）：sdkconfig.defaults.esp32s3psram 改为 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y（S3P 有 8MB PSRAM），收缩 NimBLE MSYS/ACL/EVT 池与 GATT_MAX_PROCS，关闭 controller scan/DTM/SMP/BLE5 扩展并把 BT_CTRL_BLE_MAX_ACT 6→2。静态 DIRAM used=152,912（task-13 会话回调 +16 B）/ 阈值 157,000 ⇒ 余量 4,088 B (2.67%)；DIRAM remain 188,848；IRAM remain(true) 271,104；btdm_app 11,977 B。真机（IDF 6.1.1 + .dsbx-evidence/ble-validation/s3-sandbox.defaults）：BLE init 前 internal free=152,239/largest=77,824，BLE start 后 117,631/43,008，稳定后（WiFi+mTLS+BLE，串口 [heap] steady 与后端 StatusReport 一致）internal free=58,887 / largest=31,744；ConfigManifest 应用成功；CERT_PUSH 试连成功并激活 certs 槽 B epoch=1，BLE AUTH/GET_INFO 正常。\n  阈值按仓库既有口径取实测 + 约 2.7%~2.9%；n8/n16 仅 flash 容量不同、BLE 静态 DIRAM 由 target/model defaults 决定，故同型号两档共用实测阈值。\n  s3-n8/s3-n16 的 sdkconfig.defaults.esp32s3 未开 BLE（仅 esp32c6 与 esp32s3psram 开），阈值不变。\n  c6-n8 本次仅重编验证（main.c 诊断日志 + 阈值不变），静态 DIRAM 不变；c6 仍用 INTERNAL 分配（无 PSRAM）。",
+    "fix_2026_12_17": "评审修复 task-17（fix-fw）后干净构建实测：\n  c6-n8  : DIRAM used 218,279 / total 452,112 / remain 233,833；ble_app 23,087 B；阈值保持 224,500（余量 6,221，2.85%）。sdkconfig.defaults.esp32c6 应用 C6 有效 NimBLE 收缩符号：MSYS_1/MSYS_2 24→12、TRANSPORT_ACL_FROM_LL 24→12、TRANSPORT_EVT 30→12、EVT_DISCARD 8→2、GATT_MAX_PROCS 4→2、关闭 SECURITY(SMP)/50_FEATURE(BLE5)/DTM；删除随 SMP 关闭而失效的 MAX_BONDS。注意 C6 的 BT_CTRL_BLE_* 符号不存在（C6 为 SOC_ESP_NIMBLE_CONTROLLER，controller 由 BT_NIMBLE_* 驱动），连接上限由 NIMBLE_MAX_CONNECTIONS=1 控制。池在运行期从内部堆分配（MSYS_BUF_FROM_HEAP=y），因此静态 DIRAM 仅 +8 B，约 10 KB 节省发生在 BLE init 堆分配阶段；C6 运行期 free/largest 与真机 BLE 仍待 C6 硬件验证。\n  s3p-n16: DIRAM used 152,944（+32 B，main.c cert_store 事务锁 + 证书缓冲 GC 计时器）/ total 341,760 / remain 188,816；IRAM 真实段 remain 271,104；阈值保持 157,000（余量 4,056，2.65%）。EXTRA defaults 沿用 .dsbx-evidence/ble-validation/s3-sandbox.defaults。\n  阈值未调整：实测仍处于约 2.6%~2.9% 余量区间。",
+    "ble_reliability_2026_12_17": "BLE 连接可靠性优化（ble_worker 队列/任务 + 响应 TX 队列经 NimBLE host event 分片 Notify + generation + 广播 100~150 ms + GATT client MTU exchange）后干净构建实测（IDF 6.1.1，IDF_CCACHE_ENABLE=1，FW_VERSION=2.10.0，DIST_ROOT=esp32-collector/dist-dev）：\n  c6-n8  : DIRAM used 218,379 / total 452,112 / remain 233,733（+100 B：TX event/callout 与 queue 句柄等静态状态）；阈值保持 224,500（余量 6,121，2.73%）；ehome_collector.bin 1,808,080 B sha256=95912176d750d85d1ff942514d1d5f3d53447010b78aab7eb869d70371f85edd。\n  s3p-n16: DIRAM used 153,056 / total 341,760 / remain 188,704（+112 B）；IRAM 真实段 remain 271,104；阈值保持 157,000（余量 3,944，2.51%）；ehome_collector.bin 1,442,592 B sha256=9936a0a6fb87a4e1218c8077f0127808b4c59a4edf059d0dbac990b6fb9938e7；EXTRA defaults 沿用 .dsbx-evidence/ble-validation/s3-sandbox.defaults。\n  GATT client：s3p/c6 均设 CONFIG_BT_NIMBLE_ROLE_CENTRAL=y + CONFIG_BT_NIMBLE_GATT_CLIENT=y（IDF Kconfig 中 GATT_CLIENT 依赖 ROLE_CENTRAL），仅连接后调用 ble_gattc_exchange_mtu() 请求 MTU 256，不发起 Central 连接/扫描，OBSERVER 仍关闭。静态 DIRAM 增量可接受（约 +100 B，含 worker/TX 状态），不回退；Flash code 增量约 +25 KB（c6）/+21 KB（s3p）。运行期新增堆：worker 任务栈 4096 B、事件队列 4×sizeof(ble_worker_evt_t)、TX 队列 4 指针与每响应帧堆分配、NimBLE event/callout 各 1 个；S3P 真机已复测：稳态 internal free≈52,715 / largest 31,744，连接命令期 free≈50,343~50,663；C6 运行期仍待硬件验证。"
   }
 }

@@ -1711,6 +1711,22 @@ target_include_directories(device_op_wiring_tests PRIVATE
 target_compile_options(device_op_wiring_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME device_op_wiring_tests COMMAND device_op_wiring_tests)
 
+# ---- BLE 本地管理鉴权（方案 v0.2 §6.2 / §9.3）----
+# 被测：ble_auth.c（抽象层闸门）+ ble_auth_simple.c（16B 双向 HMAC 握手）。
+# ble_auth_esp.c 依赖 mbedtls/esp_random，只进固件；宿主用 ble_test_crypto.h
+# 的独立 SHA-256/HMAC 实现交叉验证握手字节。
+add_executable(ble_auth_tests
+    ble_auth_tests.c
+    ../components/ble_auth/ble_auth.c
+    ../components/ble_auth/ble_auth_simple.c
+)
+target_include_directories(ble_auth_tests PRIVATE
+    stubs
+    ../components/ble_auth
+)
+target_compile_options(ble_auth_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ble_auth_tests COMMAND ble_auth_tests)
+
 # ---- certs 分区双槽存储（方案 v0.2 §5.2/§5.3，task-2）----
 # 被测：cert_store_codec.c（CRC/SHA/槽头/证书包/选槽）+ cert_store.c
 # （stage->verify->activate->rollback、非激活槽写入失败/半写/损坏不破坏
@@ -1765,3 +1781,23 @@ target_include_directories(handler_cert_tests PRIVATE
 )
 target_compile_options(handler_cert_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME handler_cert_tests COMMAND handler_cert_tests)
+
+# ---- BLE 本地管理命令协议（方案 v0.2 §6.3 / §9.3）----
+# 被测：ble_proto.c（分片重组 + 鉴权门控 + 命令分发），真实 ble_auth.c /
+# ble_auth_simple.c 做握手，真实 frame_codec.c 做 TLV 编解码。
+# ble_mgr 依赖 NimBLE（仅 IDF），不在 host_tests 内编译。
+add_executable(ble_proto_tests
+    ble_proto_tests.c
+    ../components/ble_proto/ble_proto.c
+    ../components/ble_auth/ble_auth.c
+    ../components/ble_auth/ble_auth_simple.c
+    ../components/frame/frame_codec.c
+)
+target_include_directories(ble_proto_tests PRIVATE
+    stubs
+    ../components/ble_proto
+    ../components/ble_auth
+    ../components/frame
+)
+target_compile_options(ble_proto_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ble_proto_tests COMMAND ble_proto_tests)

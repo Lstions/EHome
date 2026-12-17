@@ -1,0 +1,1717 @@
+/* ble_proto_tests.c —— BLE 本地管理命令协议（方案 v0.2 §6.3 / §9.3）
+ *
+ * 被测对象：components/ble_proto/ble_proto.c（+ ble_auth.c / ble_auth_simple.c
+ * 做真实握手，+ frame_codec.c 做真实 TLV 编解码）。
+ *
+ * 覆盖：
+ *   1. 鉴权门控：未认证时除 AUTH_HELLO/PROOF 外所有命令一律 unauthorized，
+ *      且 **任何 ops 都不被调用**（用调用计数锁定，防止"先执行再鉴权"）；
+ *   2. 握手：HELLO/PROOF 成功、错误密钥、无密钥、重放/重复 PROOF；
+ *   3. 分片重组：20 B MTU（9 B 数据区）多片、乱序/偏移/版本/长度错误、
+ *      新 FIRST 丢弃半条、超时、断开复位；
+ *   4. 命令分发：GET_INFO/GET_STATUS/WIFI_SCAN/WIFI_SET/GET_LINK_CFG/
+ *      SET_LINK_CFG/CERT_BEGIN/CERT_DATA/CERT_COMMIT/CERT_STATUS/REBOOT/
+ *      FACTORY_RESET 的字段号、状态码、错误码、参数校验与 ops 调用；
+ *   5. 响应分片工具 ble_proto_frag_iter_*：FIRST/LAST/offset/seq/total 不变式。
+ *
+ * 所有"期望值"都从线上字节反解（frame_decoder），不信任实现内部结构。
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ble_proto.h"
+#include "ble_auth.h"
+#include "ble_test_crypto.h"
+#include "esp_err.h"
+#include "frame_codec.h"
+
+static int s_failures = 0;
+#define CHECK(cond, ...)                                                     \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            printf("FAIL %s:%d  ", __FILE__, __LINE__);                    \
+            printf(__VA_ARGS__);                                             \
+            printf("\n");                                                    \
+            s_failures++;                                                    \
+        }                                                                    \
+    } while (0)
+
+/* ==================================================================== */
+/* 测试用鉴权 provider（独立 HMAC 实现，见 ble_test_crypto.h）            */
+/* ==================================================================== */
+
+static const char *kNodeId = "TESTNODE01";
+static const uint8_t kKey[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+static const uint8_t kClientNonce[16] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+static const uint8_t kDeviceNonce[16] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                          0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+
+static uint8_t g_key[16];
+static bool g_has_key = true;
+static uint8_t g_random[16];
+static int g_key_calls = 0;
+
+static esp_err_t test_key_provider(void *ctx, uint8_t key_out[BLE_AUTH_KEY_LEN],
+                                   bool *has_key_out)
+{
+    (void)ctx;
+    g_key_calls++;
+    memcpy(key_out, g_key, BLE_AUTH_KEY_LEN);
+    *has_key_out = g_has_key;
+    return ESP_OK;
+}
+
+static esp_err_t test_hmac(void *ctx, const uint8_t *key, size_t key_len,
+                           const uint8_t *msg, size_t msg_len,
+                           uint8_t out[BLE_AUTH_HMAC_FULL_LEN])
+{
+    (void)ctx;
+    tests_hmac_sha256(key, key_len, msg, msg_len, out);
+    return ESP_OK;
+}
+
+static void test_random(void *ctx, uint8_t *buf, size_t len)
+{
+    (void)ctx;
+    if (len <= sizeof g_random) {
+        memcpy(buf, g_random, len);
+    }
+}
+
+/* ==================================================================== */
+/* mock ops                                                              */
+/* ==================================================================== */
+
+typedef struct {
+    int total_calls;
+    int info_calls, status_calls, scan_calls, wifi_set_calls;
+    int link_get_calls, link_set_calls;
+    int cert_begin_calls, cert_write_calls, cert_commit_calls, cert_status_calls;
+    int reboot_calls, factory_calls;
+    int emit_count_at_reboot;
+    int calls_at_emit; /* 最近一次 emit 时已发生的 ops 调用数（防先执行后鉴权） */
+
+    esp_err_t info_err, status_err, scan_err, wifi_err, link_get_err, link_set_err;
+    esp_err_t cert_begin_err, cert_write_err, cert_commit_err, cert_status_err;
+    esp_err_t factory_err;
+
+    char last_ssid[33];
+    char last_password[65];
+    char last_host[64];
+    uint16_t last_port;
+    bool applied;
+
+    uint32_t cert_total;
+    uint8_t cert_sha[32];
+    uint8_t cert_slot_hint;
+    uint32_t cert_offset;
+    uint8_t cert_data[BLE_PROTO_MAX_CERT_CHUNK];
+    size_t cert_data_len;
+
+    int scan_count;
+    int status_link;
+    int status_rssi;
+    bool reboot_should_restart;
+} mock_ops_t;
+
+static mock_ops_t g_mock;
+
+/* 前向声明：emit 回调在下方定义，mock 需要读取其计数。 */
+static int s_emit_count;
+
+static void mock_reset(void)
+{
+    memset(&g_mock, 0, sizeof g_mock);
+    g_mock.scan_count = 2;
+    g_mock.status_link = 1;
+    g_mock.status_rssi = -55;
+}
+
+static esp_err_t mock_info(void *ctx, ble_info_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->info_calls++;
+    if (m->info_err != ESP_OK) {
+        return m->info_err;
+    }
+    memset(out, 0, sizeof *out);
+    snprintf(out->node_id, sizeof out->node_id, "%s", "NODE-INFO");
+    snprintf(out->hw_model, sizeof out->hw_model, "%s", "S3P-N16");
+    snprintf(out->fw_version, sizeof out->fw_version, "%s", "9.9.9");
+    out->uptime_sec = 12345;
+    out->wifi_state = 2;
+    out->link_state = 1;
+    out->cert_active_slot = 1;
+    out->cert_epoch = 7;
+    out->nvs_free_entries = 42;
+    return ESP_OK;
+}
+
+static esp_err_t mock_status(void *ctx, ble_status_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->status_calls++;
+    if (m->status_err != ESP_OK) {
+        return m->status_err;
+    }
+    memset(out, 0, sizeof *out);
+    out->free_heap = 1000;
+    out->min_heap = 500;
+    out->last_error = 3;
+    out->wifi_rssi = m->status_rssi;
+    out->link_connected = (uint8_t)m->status_link;
+    return ESP_OK;
+}
+
+static esp_err_t mock_scan(void *ctx, ble_wifi_ap_t *out, size_t max_aps, size_t *count)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->scan_calls++;
+    if (m->scan_err != ESP_OK) {
+        return m->scan_err;
+    }
+    size_t n = (size_t)m->scan_count;
+    if (n > max_aps) {
+        n = max_aps;
+    }
+    for (size_t i = 0; i < n; i++) {
+        memset(&out[i], 0, sizeof out[i]);
+        snprintf(out[i].ssid, sizeof out[i].ssid, "AP%u", (unsigned)i);
+        out[i].rssi = -40 - (int32_t)i;
+        out[i].authmode = (uint8_t)(i + 1);
+    }
+    *count = n;
+    return ESP_OK;
+}
+
+static esp_err_t mock_wifi_set(void *ctx, const char *ssid, const char *password)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->wifi_set_calls++;
+    snprintf(m->last_ssid, sizeof m->last_ssid, "%s", ssid);
+    snprintf(m->last_password, sizeof m->last_password, "%s", password);
+    return m->wifi_err;
+}
+
+static esp_err_t mock_link_get(void *ctx, ble_link_cfg_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->link_get_calls++;
+    if (m->link_get_err != ESP_OK) {
+        return m->link_get_err;
+    }
+    memset(out, 0, sizeof *out);
+    snprintf(out->host, sizeof out->host, "%s", "collector.example.com");
+    out->port = 8443;
+    out->source = 1;
+    return ESP_OK;
+}
+
+static esp_err_t mock_link_set(void *ctx, const char *host, uint16_t port, bool *applied)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->link_set_calls++;
+    snprintf(m->last_host, sizeof m->last_host, "%s", host);
+    m->last_port = port;
+    *applied = m->applied;
+    return m->link_set_err;
+}
+
+static esp_err_t mock_cert_begin(void *ctx, uint32_t total_len, const uint8_t sha256[32],
+                                 uint8_t slot_hint)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->cert_begin_calls++;
+    m->cert_total = total_len;
+    memcpy(m->cert_sha, sha256, 32);
+    m->cert_slot_hint = slot_hint;
+    return m->cert_begin_err;
+}
+
+static esp_err_t mock_cert_write(void *ctx, uint32_t offset, const uint8_t *data, size_t len)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->cert_write_calls++;
+    m->cert_offset = offset;
+    m->cert_data_len = len;
+    if (len > sizeof m->cert_data) {
+        len = sizeof m->cert_data;
+    }
+    if (data != NULL && len > 0) {
+        memcpy(m->cert_data, data, len);
+    }
+    return m->cert_write_err;
+}
+
+static esp_err_t mock_cert_commit(void *ctx, uint8_t *active_slot, uint32_t *epoch)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->cert_commit_calls++;
+    if (m->cert_commit_err != ESP_OK) {
+        return m->cert_commit_err;
+    }
+    *active_slot = 1;
+    *epoch = 8;
+    return ESP_OK;
+}
+
+static esp_err_t mock_cert_status(void *ctx, ble_cert_status_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->cert_status_calls++;
+    if (m->cert_status_err != ESP_OK) {
+        return m->cert_status_err;
+    }
+    memset(out, 0, sizeof *out);
+    out->slot_a_state = 1;
+    out->slot_b_state = 2;
+    out->active_slot = 0;
+    out->epoch = 7;
+    out->legacy_nvs = 0;
+    return ESP_OK;
+}
+
+static void mock_reboot(void *ctx)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->reboot_calls++;
+    m->emit_count_at_reboot = s_emit_count; /* 必须是 1：先回响应再重启 */
+    m->reboot_should_restart = true;
+}
+
+static esp_err_t mock_factory_reset(void *ctx)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->factory_calls++;
+    return m->factory_err;
+}
+
+static ble_proto_ops_t make_ops(void)
+{
+    ble_proto_ops_t ops;
+    memset(&ops, 0, sizeof ops);
+    ops.ctx = &g_mock;
+    ops.wifi_scan = mock_scan;
+    ops.wifi_set = mock_wifi_set;
+    ops.link_cfg_get = mock_link_get;
+    ops.link_cfg_set = mock_link_set;
+    ops.info_get = mock_info;
+    ops.status_get = mock_status;
+    ops.cert_begin = mock_cert_begin;
+    ops.cert_write = mock_cert_write;
+    ops.cert_commit = mock_cert_commit;
+    ops.cert_status = mock_cert_status;
+    ops.reboot = mock_reboot;
+    ops.factory_reset = mock_factory_reset;
+    return ops;
+}
+
+/* ==================================================================== */
+/* 全局 proto / 响应捕获                                                  */
+/* ==================================================================== */
+
+static ble_proto_t *g_proto;
+static ble_auth_t *g_auth;
+static uint32_t g_now = 1000;
+
+static uint8_t s_rsp[4096];
+static size_t s_rsp_len;
+static int s_emit_count;
+static int s_emit_calls_at_emit;
+
+static void test_emit(void *ctx, const uint8_t *frame, size_t len)
+{
+    (void)ctx;
+    s_emit_calls_at_emit = g_mock.total_calls;
+    if (len > sizeof s_rsp) {
+        CHECK(false, "response too large: %u", (unsigned)len);
+        return;
+    }
+    memcpy(s_rsp, frame, len);
+    s_rsp_len = len;
+    s_emit_count++;
+}
+
+static ble_proto_t *make_proto(ble_auth_t *auth, const ble_proto_ops_t *ops,
+                               uint32_t auth_timeout_ms, uint32_t reassembly_timeout_ms)
+{
+    ble_proto_config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    if (ops != NULL) {
+        cfg.ops = *ops;
+    }
+    cfg.auth = auth;
+    cfg.emit = test_emit;
+    cfg.emit_ctx = NULL;
+    cfg.auth_timeout_ms = auth_timeout_ms;
+    cfg.reassembly_timeout_ms = reassembly_timeout_ms;
+    return ble_proto_create(&cfg);
+}
+
+static ble_auth_t *make_auth(const char *node_id)
+{
+    ble_auth_simple_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.node_id = node_id;
+    cfg.key_provider = test_key_provider;
+    cfg.hmac = test_hmac;
+    cfg.random = test_random;
+    return ble_auth_simple_create(&cfg);
+}
+
+static void setup_default(void)
+{
+    memcpy(g_key, kKey, sizeof g_key);
+    g_has_key = true;
+    memcpy(g_random, kDeviceNonce, sizeof g_random);
+    g_key_calls = 0;
+    g_now = 1000;
+    mock_reset();
+    s_emit_count = 0;
+    s_rsp_len = 0;
+    s_emit_calls_at_emit = 0;
+
+    g_auth = make_auth(kNodeId);
+    ble_proto_ops_t ops = make_ops();
+    g_proto = make_proto(g_auth, &ops, 0, 0);
+    CHECK(g_auth != NULL, "auth create failed");
+    CHECK(g_proto != NULL, "proto create failed");
+}
+
+static void teardown_default(void)
+{
+    ble_proto_destroy(g_proto);
+    g_proto = NULL;
+    ble_auth_simple_destroy(g_auth);
+    g_auth = NULL;
+}
+
+/* ==================================================================== */
+/* 请求编码 / 发送 / 响应解析                                             */
+/* ==================================================================== */
+
+static frame_encoder_t s_enc;
+static uint8_t s_req[4096];
+
+static void req_begin(uint8_t op, uint32_t req_id)
+{
+    memset(s_req, 0, sizeof s_req);
+    frame_encoder_init(&s_enc, s_req, sizeof s_req, op);
+    CHECK(frame_encode_varint(&s_enc, BLE_F_REQ_ID, req_id) == FRAME_OK,
+          "encode req_id failed");
+}
+
+static void req_varint(uint8_t field, uint32_t v)
+{
+    CHECK(frame_encode_varint(&s_enc, field, v) == FRAME_OK, "encode varint %u", field);
+}
+
+static void req_bytes(uint8_t field, const void *data, size_t len)
+{
+    CHECK(frame_encode_bytes(&s_enc, field, (const uint8_t *)data, len) == FRAME_OK,
+          "encode bytes %u len=%u", field, (unsigned)len);
+}
+
+static void req_string(uint8_t field, const char *s)
+{
+    CHECK(frame_encode_string(&s_enc, field, s) == FRAME_OK, "encode string %u", field);
+}
+
+static size_t req_len(void)
+{
+    return frame_encoder_size(&s_enc);
+}
+
+static void reset_rsp(void)
+{
+    s_emit_count = 0;
+    s_rsp_len = 0;
+    s_emit_calls_at_emit = 0;
+}
+
+/** 按 att_payload 分片发送当前 s_req；每次调用前清空响应捕获。 */
+static void send_req_frag(uint16_t att_payload)
+{
+    size_t len = req_len();
+    ble_proto_frag_iter_t it;
+    ble_proto_frag_iter_init(&it, s_req, len, att_payload);
+    uint8_t frag[600];
+    size_t n;
+    reset_rsp();
+    while ((n = ble_proto_frag_iter_next(&it, frag, sizeof frag)) > 0) {
+        ble_proto_tick(g_proto, g_now);
+        CHECK(ble_proto_on_write(g_proto, frag, n) == ESP_OK,
+              "on_write failed (frag len=%u)", (unsigned)n);
+    }
+}
+
+static void send_req(void)
+{
+    send_req_frag(512); /* 单片：max_frag=504，覆盖绝大多数请求 */
+}
+
+static bool resp_varint(uint8_t field, uint32_t *out)
+{
+    frame_decoder_t dec;
+    if (frame_decoder_init(&dec, s_rsp, s_rsp_len) != FRAME_OK) {
+        return false;
+    }
+    frame_field_t f;
+    while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+        if (f.field_num == field) {
+            if (f.wire_type != WIRE_VARINT) {
+                return false;
+            }
+            *out = (uint32_t)f.value.varint;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool resp_bytes(uint8_t field, const uint8_t **data, size_t *len)
+{
+    frame_decoder_t dec;
+    if (frame_decoder_init(&dec, s_rsp, s_rsp_len) != FRAME_OK) {
+        return false;
+    }
+    frame_field_t f;
+    while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+        if (f.field_num == field) {
+            if (f.wire_type != WIRE_LENGTH_DELIMITED) {
+                return false;
+            }
+            *data = f.value.bytes.ptr;
+            *len = f.value.bytes.len;
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *resp_error_str(uint8_t req_op)
+{
+    uint8_t field = (req_op == BLE_OP_AUTH_HELLO || req_op == BLE_OP_AUTH_PROOF)
+                        ? BLE_F_AUTH_ERROR
+                        : BLE_F_ERROR;
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    if (!resp_bytes(field, &data, &len)) {
+        return "";
+    }
+    static char buf[64];
+    size_t n = len < sizeof buf - 1 ? len : sizeof buf - 1;
+    if (n > 0 && data != NULL) {
+        memcpy(buf, data, n);
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
+static bool resp_is_ok(uint8_t req_op, uint32_t req_id)
+{
+    if (s_emit_count != 1 || s_rsp_len < 2) {
+        CHECK(false, "expected exactly 1 response, got %d len=%u", s_emit_count,
+              (unsigned)s_rsp_len);
+        return false;
+    }
+    CHECK(s_rsp[0] == BLE_RSP_OP(req_op), "rsp op=0x%02x expected 0x%02x", s_rsp[0],
+          BLE_RSP_OP(req_op));
+    uint32_t rid = 0xFFFFFFFFu, st = 0xFFFFFFFFu;
+    CHECK(resp_varint(BLE_F_REQ_ID, &rid) && rid == req_id, "rsp req_id=%u expected %u",
+          (unsigned)rid, (unsigned)req_id);
+    CHECK(resp_varint(BLE_F_STATUS, &st) && st == BLE_PROTO_STATUS_OK,
+          "rsp status=%u expected OK", (unsigned)st);
+    return s_rsp[0] == BLE_RSP_OP(req_op) && rid == req_id &&
+           st == BLE_PROTO_STATUS_OK;
+}
+
+static void expect_ok(uint8_t req_op, uint32_t req_id)
+{
+    (void)resp_is_ok(req_op, req_id);
+}
+
+static void expect_err(uint8_t req_op, uint32_t req_id, const char *err)
+{
+    if (s_emit_count != 1 || s_rsp_len < 2) {
+        CHECK(false, "expected exactly 1 error response, got %d len=%u", s_emit_count,
+              (unsigned)s_rsp_len);
+        return;
+    }
+    CHECK(s_rsp[0] == BLE_RSP_OP(req_op), "err rsp op=0x%02x expected 0x%02x", s_rsp[0],
+          BLE_RSP_OP(req_op));
+    uint32_t rid = 0xFFFFFFFFu, st = 0xFFFFFFFFu;
+    CHECK(resp_varint(BLE_F_REQ_ID, &rid) && rid == req_id, "err rsp req_id=%u expected %u",
+          (unsigned)rid, (unsigned)req_id);
+    CHECK(resp_varint(BLE_F_STATUS, &st) && st == BLE_PROTO_STATUS_ERROR,
+          "err rsp status=%u expected ERROR", (unsigned)st);
+    const char *got = resp_error_str(req_op);
+    CHECK(strcmp(got, err) == 0, "err rsp=%s expected %s", got, err);
+}
+
+/* ==================================================================== */
+/* 握手 helper                                                           */
+/* ==================================================================== */
+
+static void compute_client_proof(const uint8_t *server_nonce, uint8_t out[16])
+{
+    uint8_t msg[128];
+    size_t pos = 0;
+    const char *tag = BLE_AUTH_DOMAIN_TAG;
+    size_t tag_len = strlen(tag);
+    memcpy(&msg[pos], tag, tag_len);
+    pos += tag_len;
+    size_t nid_len = strlen(kNodeId);
+    memcpy(&msg[pos], kNodeId, nid_len);
+    pos += nid_len;
+    memcpy(&msg[pos], kClientNonce, 16);
+    pos += 16;
+    memcpy(&msg[pos], server_nonce, 16);
+    pos += 16;
+    uint8_t mac[32];
+    tests_hmac_sha256(g_key, sizeof g_key, msg, pos, mac);
+    memcpy(out, mac, 16);
+}
+
+static void compute_server_proof(const uint8_t *server_nonce, uint8_t out[16])
+{
+    uint8_t msg[128];
+    size_t pos = 0;
+    const char *tag = BLE_AUTH_DOMAIN_TAG;
+    size_t tag_len = strlen(tag);
+    memcpy(&msg[pos], tag, tag_len);
+    pos += tag_len;
+    size_t nid_len = strlen(kNodeId);
+    memcpy(&msg[pos], kNodeId, nid_len);
+    pos += nid_len;
+    memcpy(&msg[pos], server_nonce, 16);
+    pos += 16;
+    memcpy(&msg[pos], kClientNonce, 16);
+    pos += 16;
+    uint8_t mac[32];
+    tests_hmac_sha256(g_key, sizeof g_key, msg, pos, mac);
+    memcpy(out, mac, 16);
+}
+
+/** 完成一次完整握手；成功返回 true。 */
+static bool do_handshake(void)
+{
+    req_begin(BLE_OP_AUTH_HELLO, 1);
+    req_bytes(2, kClientNonce, sizeof kClientNonce);
+    send_req();
+    if (!resp_is_ok(BLE_OP_AUTH_HELLO, 1)) {
+        return false;
+    }
+    const uint8_t *server_nonce = NULL;
+    size_t sn_len = 0;
+    CHECK(resp_bytes(BLE_F_AUTH_DATA, &server_nonce, &sn_len) && sn_len == 16,
+          "HELLO server nonce len=%u", (unsigned)sn_len);
+    if (server_nonce == NULL || sn_len != 16) {
+        return false;
+    }
+    uint8_t saved_nonce[16];
+    memcpy(saved_nonce, server_nonce, 16);
+
+    uint8_t proof[16];
+    compute_client_proof(saved_nonce, proof);
+    req_begin(BLE_OP_AUTH_PROOF, 2);
+    req_bytes(2, proof, sizeof proof);
+    send_req();
+    if (!resp_is_ok(BLE_OP_AUTH_PROOF, 2)) {
+        return false;
+    }
+    const uint8_t *server_proof = NULL;
+    size_t sp_len = 0;
+    CHECK(resp_bytes(BLE_F_AUTH_DATA, &server_proof, &sp_len) && sp_len == 16,
+          "PROOF server proof len=%u", (unsigned)sp_len);
+    uint8_t expect[16];
+    compute_server_proof(saved_nonce, expect);
+    if (server_proof != NULL && sp_len == 16) {
+        CHECK(memcmp(server_proof, expect, 16) == 0, "server_proof mismatch");
+    }
+    CHECK(ble_proto_is_authenticated(g_proto), "not authenticated after handshake");
+    return true;
+}
+
+/* ==================================================================== */
+/* 测试：生命周期/入参                                                    */
+/* ==================================================================== */
+
+static void test_lifecycle(void)
+{
+    CHECK(ble_proto_create(NULL) == NULL, "create(NULL) must return NULL");
+    ble_proto_destroy(NULL); /* 必须安全 */
+    ble_proto_on_disconnect(NULL);
+    ble_proto_tick(NULL, 1);
+    CHECK(!ble_proto_is_authenticated(NULL), "NULL proto must not be authenticated");
+
+    /* auth == NULL：所有命令都未认证（fail closed） */
+    ble_proto_ops_t ops = make_ops();
+    ble_proto_t *p = make_proto(NULL, &ops, 0, 0);
+    CHECK(p != NULL, "proto with NULL auth should still create");
+    CHECK(!ble_proto_is_authenticated(p), "NULL auth must not be authenticated");
+
+    /* 直接 on_write 非法入参 */
+    uint8_t small[4] = {1, 2, 3, 4};
+    CHECK(ble_proto_on_write(p, small, sizeof small) == ESP_ERR_INVALID_ARG,
+          "short fragment must be invalid arg");
+    CHECK(ble_proto_on_write(p, NULL, 8) == ESP_ERR_INVALID_ARG,
+          "NULL data must be invalid arg");
+    CHECK(ble_proto_on_write(NULL, small, sizeof small) == ESP_ERR_INVALID_ARG,
+          "NULL proto must be invalid arg");
+
+    /* 无 auth 时 HELLO 回 no_key，而不是崩溃/放行 */
+    reset_rsp();
+    s_emit_count = 0;
+    uint8_t hello[64];
+    frame_encoder_t e;
+    frame_encoder_init(&e, hello, sizeof hello, BLE_OP_AUTH_HELLO);
+    (void)frame_encode_varint(&e, BLE_F_REQ_ID, 9);
+    (void)frame_encode_bytes(&e, 2, kClientNonce, 16);
+    ble_proto_frag_iter_t it;
+    ble_proto_frag_iter_init(&it, hello, frame_encoder_size(&e), 512);
+    uint8_t frag[600];
+    size_t n;
+    while ((n = ble_proto_frag_iter_next(&it, frag, sizeof frag)) > 0) {
+        CHECK(ble_proto_on_write(p, frag, n) == ESP_OK, "hello write failed");
+    }
+    expect_err(BLE_OP_AUTH_HELLO, 9, "no_key");
+    ble_proto_destroy(p);
+}
+
+/* ==================================================================== */
+/* 测试：未认证门控                                                       */
+/* ==================================================================== */
+
+static void test_unauthorized_gate(void)
+{
+    setup_default();
+    static const uint8_t ops[] = {
+        BLE_OP_GET_INFO, BLE_OP_GET_STATUS, BLE_OP_WIFI_SCAN, BLE_OP_WIFI_SET,
+        BLE_OP_GET_LINK_CFG, BLE_OP_SET_LINK_CFG, BLE_OP_CERT_BEGIN,
+        BLE_OP_CERT_DATA, BLE_OP_CERT_COMMIT, BLE_OP_CERT_STATUS, BLE_OP_REBOOT,
+        BLE_OP_FACTORY_RESET, 0x40, 0x41, 0x42, 0x7F,
+    };
+    for (size_t i = 0; i < sizeof ops; i++) {
+        mock_reset();
+        req_begin(ops[i], 100u + (uint32_t)i);
+        /* 故意不带任何业务字段：鉴权门控必须在字段解析之前 */
+        send_req();
+        expect_err(ops[i], 100u + (uint32_t)i, "unauthorized");
+        CHECK(g_mock.total_calls == 0,
+              "op 0x%02x called %d ops while unauthenticated", ops[i],
+              g_mock.total_calls);
+        CHECK(s_emit_calls_at_emit == 0,
+              "op 0x%02x emitted after executing ops", ops[i]);
+    }
+
+    /* 未认证的未知 opcode 也必须回 unauthorized（不泄露命令是否存在） */
+    mock_reset();
+    req_begin(0xEE, 777);
+    send_req();
+    expect_err(0xEE, 777, "unauthorized");
+    CHECK(g_mock.total_calls == 0, "unknown op called ops while unauthenticated");
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：握手与鉴权                                                       */
+/* ==================================================================== */
+
+static void test_handshake(void)
+{
+    setup_default();
+
+    /* 1) 正常握手 */
+    CHECK(do_handshake(), "handshake failed");
+
+    /* 2) 认证后 GET_INFO 可用 */
+    mock_reset();
+    req_begin(BLE_OP_GET_INFO, 10);
+    send_req();
+    expect_ok(BLE_OP_GET_INFO, 10);
+    CHECK(g_mock.info_calls == 1, "info not called");
+
+    /* 3) 断开后必须重新握手 */
+    ble_proto_on_disconnect(g_proto);
+    CHECK(!ble_proto_is_authenticated(g_proto), "disconnect must clear auth");
+    mock_reset();
+    req_begin(BLE_OP_GET_INFO, 11);
+    send_req();
+    expect_err(BLE_OP_GET_INFO, 11, "unauthorized");
+    CHECK(g_mock.info_calls == 0, "info called after disconnect");
+
+    /* 4) 重复 PROOF（nonce 已消费）⇒ auth_required */
+    mock_reset();
+    req_begin(BLE_OP_AUTH_PROOF, 12);
+    uint8_t fake_proof[16] = {0};
+    req_bytes(2, fake_proof, sizeof fake_proof);
+    send_req();
+    expect_err(BLE_OP_AUTH_PROOF, 12, "auth_required");
+
+    /* 5) 错误密钥：HELLO 成功，PROOF 失败 ⇒ auth_failed + 状态关闭 */
+    uint8_t wrong_key[16];
+    memset(wrong_key, 0xAA, sizeof wrong_key);
+    req_begin(BLE_OP_AUTH_HELLO, 13);
+    req_bytes(2, kClientNonce, sizeof kClientNonce);
+    send_req();
+    CHECK(resp_is_ok(BLE_OP_AUTH_HELLO, 13), "HELLO should succeed");
+    const uint8_t *sn = NULL;
+    size_t sn_len = 0;
+    CHECK(resp_bytes(BLE_F_AUTH_DATA, &sn, &sn_len) && sn_len == 16, "bad nonce len");
+    uint8_t bad_proof[16];
+    {
+        uint8_t msg[128];
+        size_t pos = 0;
+        const char *tag = BLE_AUTH_DOMAIN_TAG;
+        memcpy(&msg[pos], tag, strlen(tag));
+        pos += strlen(tag);
+        memcpy(&msg[pos], kNodeId, strlen(kNodeId));
+        pos += strlen(kNodeId);
+        memcpy(&msg[pos], kClientNonce, 16);
+        pos += 16;
+        if (sn != NULL) {
+            memcpy(&msg[pos], sn, 16);
+        }
+        pos += 16;
+        uint8_t mac[32];
+        tests_hmac_sha256(wrong_key, sizeof wrong_key, msg, pos, mac);
+        memcpy(bad_proof, mac, 16);
+    }
+    req_begin(BLE_OP_AUTH_PROOF, 14);
+    req_bytes(2, bad_proof, sizeof bad_proof);
+    send_req();
+    expect_err(BLE_OP_AUTH_PROOF, 14, "auth_failed");
+    CHECK(!ble_proto_is_authenticated(g_proto), "wrong key must not authenticate");
+
+    /* 失败后同一 nonce 不可再用（必须重新 HELLO） */
+    req_begin(BLE_OP_AUTH_PROOF, 15);
+    req_bytes(2, bad_proof, sizeof bad_proof);
+    send_req();
+    expect_err(BLE_OP_AUTH_PROOF, 15, "auth_required");
+
+    /* 6) HELLO 参数非法：nonce 长度 != 16 */
+    req_begin(BLE_OP_AUTH_HELLO, 16);
+    req_bytes(2, kClientNonce, 15);
+    send_req();
+    expect_err(BLE_OP_AUTH_HELLO, 16, "invalid_param");
+
+    /* 7) 设备无密钥 ⇒ HELLO 回 no_key */
+    g_has_key = false;
+    req_begin(BLE_OP_AUTH_HELLO, 17);
+    req_bytes(2, kClientNonce, sizeof kClientNonce);
+    send_req();
+    expect_err(BLE_OP_AUTH_HELLO, 17, "no_key");
+    CHECK(!ble_proto_is_authenticated(g_proto), "no-key device must not authenticate");
+    g_has_key = true;
+
+    /* 8) 成功握手后，重复 PROOF（nonce 已消费）⇒ auth_required */
+    CHECK(do_handshake(), "re-handshake failed");
+    req_begin(BLE_OP_AUTH_PROOF, 18);
+    req_bytes(2, bad_proof, sizeof bad_proof);
+    send_req();
+    expect_err(BLE_OP_AUTH_PROOF, 18, "auth_required");
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：握手/重组超时                                                    */
+/* ==================================================================== */
+
+static void test_timeouts(void)
+{
+    setup_default();
+
+    /* 握手超时：HELLO 后超过 30s 再 PROOF */
+    req_begin(BLE_OP_AUTH_HELLO, 20);
+    req_bytes(2, kClientNonce, sizeof kClientNonce);
+    send_req();
+    CHECK(resp_is_ok(BLE_OP_AUTH_HELLO, 20), "HELLO should succeed");
+    const uint8_t *sn = NULL;
+    size_t sn_len = 0;
+    CHECK(resp_bytes(BLE_F_AUTH_DATA, &sn, &sn_len) && sn_len == 16, "bad nonce");
+    uint8_t saved[16];
+    if (sn != NULL) {
+        memcpy(saved, sn, 16);
+    }
+    uint8_t proof[16];
+    compute_client_proof(saved, proof);
+
+    g_now += BLE_PROTO_DEFAULT_AUTH_TIMEOUT_MS + 1u;
+    req_begin(BLE_OP_AUTH_PROOF, 21);
+    req_bytes(2, proof, sizeof proof);
+    send_req();
+    /* ble_mgr 在 on_write 前先 tick：过期握手已被 tick 清掉，因此回 auth_required
+     * （App 必须重新 HELLO；协议层同样拒绝过期的 PROOF）。 */
+    expect_err(BLE_OP_AUTH_PROOF, 21, "auth_required");
+    CHECK(!ble_proto_is_authenticated(g_proto), "timed-out handshake must not auth");
+
+    /* tick 也会清掉过期握手：再 PROOF 得到 auth_required */
+    req_begin(BLE_OP_AUTH_HELLO, 22);
+    req_bytes(2, kClientNonce, sizeof kClientNonce);
+    send_req();
+    CHECK(resp_is_ok(BLE_OP_AUTH_HELLO, 22), "HELLO should succeed");
+    g_now += BLE_PROTO_DEFAULT_AUTH_TIMEOUT_MS + 1u;
+    ble_proto_tick(g_proto, g_now);
+    req_begin(BLE_OP_AUTH_PROOF, 23);
+    req_bytes(2, proof, sizeof proof);
+    send_req();
+    expect_err(BLE_OP_AUTH_PROOF, 23, "auth_required");
+
+    /* 分片重组超时：第一片后超过 15s，第二片被判 frag（用带填充的长帧强制分片） */
+    req_begin(BLE_OP_GET_INFO, 24);
+    {
+        uint8_t pad[20];
+        memset(pad, 0x5A, sizeof pad);
+        req_bytes(15, pad, sizeof pad);
+    }
+    size_t len = req_len();
+    uint8_t frame_copy[64];
+    memcpy(frame_copy, s_req, len);
+    ble_proto_frag_iter_t it;
+    ble_proto_frag_iter_init(&it, frame_copy, len, 20);
+    uint8_t frag[600];
+    size_t n1 = ble_proto_frag_iter_next(&it, frag, sizeof frag);
+    CHECK(n1 > 0, "first frag");
+    reset_rsp();
+    ble_proto_tick(g_proto, g_now);
+    CHECK(ble_proto_on_write(g_proto, frag, n1) == ESP_OK, "first frag write");
+    /* 中途不应有响应 */
+    CHECK(s_emit_count == 0, "partial frame must not emit");
+
+    g_now += BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS + 1u;
+    size_t n2 = ble_proto_frag_iter_next(&it, frag, sizeof frag);
+    CHECK(n2 > 0, "second frag");
+    ble_proto_tick(g_proto, g_now); /* 超时 ⇒ rx_reset */
+    reset_rsp();
+    CHECK(ble_proto_on_write(g_proto, frag, n2) == ESP_OK, "second frag write");
+    expect_err(BLE_OP_GET_INFO, 0, "frag");
+    CHECK(g_mock.info_calls == 0, "timed-out frame must not dispatch");
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：分片协议错误                                                     */
+/* ==================================================================== */
+
+static void send_one_frag(uint8_t *frag, size_t len)
+{
+    reset_rsp();
+    ble_proto_tick(g_proto, g_now);
+    CHECK(ble_proto_on_write(g_proto, frag, len) == ESP_OK, "on_write err");
+}
+
+static void test_fragment_errors(void)
+{
+    setup_default();
+
+    uint8_t frag[600];
+    /* 1) 版本错误 */
+    uint8_t bad_ver[16] = {0};
+    bad_ver[0] = 9; bad_ver[1] = BLE_OP_GET_INFO; bad_ver[2] = 3; bad_ver[7] = 10;
+    send_one_frag(bad_ver, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "bad_ver");
+
+    /* 2) total = 0 */
+    uint8_t zero_total[16] = {0};
+    zero_total[0] = BLE_PROTO_FRAG_VER; zero_total[1] = BLE_OP_GET_INFO;
+    zero_total[2] = BLE_PROTO_FRAG_FLAG_FIRST | BLE_PROTO_FRAG_FLAG_LAST;
+    send_one_frag(zero_total, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "msg_too_large");
+
+    /* 3) total > MAX_MSG */
+    uint8_t huge[16] = {0};
+    huge[0] = BLE_PROTO_FRAG_VER; huge[1] = BLE_OP_GET_INFO;
+    huge[2] = BLE_PROTO_FRAG_FLAG_FIRST | BLE_PROTO_FRAG_FLAG_LAST;
+    huge[6] = 0x01; huge[7] = 0x10; /* 0x1001 = 4097 */
+    send_one_frag(huge, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "msg_too_large");
+
+    /* 4) offset + chunk > total */
+    uint8_t bad_off[16] = {0};
+    bad_off[0] = BLE_PROTO_FRAG_VER; bad_off[1] = BLE_OP_GET_INFO;
+    bad_off[2] = BLE_PROTO_FRAG_FLAG_FIRST;
+    bad_off[6] = 4; /* total=4，chunk=8 */
+    send_one_frag(bad_off, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "bad_offset");
+
+    /* 5) FIRST 但 offset != 0 */
+    uint8_t first_off[16] = {0};
+    first_off[0] = BLE_PROTO_FRAG_VER; first_off[1] = BLE_OP_GET_INFO;
+    first_off[2] = BLE_PROTO_FRAG_FLAG_FIRST;
+    first_off[4] = 2; /* offset=2 */
+    first_off[6] = 10;
+    send_one_frag(first_off, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "bad_offset");
+
+    /* 6) 非 FIRST 且无活动重组 */
+    uint8_t nonfirst[16] = {0};
+    nonfirst[0] = BLE_PROTO_FRAG_VER; nonfirst[1] = BLE_OP_GET_INFO;
+    nonfirst[2] = BLE_PROTO_FRAG_FLAG_LAST;
+    nonfirst[6] = 8;
+    send_one_frag(nonfirst, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "frag");
+
+    /* 7) 乱序 seq（带填充字段强制 >12 B 分片） */
+    req_begin(BLE_OP_GET_INFO, 30);
+    {
+        uint8_t pad[20];
+        memset(pad, 0x5A, sizeof pad);
+        req_bytes(15, pad, sizeof pad);
+    }
+    size_t len = req_len();
+    uint8_t frame_copy[64];
+    memcpy(frame_copy, s_req, len);
+    ble_proto_frag_iter_t it;
+    ble_proto_frag_iter_init(&it, frame_copy, len, 20);
+    size_t n1 = ble_proto_frag_iter_next(&it, frag, sizeof frag);
+    send_one_frag(frag, n1);
+    CHECK(s_emit_count == 0, "partial first must not emit");
+    size_t n2 = ble_proto_frag_iter_next(&it, frag, sizeof frag);
+    frag[3] = 5; /* 篡改 seq：期望 1 */
+    send_one_frag(frag, n2);
+    expect_err(BLE_OP_GET_INFO, 0, "frag");
+
+    /* 8) LAST 但长度不足 total */
+    uint8_t short_last[16] = {0};
+    short_last[0] = BLE_PROTO_FRAG_VER; short_last[1] = BLE_OP_GET_INFO;
+    short_last[2] = BLE_PROTO_FRAG_FLAG_FIRST | BLE_PROTO_FRAG_FLAG_LAST;
+    short_last[6] = 20; /* total=20，实际 chunk=8 */
+    send_one_frag(short_last, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "short_msg");
+
+    /* 9) 重组后首字节与分片头 opcode 不一致 */
+    uint8_t mismatch[16] = {0};
+    mismatch[0] = BLE_PROTO_FRAG_VER; mismatch[1] = BLE_OP_GET_INFO;
+    mismatch[2] = BLE_PROTO_FRAG_FLAG_FIRST | BLE_PROTO_FRAG_FLAG_LAST;
+    mismatch[6] = 8; /* total=8，数据区 8 字节 */
+    mismatch[8] = 0x77; /* frame 首字节不是 GET_INFO */
+    send_one_frag(mismatch, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "opcode_mismatch");
+
+    /* 10) 已收满但没有 LAST ⇒ frag */
+    uint8_t no_last[16] = {0};
+    no_last[0] = BLE_PROTO_FRAG_VER; no_last[1] = BLE_OP_GET_INFO;
+    no_last[2] = BLE_PROTO_FRAG_FLAG_FIRST;
+    no_last[6] = 8;
+    send_one_frag(no_last, 16);
+    expect_err(BLE_OP_GET_INFO, 0, "frag");
+
+    /* 11) 新 FIRST 丢弃未完成的半条：先发 A 的半片，再完整发 B 应成功 */
+    {
+        /* A：一个长消息（GET_INFO 带填充字段），只发第一片 */
+        uint8_t a[80];
+        frame_encoder_t e;
+        frame_encoder_init(&e, a, sizeof a, BLE_OP_GET_INFO);
+        (void)frame_encode_varint(&e, BLE_F_REQ_ID, 31);
+        uint8_t pad[40];
+        memset(pad, 0x5A, sizeof pad);
+        (void)frame_encode_bytes(&e, 15, pad, sizeof pad);
+        size_t alen = frame_encoder_size(&e);
+        ble_proto_frag_iter_t ita;
+        ble_proto_frag_iter_init(&ita, a, alen, 20);
+        size_t na = ble_proto_frag_iter_next(&ita, frag, sizeof frag);
+        send_one_frag(frag, na);
+        CHECK(s_emit_count == 0, "partial A must not emit");
+    }
+    /* B：完整 GET_INFO（未认证，但这里已经通过握手？没有 —— 先握手再测） */
+    teardown_default();
+
+    /* 重新 setup 并握手后，验证"新 FIRST 丢弃半条"不会破坏后续消息 */
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+    mock_reset();
+    {
+        uint8_t a[80];
+        frame_encoder_t e;
+        frame_encoder_init(&e, a, sizeof a, BLE_OP_GET_INFO);
+        (void)frame_encode_varint(&e, BLE_F_REQ_ID, 32);
+        uint8_t pad[40];
+        memset(pad, 0x5A, sizeof pad);
+        (void)frame_encode_bytes(&e, 15, pad, sizeof pad);
+        size_t alen = frame_encoder_size(&e);
+        ble_proto_frag_iter_t ita;
+        ble_proto_frag_iter_init(&ita, a, alen, 20);
+        size_t na = ble_proto_frag_iter_next(&ita, frag, sizeof frag);
+        send_one_frag(frag, na);
+        CHECK(s_emit_count == 0, "partial A must not emit");
+    }
+    req_begin(BLE_OP_GET_INFO, 33);
+    send_req_frag(20);
+    expect_ok(BLE_OP_GET_INFO, 33);
+    CHECK(g_mock.info_calls == 1, "new FIRST should discard old partial and dispatch B");
+
+    /* 12) 缺少 request_id：回 missing_request_id（req_id=0） */
+    {
+        uint8_t f[16];
+        frame_encoder_t e;
+        frame_encoder_init(&e, f, sizeof f, BLE_OP_GET_INFO);
+        /* 不写 field 1 */
+        (void)frame_encode_varint(&e, 10, 1);
+        size_t flen = frame_encoder_size(&e);
+        ble_proto_frag_iter_t itf;
+        ble_proto_frag_iter_init(&itf, f, flen, 20);
+        size_t nf = ble_proto_frag_iter_next(&itf, frag, sizeof frag);
+        send_one_frag(frag, nf);
+        expect_err(BLE_OP_GET_INFO, 0, "missing_request_id");
+    }
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：命令分发（已认证）                                               */
+/* ==================================================================== */
+
+static void test_get_info_status(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    /* GET_INFO */
+    mock_reset();
+    req_begin(BLE_OP_GET_INFO, 40);
+    send_req();
+    expect_ok(BLE_OP_GET_INFO, 40);
+    CHECK(g_mock.info_calls == 1, "info calls");
+    {
+        const uint8_t *p = NULL;
+        size_t n = 0;
+        CHECK(resp_bytes(10, &p, &n) && n == 9 && memcmp(p, "NODE-INFO", 9) == 0,
+              "node_id field");
+        CHECK(resp_bytes(11, &p, &n) && n == 7 && memcmp(p, "S3P-N16", 7) == 0,
+              "hw_model field");
+        CHECK(resp_bytes(12, &p, &n) && n == 5 && memcmp(p, "9.9.9", 5) == 0,
+              "fw_version field");
+        uint32_t v = 0;
+        CHECK(resp_varint(13, &v) && v == 12345, "uptime field=%u", (unsigned)v);
+        CHECK(resp_varint(14, &v) && v == 2, "wifi_state field=%u", (unsigned)v);
+        CHECK(resp_varint(15, &v) && v == 1, "link_state field=%u", (unsigned)v);
+        CHECK(resp_varint(16, &v) && v == 1, "cert_active_slot field=%u", (unsigned)v);
+        CHECK(resp_varint(17, &v) && v == 7, "cert_epoch field=%u", (unsigned)v);
+        CHECK(resp_varint(18, &v) && v == 42, "nvs_free field=%u", (unsigned)v);
+    }
+
+    /* GET_STATUS */
+    mock_reset();
+    req_begin(BLE_OP_GET_STATUS, 41);
+    send_req();
+    expect_ok(BLE_OP_GET_STATUS, 41);
+    CHECK(g_mock.status_calls == 1, "status calls");
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(10, &v) && v == 1000, "free_heap");
+        CHECK(resp_varint(11, &v) && v == 500, "min_heap");
+        CHECK(resp_varint(12, &v) && v == 3, "last_error");
+        CHECK(resp_varint(13, &v) && (int32_t)v == -55, "rssi=%d", (int)(int32_t)v);
+        CHECK(resp_varint(14, &v) && v == 1, "link_connected");
+    }
+
+    /* ops 错误映射 */
+    g_mock.info_err = ESP_ERR_INVALID_STATE;
+    req_begin(BLE_OP_GET_INFO, 42);
+    send_req();
+    expect_err(BLE_OP_GET_INFO, 42, "invalid_state");
+    g_mock.info_err = ESP_OK;
+
+    /* ops 未接线（NULL）⇒ unsupported */
+    {
+        ble_proto_ops_t ops = make_ops();
+        ops.info_get = NULL;
+        ble_proto_t *p = make_proto(g_auth, &ops, 0, 0);
+        /* 用同一个 g_auth 的当前状态（已认证）—— 重新握手更干净 */
+        ble_proto_destroy(p);
+        /* 直接用当前 proto 的 ops 无法置空；改测：未认证时已覆盖。这里用新实例握手。 */
+        ble_auth_t *a2 = make_auth(kNodeId);
+        p = make_proto(a2, &ops, 0, 0);
+        CHECK(p != NULL, "proto create");
+        /* 临时切到 p 握手：复用 g_proto 的发送/解析辅助 */
+        ble_proto_t *saved = g_proto;
+        g_proto = p;
+        mock_reset();
+        /* 重新执行握手（g_auth 换成 a2 后 p 用 a2） */
+        CHECK(do_handshake(), "handshake for NULL ops");
+        req_begin(BLE_OP_GET_INFO, 43);
+        send_req();
+        expect_err(BLE_OP_GET_INFO, 43, "unsupported");
+        g_proto = saved;
+        ble_proto_destroy(p);
+        ble_auth_simple_destroy(a2);
+    }
+
+    teardown_default();
+}
+
+static void test_wifi_commands(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    /* WIFI_SCAN */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SCAN, 50);
+    send_req();
+    expect_ok(BLE_OP_WIFI_SCAN, 50);
+    CHECK(g_mock.scan_calls == 1, "scan calls");
+    {
+        uint32_t count = 0;
+        CHECK(resp_varint(10, &count) && count == 2, "scan count=%u", (unsigned)count);
+        const uint8_t *sub = NULL;
+        size_t sub_len = 0;
+        CHECK(resp_bytes(11, &sub, &sub_len) && sub != NULL, "first AP missing");
+        frame_decoder_t dec;
+        CHECK(frame_decoder_init_sub(&dec, sub, sub_len) == FRAME_OK, "sub init");
+        frame_field_t f;
+        bool got_ssid = false, got_rssi = false, got_auth = false;
+        while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+            if (f.field_num == 1 && f.wire_type == WIRE_LENGTH_DELIMITED) {
+                CHECK(f.value.bytes.len == 3 && memcmp(f.value.bytes.ptr, "AP0", 3) == 0,
+                      "AP ssid");
+                got_ssid = true;
+            } else if (f.field_num == 2 && f.wire_type == WIRE_VARINT) {
+                CHECK((int32_t)f.value.varint == -40, "AP rssi=%d",
+                      (int)(int32_t)f.value.varint);
+                got_rssi = true;
+            } else if (f.field_num == 3 && f.wire_type == WIRE_VARINT) {
+                CHECK(f.value.varint == 1, "AP authmode");
+                got_auth = true;
+            }
+        }
+        CHECK(got_ssid && got_rssi && got_auth, "AP sub-message fields missing");
+    }
+
+    /* WIFI_SET 正常 */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SET, 51);
+    req_string(2, "MyWiFi");
+    req_string(3, "secret123");
+    send_req();
+    expect_ok(BLE_OP_WIFI_SET, 51);
+    CHECK(g_mock.wifi_set_calls == 1, "wifi_set calls");
+    CHECK(strcmp(g_mock.last_ssid, "MyWiFi") == 0, "ssid=%s", g_mock.last_ssid);
+    CHECK(strcmp(g_mock.last_password, "secret123") == 0, "password=%s",
+          g_mock.last_password);
+
+    /* WIFI_SET 开放网络（空密码）允许 */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SET, 52);
+    req_string(2, "OpenWiFi");
+    req_string(3, "");
+    send_req();
+    expect_ok(BLE_OP_WIFI_SET, 52);
+    CHECK(strcmp(g_mock.last_password, "") == 0, "empty password");
+
+    /* WIFI_SET ssid 空 ⇒ invalid_param，ops 不调用 */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SET, 53);
+    req_string(2, "");
+    req_string(3, "x");
+    send_req();
+    expect_err(BLE_OP_WIFI_SET, 53, "invalid_param");
+    CHECK(g_mock.wifi_set_calls == 0, "wifi_set called on invalid ssid");
+
+    /* WIFI_SET 缺 password 字段 ⇒ invalid_param */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SET, 54);
+    req_string(2, "ssid");
+    send_req();
+    expect_err(BLE_OP_WIFI_SET, 54, "invalid_param");
+    CHECK(g_mock.wifi_set_calls == 0, "wifi_set called without password field");
+
+    /* WIFI_SET ssid 超长（33 字节）⇒ invalid_param */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SET, 55);
+    req_string(2, "012345678901234567890123456789012");
+    req_string(3, "x");
+    send_req();
+    expect_err(BLE_OP_WIFI_SET, 55, "invalid_param");
+    CHECK(g_mock.wifi_set_calls == 0, "wifi_set called with 33-byte ssid");
+
+    /* WIFI_SET ops 失败映射 */
+    g_mock.wifi_err = ESP_ERR_INVALID_ARG;
+    req_begin(BLE_OP_WIFI_SET, 56);
+    req_string(2, "ssid");
+    req_string(3, "pw");
+    send_req();
+    expect_err(BLE_OP_WIFI_SET, 56, "invalid_param");
+    g_mock.wifi_err = ESP_OK;
+
+    teardown_default();
+}
+
+static void test_link_cfg_commands(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    /* GET_LINK_CFG */
+    mock_reset();
+    req_begin(BLE_OP_GET_LINK_CFG, 60);
+    send_req();
+    expect_ok(BLE_OP_GET_LINK_CFG, 60);
+    {
+        const uint8_t *host = NULL;
+        size_t host_len = 0;
+        uint32_t port = 0, source = 0;
+        CHECK(resp_bytes(10, &host, &host_len) && host_len == 21 &&
+                  memcmp(host, "collector.example.com", 21) == 0,
+              "host field len=%u", (unsigned)host_len);
+        CHECK(resp_varint(11, &port) && port == 8443, "port=%u", (unsigned)port);
+        CHECK(resp_varint(12, &source) && source == 1, "source=%u", (unsigned)source);
+    }
+
+    /* SET_LINK_CFG 正常 */
+    mock_reset();
+    g_mock.applied = true;
+    req_begin(BLE_OP_SET_LINK_CFG, 61);
+    req_string(2, "192.168.1.10");
+    req_varint(3, 9443);
+    send_req();
+    expect_ok(BLE_OP_SET_LINK_CFG, 61);
+    CHECK(g_mock.link_set_calls == 1, "link_set calls");
+    CHECK(strcmp(g_mock.last_host, "192.168.1.10") == 0, "host=%s", g_mock.last_host);
+    CHECK(g_mock.last_port == 9443, "port=%u", g_mock.last_port);
+    {
+        uint32_t applied = 0;
+        CHECK(resp_varint(4, &applied) && applied == 1, "applied field=%u",
+              (unsigned)applied);
+    }
+
+    /* applied=false（保存成功但重连未成功）仍 OK + applied=0 */
+    mock_reset();
+    g_mock.applied = false;
+    req_begin(BLE_OP_SET_LINK_CFG, 62);
+    req_string(2, "example.org");
+    req_varint(3, 443);
+    send_req();
+    expect_ok(BLE_OP_SET_LINK_CFG, 62);
+    {
+        uint32_t applied = 99;
+        CHECK(resp_varint(4, &applied) && applied == 0, "applied=%u", (unsigned)applied);
+    }
+
+    /* 非法 host / port ⇒ invalid_param 且 ops 不调用 */
+    static const struct {
+        const char *host;
+        uint32_t port;
+    } bad[] = {
+        {"", 8443},
+        {"bad host", 8443},
+        {"host_with_underscore", 8443},
+        {"-leading", 8443},
+        {"trailing-", 8443},
+        {".leading", 8443},
+        {"trailing.", 8443},
+        {"a.b.c", 0},
+        {"a.b.c", 65536},
+        {"0123456789012345678901234567890123456789012345678901234567890123", 8443},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        mock_reset();
+        req_begin(BLE_OP_SET_LINK_CFG, 70u + (uint32_t)i);
+        req_string(2, bad[i].host);
+        req_varint(3, bad[i].port);
+        send_req();
+        expect_err(BLE_OP_SET_LINK_CFG, 70u + (uint32_t)i, "invalid_param");
+        CHECK(g_mock.link_set_calls == 0, "link_set called for bad host/port #%u",
+              (unsigned)i);
+    }
+
+    /* ops 返回错误 */
+    mock_reset();
+    g_mock.link_set_err = ESP_ERR_INVALID_STATE;
+    req_begin(BLE_OP_SET_LINK_CFG, 80);
+    req_string(2, "good.example.com");
+    req_varint(3, 8443);
+    send_req();
+    expect_err(BLE_OP_SET_LINK_CFG, 80, "invalid_state");
+    g_mock.link_set_err = ESP_OK;
+
+    teardown_default();
+}
+
+static void test_cert_commands(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    static const char *kShaHex =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /* CERT_BEGIN 正常（带 slot hint） */
+    mock_reset();
+    req_begin(BLE_OP_CERT_BEGIN, 90);
+    req_varint(2, 4096);
+    req_string(3, kShaHex);
+    req_varint(4, 1);
+    send_req();
+    expect_ok(BLE_OP_CERT_BEGIN, 90);
+    CHECK(g_mock.cert_begin_calls == 1, "cert_begin calls");
+    CHECK(g_mock.cert_total == 4096, "total_len=%u", (unsigned)g_mock.cert_total);
+    CHECK(g_mock.cert_slot_hint == 1, "slot_hint=%u", g_mock.cert_slot_hint);
+    {
+        uint8_t expect_sha[32];
+        CHECK(tests_from_hex(kShaHex, expect_sha, 32) == 0, "test vector decode");
+        CHECK(memcmp(g_mock.cert_sha, expect_sha, 32) == 0, "sha256 parse mismatch");
+    }
+
+    /* CERT_BEGIN 缺省 slot hint ⇒ 0xFF */
+    mock_reset();
+    req_begin(BLE_OP_CERT_BEGIN, 91);
+    req_varint(2, 128);
+    req_string(3, kShaHex);
+    send_req();
+    expect_ok(BLE_OP_CERT_BEGIN, 91);
+    CHECK(g_mock.cert_slot_hint == 0xFF, "default slot_hint=%u", g_mock.cert_slot_hint);
+
+    /* CERT_BEGIN 非法参数 */
+    mock_reset();
+    req_begin(BLE_OP_CERT_BEGIN, 92);
+    req_varint(2, 0);
+    req_string(3, kShaHex);
+    send_req();
+    expect_err(BLE_OP_CERT_BEGIN, 92, "invalid_param");
+    CHECK(g_mock.cert_begin_calls == 0, "cert_begin called with total=0");
+
+    mock_reset();
+    req_begin(BLE_OP_CERT_BEGIN, 93);
+    req_varint(2, BLE_PROTO_MAX_CERT_LEN + 1u);
+    req_string(3, kShaHex);
+    send_req();
+    expect_err(BLE_OP_CERT_BEGIN, 93, "invalid_param");
+    CHECK(g_mock.cert_begin_calls == 0, "cert_begin called with too-large total");
+
+    mock_reset();
+    req_begin(BLE_OP_CERT_BEGIN, 94);
+    req_varint(2, 100);
+    req_string(3, "zzzz");
+    send_req();
+    expect_err(BLE_OP_CERT_BEGIN, 94, "invalid_param");
+    CHECK(g_mock.cert_begin_calls == 0, "cert_begin called with bad sha");
+
+    /* CERT_DATA 正常（含二进制数据） */
+    mock_reset();
+    uint8_t chunk[64];
+    for (size_t i = 0; i < sizeof chunk; i++) {
+        chunk[i] = (uint8_t)(i ^ 0xA5);
+    }
+    req_begin(BLE_OP_CERT_DATA, 100);
+    req_varint(2, 64);
+    req_bytes(3, chunk, sizeof chunk);
+    send_req();
+    expect_ok(BLE_OP_CERT_DATA, 100);
+    CHECK(g_mock.cert_write_calls == 1, "cert_write calls");
+    CHECK(g_mock.cert_offset == 64, "offset=%u", (unsigned)g_mock.cert_offset);
+    CHECK(g_mock.cert_data_len == sizeof chunk, "len=%u", (unsigned)g_mock.cert_data_len);
+    CHECK(memcmp(g_mock.cert_data, chunk, sizeof chunk) == 0, "cert data mismatch");
+
+    /* CERT_DATA 非法参数 */
+    mock_reset();
+    req_begin(BLE_OP_CERT_DATA, 101);
+    req_varint(2, 0);
+    /* 缺 data 字段 */
+    send_req();
+    expect_err(BLE_OP_CERT_DATA, 101, "invalid_param");
+    CHECK(g_mock.cert_write_calls == 0, "cert_write called without data");
+
+    mock_reset();
+    req_begin(BLE_OP_CERT_DATA, 102);
+    req_varint(2, BLE_PROTO_MAX_CERT_LEN);
+    req_bytes(3, chunk, 1);
+    send_req();
+    expect_err(BLE_OP_CERT_DATA, 102, "invalid_param");
+    CHECK(g_mock.cert_write_calls == 0, "cert_write called with offset >= max");
+
+    /* offset + len 越界 */
+    mock_reset();
+    req_begin(BLE_OP_CERT_DATA, 103);
+    req_varint(2, BLE_PROTO_MAX_CERT_LEN - 4u);
+    req_bytes(3, chunk, 8);
+    send_req();
+    expect_err(BLE_OP_CERT_DATA, 103, "invalid_param");
+    CHECK(g_mock.cert_write_calls == 0, "cert_write called with overflow range");
+
+    /* data > 512 */
+    mock_reset();
+    uint8_t big[BLE_PROTO_MAX_CERT_CHUNK + 1u];
+    memset(big, 0x11, sizeof big);
+    req_begin(BLE_OP_CERT_DATA, 104);
+    req_varint(2, 0);
+    req_bytes(3, big, sizeof big);
+    send_req_frag(247);
+    expect_err(BLE_OP_CERT_DATA, 104, "invalid_param");
+    CHECK(g_mock.cert_write_calls == 0, "cert_write called with >512 chunk");
+
+    /* CERT_COMMIT */
+    mock_reset();
+    req_begin(BLE_OP_CERT_COMMIT, 110);
+    send_req();
+    expect_ok(BLE_OP_CERT_COMMIT, 110);
+    CHECK(g_mock.cert_commit_calls == 1, "cert_commit calls");
+    {
+        uint32_t slot = 99, epoch = 0;
+        CHECK(resp_varint(4, &slot) && slot == 1, "active_slot=%u", (unsigned)slot);
+        CHECK(resp_varint(5, &epoch) && epoch == 8, "epoch=%u", (unsigned)epoch);
+    }
+
+    /* CERT_COMMIT 失败 */
+    mock_reset();
+    g_mock.cert_commit_err = ESP_ERR_INVALID_CRC;
+    req_begin(BLE_OP_CERT_COMMIT, 111);
+    send_req();
+    expect_err(BLE_OP_CERT_COMMIT, 111, "error"); /* 未映射错误码 => error */
+    g_mock.cert_commit_err = ESP_OK;
+
+    /* CERT_STATUS */
+    mock_reset();
+    req_begin(BLE_OP_CERT_STATUS, 120);
+    send_req();
+    expect_ok(BLE_OP_CERT_STATUS, 120);
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(10, &v) && v == 1, "slot_a_state");
+        CHECK(resp_varint(11, &v) && v == 2, "slot_b_state");
+        CHECK(resp_varint(12, &v) && v == 0, "active_slot");
+        CHECK(resp_varint(13, &v) && v == 7, "epoch");
+        CHECK(resp_varint(14, &v) && v == 0, "legacy_nvs");
+    }
+
+    /* CERT_BEGIN/DATA/COMMIT/STATUS 未认证同样拒绝（已由 gate 测试覆盖），
+     * 这里补一条：ops 返回 unsupported 时的错误映射 */
+    mock_reset();
+    g_mock.cert_status_err = ESP_ERR_NOT_SUPPORTED;
+    req_begin(BLE_OP_CERT_STATUS, 121);
+    send_req();
+    expect_err(BLE_OP_CERT_STATUS, 121, "unsupported");
+    g_mock.cert_status_err = ESP_OK;
+
+    teardown_default();
+}
+
+static void test_reboot_factory(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    /* REBOOT：必须先回响应再调用 reboot 回调 */
+    mock_reset();
+    req_begin(BLE_OP_REBOOT, 130);
+    send_req();
+    expect_ok(BLE_OP_REBOOT, 130);
+    CHECK(g_mock.reboot_calls == 1, "reboot calls");
+    CHECK(g_mock.emit_count_at_reboot == 1,
+          "reboot must run AFTER response emit (emit count=%d)",
+          g_mock.emit_count_at_reboot);
+    CHECK(g_mock.reboot_should_restart, "reboot flag");
+
+    /* FACTORY_RESET：缺 confirm ⇒ confirm_required，ops 不调用 */
+    mock_reset();
+    req_begin(BLE_OP_FACTORY_RESET, 131);
+    send_req();
+    expect_err(BLE_OP_FACTORY_RESET, 131, "confirm_required");
+    CHECK(g_mock.factory_calls == 0, "factory called without confirm");
+
+    /* confirm=0 ⇒ confirm_required */
+    mock_reset();
+    req_begin(BLE_OP_FACTORY_RESET, 132);
+    req_varint(2, 0);
+    send_req();
+    expect_err(BLE_OP_FACTORY_RESET, 132, "confirm_required");
+    CHECK(g_mock.factory_calls == 0, "factory called with confirm=0");
+
+    /* confirm=1 ⇒ 调用 factory_reset */
+    mock_reset();
+    req_begin(BLE_OP_FACTORY_RESET, 133);
+    req_varint(2, 1);
+    send_req();
+    expect_ok(BLE_OP_FACTORY_RESET, 133);
+    CHECK(g_mock.factory_calls == 1, "factory calls");
+
+    /* factory_reset 失败映射 */
+    mock_reset();
+    g_mock.factory_err = ESP_ERR_INVALID_STATE;
+    req_begin(BLE_OP_FACTORY_RESET, 134);
+    req_varint(2, 1);
+    send_req();
+    expect_err(BLE_OP_FACTORY_RESET, 134, "invalid_state");
+    g_mock.factory_err = ESP_OK;
+
+    /* 未实现命令（OTA 0x40~0x42）⇒ unsupported，不调用任何 ops */
+    static const uint8_t ota_ops[] = {0x40, 0x41, 0x42};
+    for (size_t i = 0; i < sizeof ota_ops; i++) {
+        mock_reset();
+        req_begin(ota_ops[i], 140u + (uint32_t)i);
+        send_req();
+        expect_err(ota_ops[i], 140u + (uint32_t)i, "unsupported");
+        CHECK(g_mock.total_calls == 0, "OTA op called ops");
+    }
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：20 B MTU 下的长命令（CERT_DATA 分片重组）                        */
+/* ==================================================================== */
+
+static void test_small_mtu_reassembly(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    /* 300 B 的 CERT_DATA：att_payload=20 ⇒ 每片数据 12 B ⇒ 26 片 */
+    uint8_t data[300];
+    for (size_t i = 0; i < sizeof data; i++) {
+        data[i] = (uint8_t)(i * 7u + 3u);
+    }
+    mock_reset();
+    req_begin(BLE_OP_CERT_DATA, 150);
+    req_varint(2, 1024);
+    req_bytes(3, data, sizeof data);
+    CHECK(req_len() > 300, "request should be >300 B");
+    send_req_frag(20);
+    expect_ok(BLE_OP_CERT_DATA, 150);
+    CHECK(g_mock.cert_write_calls == 1, "cert_write calls");
+    CHECK(g_mock.cert_offset == 1024, "offset");
+    CHECK(g_mock.cert_data_len == sizeof data, "len=%u", (unsigned)g_mock.cert_data_len);
+    CHECK(memcmp(g_mock.cert_data, data, sizeof data) == 0, "reassembled data mismatch");
+
+    /* 同样的请求用 247 MTU（单片数据 239 B）也能重组 */
+    mock_reset();
+    req_begin(BLE_OP_CERT_DATA, 151);
+    req_varint(2, 2048);
+    req_bytes(3, data, sizeof data);
+    send_req_frag(247);
+    expect_ok(BLE_OP_CERT_DATA, 151);
+    CHECK(g_mock.cert_data_len == sizeof data, "247 MTU len");
+    CHECK(memcmp(g_mock.cert_data, data, sizeof data) == 0, "247 MTU data mismatch");
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：响应分片工具                                                     */
+/* ==================================================================== */
+
+static void test_frag_iter(void)
+{
+    uint8_t frame[64];
+    for (size_t i = 0; i < sizeof frame; i++) {
+        frame[i] = (uint8_t)i;
+    }
+    ble_proto_frag_iter_t it;
+    uint8_t out[64];
+
+    /* 20 B 请求/响应帧，att_payload=20 ⇒ 数据区 12 B：2 片（12 + 8） */
+    ble_proto_frag_iter_init(&it, frame, 20, 20);
+    size_t n = ble_proto_frag_iter_next(&it, out, sizeof out);
+    CHECK(n == 8 + 12, "first frag len=%u", (unsigned)n);
+    CHECK(out[0] == BLE_PROTO_FRAG_VER && out[1] == frame[0], "first header");
+    CHECK(out[2] == BLE_PROTO_FRAG_FLAG_FIRST, "first flags=0x%02x", out[2]);
+    CHECK(out[3] == 0, "first seq");
+    CHECK(out[4] == 0 && out[5] == 0, "first offset");
+    CHECK(out[6] == 20 && out[7] == 0, "first total");
+    CHECK(memcmp(&out[8], &frame[0], 12) == 0, "first payload");
+
+    n = ble_proto_frag_iter_next(&it, out, sizeof out);
+    CHECK(n == 8 + 8, "last frag len=%u", (unsigned)n);
+    CHECK(out[2] == BLE_PROTO_FRAG_FLAG_LAST, "last flags=0x%02x", out[2]);
+    CHECK(out[3] == 1, "last seq");
+    CHECK(out[4] == 12 && out[5] == 0, "last offset");
+    CHECK(out[6] == 20 && out[7] == 0, "last total");
+    CHECK(memcmp(&out[8], &frame[12], 8) == 0, "last payload");
+
+    CHECK(ble_proto_frag_iter_next(&it, out, sizeof out) == 0, "iterator exhausted");
+
+    /* 单片消息也必须带分片头（FIRST|LAST） */
+    ble_proto_frag_iter_init(&it, frame, 3, 20);
+    n = ble_proto_frag_iter_next(&it, out, sizeof out);
+    CHECK(n == 8 + 3, "single frag len=%u", (unsigned)n);
+    CHECK(out[2] == (BLE_PROTO_FRAG_FLAG_FIRST | BLE_PROTO_FRAG_FLAG_LAST),
+          "single frag flags=0x%02x", out[2]);
+    CHECK(ble_proto_frag_iter_next(&it, out, sizeof out) == 0, "single exhausted");
+
+    /* 极小 MTU：att_payload=8 ⇒ max_frag=1，逐字节推进且不死循环 */
+    ble_proto_frag_iter_init(&it, frame, 5, 8);
+    size_t total = 0;
+    int count = 0;
+    while ((n = ble_proto_frag_iter_next(&it, out, sizeof out)) > 0) {
+        total += n - 8;
+        count++;
+        if (count > 10) {
+            break;
+        }
+    }
+    CHECK(total == 5 && count == 5, "max_frag=1 progress total=%u count=%d",
+          (unsigned)total, count);
+
+    /* cap <= 8 ⇒ 0；frame_len=0 ⇒ 0；frame=NULL ⇒ 0 */
+    ble_proto_frag_iter_init(&it, frame, 5, 20);
+    CHECK(ble_proto_frag_iter_next(&it, out, 8) == 0, "cap=8 must return 0");
+    ble_proto_frag_iter_init(&it, frame, 0, 20);
+    CHECK(ble_proto_frag_iter_next(&it, out, sizeof out) == 0, "empty frame must return 0");
+    ble_proto_frag_iter_init(&it, NULL, 5, 20);
+    CHECK(ble_proto_frag_iter_next(&it, out, sizeof out) == 0, "NULL frame must return 0");
+    CHECK(ble_proto_frag_iter_next(NULL, out, sizeof out) == 0, "NULL it must return 0");
+}
+
+/* ==================================================================== */
+/* main                                                                  */
+/* ==================================================================== */
+
+int main(void)
+{
+    printf("ble_proto_tests: start\n");
+
+    /* 先自检测试侧 HMAC 实现（RFC 4231 case 1），避免"两边一起错" */
+    {
+        uint8_t key[20];
+        memset(key, 0x0b, sizeof key);
+        const char *msg = "Hi There";
+        uint8_t mac[32];
+        tests_hmac_sha256(key, sizeof key, (const uint8_t *)msg, strlen(msg), mac);
+        char hex[65];
+        tests_to_hex(mac, 32, hex);
+        CHECK(strcmp(hex, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7") == 0,
+              "test HMAC self-check failed: %s", hex);
+    }
+
+    test_lifecycle();
+    test_unauthorized_gate();
+    test_handshake();
+    test_timeouts();
+    test_fragment_errors();
+    test_get_info_status();
+    test_wifi_commands();
+    test_link_cfg_commands();
+    test_cert_commands();
+    test_reboot_factory();
+    test_small_mtu_reassembly();
+    test_frag_iter();
+
+    if (s_failures == 0) {
+        printf("ble_proto_tests: all checks passed\n");
+        return 0;
+    }
+    printf("ble_proto_tests: %d check(s) FAILED\n", s_failures);
+    return 1;
+}

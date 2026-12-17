@@ -55,6 +55,27 @@ EXEMPT = {
         "门控之外的 #else 分支是**纯空实现**（只有 (void)label 与 return false），"
         "没有任何判定逻辑可供宿主测试；且它是**诊断镜像专用**（默认 OFF），"
         "不进交付配置 ⇒ 不存在『用空实现冒充已验证』的风险面。",
+    "components/ble_mgr/ble_mgr.c":
+        "BLE 传输层（方案 v0.2 §6.2/§6.3）：直接 #include NimBLE 头"
+        "（host/ble_hs.h、host/ble_gap.h、host/ble_gatt.h、nimble/nimble_port*.h、"
+        "services/gap|gatt/...）与 esp_timer/esp_log，宿主机没有 NimBLE。"
+        "本文件只做 NimBLE 胶水（初始化/广播策略/GATT 注册/按 MTU 分片 Notify）；"
+        "所有可判定的逻辑都在可宿主测试的层：协议/分片重组/鉴权门控在 "
+        "ble_proto.c（host_tests/ble_proto_tests.c），响应分片工具 "
+        "ble_proto_frag_iter_* 也在同一宿主用例里锁定，鉴权在 ble_auth_simple.c"
+        "（host_tests/ble_auth_tests.c）。",
+    "components/ble_mgr/ble_worker.c":
+        "BLE 命令 worker（连接可靠性优化 2026-12-17）：直接 #include FreeRTOS "
+        "task/semaphore/queue 与 esp_log/esp_timer，依赖 IDF/NimBLE 运行时；"
+        "它的协议处理逻辑全部下沉到可宿主测试的 ble_proto.c（host_tests/ble_proto_tests.c）"
+        "与 ble_auth_simple.c（host_tests/ble_auth_tests.c），本文件只做队列/任务/"
+        "generation 调度。",
+    "components/ble_auth/ble_auth_esp.c":
+        "设备侧密码学 provider：直接 #include esp_random.h 与 "
+        "mbedtls/private/sha256.h（Mbed TLS 4.x 私有 SHA-256），宿主机无 IDF/mbedtls；"
+        "它只提供 HMAC-SHA256 与硬件随机数原语。握手逻辑在 ble_auth_simple.c"
+        "（宿主测试覆盖），宿主用例另用 ble_test_crypto.h 的**独立** SHA-256/HMAC"
+        "实现 + RFC 4231 向量交叉验证握手字节，不依赖本文件。",
 }
 
 # 豁免必须满足的举证条件：文件里出现下列任一 IDF 头 include。

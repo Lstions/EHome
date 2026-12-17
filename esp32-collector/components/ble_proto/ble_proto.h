@@ -1,0 +1,317 @@
+/**
+ * @file ble_proto.h
+ * @brief 蓝牙本地管理命令协议（方案 v0.2 §6.3 + 协调定稿契约）
+ *
+ * 本层是**纯逻辑**：不 include 任何 IDF 头（只用 esp_err_t），不碰 NimBLE、
+ * 不碰 wifi_mgr / cert_store / link_cfg —— 那些通过 `ble_proto_ops_t` 注入。
+ * 于是：
+ *   - 命令编解码、分片重组、鉴权门控、参数校验全部可宿主编译并测试；
+ *   - 集成方（ble_mgr / main 接线）只负责把 ops 绑到真实组件；
+ *   - 不会出现「协议层偷偷调 IDF，于是宿主测试只能测替身」的假绿。
+ *
+ * ## 帧格式
+ * 外层是 8 字节小端分片头 + 本片数据；数据拼起来是一个**完整 TLV frame**
+ * （复用 `components/frame` 的 frame_codec 风格，首字节即 opcode）。
+ *
+ * ```text
+ *   0        1       2       3        4        6        8
+ *   +--------+-------+-------+--------+--------+--------+===========+
+ *   | ver=1  |opcode | flags | seq    | offset | total  | 本片数据  |
+ *   +--------+-------+-------+--------+--------+--------+===========+
+ *     flags: bit0=FIRST, bit1=LAST；offset/total 为 u16 小端。
+ * ```
+ * 单包 MTU 只有 20 B 也能工作（数据区 20-3-8 = 9 B）；重组上限 2048 B。
+ *
+ * ## 响应
+ * 响应 opcode = 请求 opcode | 0x80。字段固定：
+ *   field 1 = request_id(varint)，field 2 = status(varint, 0=OK/1=ERROR)，
+ *   field 3 = error(str，仅 ERROR 且非 AUTH 响应)，
+ *   AUTH 响应把 error 放在 field 4（field 3 留给 nonce/proof）。
+ * 其余 payload 字段号见下（10 起，与既有 message 表不冲突）。
+ *
+ * ## 命令表（首期，不含 OTA）
+ * | op | 请求字段 | 响应 payload |
+ * |----|----------|--------------|
+ * | 0x01 AUTH_HELLO | 2:client_nonce(16B) | 3:device_nonce(16B) |
+ * | 0x02 AUTH_PROOF | 2:client_proof(16B) | 3:server_proof(16B) |
+ * | 0x10 GET_INFO    | — | 10 node_id,11 hw_model,12 fw_version,13 uptime_sec,
+ * |                 |   | 14 wifi_state,15 link_state,16 cert_active_slot,
+ * |                 |   | 17 cert_epoch,18 nvs_free_entries |
+ * | 0x11 GET_STATUS | — | 10 free_heap,11 min_heap,12 last_error,13 wifi_rssi,14 link_connected |
+ * | 0x12 WIFI_SCAN  | — | 10 count, 11×{1:ssid,2:rssi,3:authmode} |
+ * | 0x13 WIFI_SET   | 2:ssid, 3:password | — |
+ * | 0x14 GET_LINK_CFG | — | 10 host,11 port,12 source(0=编译默认,1=NVS) |
+ * | 0x15 SET_LINK_CFG | 2:host, 3:port | 4:applied |
+ * | 0x20 CERT_BEGIN | 2:total_len, 3:sha256(hex64), 4:slot_hint(可选) | — |
+ * | 0x21 CERT_DATA  | 2:offset, 3:data(≤512B) | — |
+ * | 0x22 CERT_COMMIT| — | 4:active_slot, 5:epoch |
+ * | 0x23 CERT_STATUS| — | 10 slot_a_state,11 slot_b_state,12 active_slot,13 epoch,14 legacy_nvs |
+ * | 0x30 REBOOT     | — | — （先回响应再重启） |
+ * | 0x31 FACTORY_RESET | 2:confirm(必须=1) | — |
+ *
+ * 除 0x01/0x02 外，任何命令在鉴权成功前一律回 `status=1, error="unauthorized"`，
+ * 且**不会调用任何 ops**（宿主测试用「ops 调用计数必须为 0」锁定这一点）。
+ *
+ * ## 证书上传字节流（0x20/0x21/0x22）
+ * App 把完整证书包按小端长度前缀拼成一条字节流：
+ * `[u16 ca_len][ca_pem][u16 cert_len][cert_pem][u16 key_len][key_pem]`，
+ * `total_len` = 这条流的长度，`sha256` = 对**整条流**做 SHA-256 的 hex。
+ * 流里**不带 ble_auth_key**：设备保留现有密钥（协调定稿）。
+ * 分片写入由 cert_store（`ops.cert_begin/cert_write`）按 offset 承接，
+ * 本层不做整包缓存（§6.2「证书/OTA 数据流式处理，不申请整包大缓存」）。
+ */
+#ifndef EHOME_BLE_PROTO_H
+#define EHOME_BLE_PROTO_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "ble_auth.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* === 分片层 === */
+#define BLE_PROTO_FRAG_VER      1u   /* 分片头版本 */
+#define BLE_PROTO_FRAG_HDR_LEN  8u   /* ver/opcode/flags/seq/offset(u16)/total(u16) */
+#define BLE_PROTO_FRAG_FLAG_FIRST 0x01u
+#define BLE_PROTO_FRAG_FLAG_LAST  0x02u
+/** 单条消息（重组后）上限。超过即丢弃并回 ERROR（§6.3「设置最大消息尺寸」）。 */
+#define BLE_PROTO_MAX_MSG       2048u
+/** 响应编码缓冲（扫描结果最大 12 个 AP × ~40 B + 头部）。 */
+#define BLE_PROTO_MAX_TX        1024u
+#define BLE_PROTO_MAX_SCAN_APS  12u
+/** 证书包上限：整个证书包（CA+设备证书+私钥 PEM）约 8 KB，留一倍余量。 */
+#define BLE_PROTO_MAX_CERT_LEN  16384u
+/** 单条 CERT_DATA 的数据上限（协调定稿建议 ≤512 B）。 */
+#define BLE_PROTO_MAX_CERT_CHUNK 512u
+
+/* 超时（毫秒，可由 ble_proto_config_t 覆盖）。 */
+#define BLE_PROTO_DEFAULT_AUTH_TIMEOUT_MS        30000u  /* HELLO → PROOF 窗口 */
+#define BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS  15000u  /* 分片重组窗口 */
+
+/* === opcode（上网线路，只增不改）=== */
+#define BLE_OP_AUTH_HELLO      0x01u
+#define BLE_OP_AUTH_PROOF      0x02u
+#define BLE_OP_GET_INFO        0x10u
+#define BLE_OP_GET_STATUS      0x11u
+#define BLE_OP_WIFI_SCAN       0x12u
+#define BLE_OP_WIFI_SET        0x13u
+#define BLE_OP_GET_LINK_CFG    0x14u
+#define BLE_OP_SET_LINK_CFG    0x15u
+#define BLE_OP_CERT_BEGIN      0x20u
+#define BLE_OP_CERT_DATA       0x21u
+#define BLE_OP_CERT_COMMIT     0x22u
+#define BLE_OP_CERT_STATUS     0x23u
+#define BLE_OP_REBOOT          0x30u
+#define BLE_OP_FACTORY_RESET   0x31u
+/** 响应 opcode = 请求 | 0x80。 */
+#define BLE_RSP_OP(op)         ((uint8_t)((op) | 0x80u))
+
+/* === 请求字段号 === */
+#define BLE_F_REQ_ID           1u
+#define BLE_F_STATUS           2u
+#define BLE_F_ERROR            3u
+#define BLE_F_AUTH_DATA        3u   /* AUTH 响应的 nonce/proof */
+#define BLE_F_AUTH_ERROR       4u   /* AUTH 响应的 error（避开 3） */
+
+/* === 状态码 === */
+typedef enum {
+    BLE_PROTO_STATUS_OK    = 0,
+    BLE_PROTO_STATUS_ERROR = 1,
+} ble_proto_status_t;
+
+/* === 集成交付需要填充的结构（payload 字段）=== */
+
+/** GET_INFO(0x10) 的 payload 来源。字符串按 NUL 结尾拷贝，超长截断。 */
+typedef struct {
+    char     node_id[33];
+    char     hw_model[32];
+    char     fw_version[32];
+    uint32_t uptime_sec;
+    uint8_t  wifi_state;        /* 0 断开 / 1 连接中 / 2 已连接 / 3 失败（wifi_mgr_state_t） */
+    uint8_t  link_state;        /* device_link 会话状态 */
+    uint8_t  cert_active_slot;  /* cert_slot_t；无证书给 0xFF */
+    uint32_t cert_epoch;
+    uint32_t nvs_free_entries;
+} ble_info_t;
+
+/** GET_STATUS(0x11) 的 payload 来源。 */
+typedef struct {
+    uint32_t free_heap;
+    uint32_t min_heap;
+    uint32_t last_error;   /* 最近一次错误码（0 = 无） */
+    int32_t  wifi_rssi;    /* dBm，负数；未连接给 0 */
+    uint8_t  link_connected;
+} ble_status_t;
+
+/** WIFI_SCAN(0x12) 的单个 AP。 */
+typedef struct {
+    char    ssid[33];
+    int32_t rssi;
+    uint8_t authmode;
+} ble_wifi_ap_t;
+
+/** GET_LINK_CFG(0x14) 的 payload 来源。 */
+typedef struct {
+    char     host[64];
+    uint16_t port;
+    uint8_t  source;   /* 0 = 编译期默认；1 = NVS 覆盖（link_cfg 语义） */
+} ble_link_cfg_t;
+
+/** CERT_STATUS(0x23) 的 payload 来源（对应 cert_store_status_t）。 */
+typedef struct {
+    uint8_t  slot_a_state;  /* cert_slot_state_t */
+    uint8_t  slot_b_state;
+    uint8_t  active_slot;
+    uint32_t epoch;
+    uint8_t  legacy_nvs;    /* 1 = 旧 NVS eh_tls 兼容读取 */
+} ble_cert_status_t;
+
+/* === 集成交付注入的操作表 === */
+/**
+ * @brief 设备能力回调（全部可为 NULL：未接线时对应命令回 `unsupported`）。
+ *
+ * 为什么用回调而不是直接 include 目标组件：
+ *   - ble_proto 必须能宿主编译（协议 bug 只有宿主测试抓得住）；
+ *   - cert_store / link_cfg 当前尚在并行落地，硬依赖会让本组件无法独立交付；
+ *   - 回调是**强类型**的编译期契约（签名不一致直接编译失败），不是弱符号，
+ *     因此不会重演本仓「弱默认实现 ⇒ 功能静默消失」的历史缺陷
+ *     （tools/check_no_weak_symbols.py 明确禁止弱符号钩子）。
+ *
+ * 所有 `ctx` 都是 `ble_proto_ops_t.ctx`（集成方放自己的句柄）。
+ * 返回值语义：ESP_OK 成功；其它映射为 `status=ERROR + error=<短码>`。
+ */
+typedef struct {
+    void *ctx;
+
+    /** 返回可见 AP 列表；`*count` 不得超过 `max_aps`（超过会被截断）。 */
+    esp_err_t (*wifi_scan)(void *ctx, ble_wifi_ap_t *out, size_t max_aps, size_t *count);
+    /** 写入 wifi_cfg 并触发重连（集成侧调 wifi_mgr_save_credentials + 重连）。 */
+    esp_err_t (*wifi_set)(void *ctx, const char *ssid, const char *password);
+
+    /** 读取当前服务器 host/port 与来源（link_cfg_load + 默认值回退）。 */
+    esp_err_t (*link_cfg_get)(void *ctx, ble_link_cfg_t *out);
+    /** 校验并持久化，再调 device_link_apply_cfg() 重连；applied 表示是否已生效。 */
+    esp_err_t (*link_cfg_set)(void *ctx, const char *host, uint16_t port, bool *applied);
+
+    /** 运行信息（uptime/版本/WiFi 状态/证书槽/NVS 余量）。 */
+    esp_err_t (*info_get)(void *ctx, ble_info_t *out);
+    /** 运行状态（堆/错误码/RSSI/链路连接）。 */
+    esp_err_t (*status_get)(void *ctx, ble_status_t *out);
+
+    /** 证书包开始：total_len、整包 sha256（32 B 原始值）、slot 提示（0xFF=自动）。 */
+    esp_err_t (*cert_begin)(void *ctx, uint32_t total_len, const uint8_t sha256[32],
+                            uint8_t slot_hint);
+    /** 证书包分片写入（offset 由 App 给，cert_store 负责校验连续性）。 */
+    esp_err_t (*cert_write)(void *ctx, uint32_t offset, const uint8_t *data, size_t len);
+    /** 证书包提交：校验 → 试连 → 激活（成功写 active_slot/epoch）。 */
+    esp_err_t (*cert_commit)(void *ctx, uint8_t *active_slot, uint32_t *epoch);
+    /** 两个槽的状态（CERT_STATUS）。 */
+    esp_err_t (*cert_status)(void *ctx, ble_cert_status_t *out);
+
+    /**
+     * 重启。**不得同步阻塞/立即 esp_restart**：响应在回调返回后才真正发出，
+     * 实现方应异步延迟触发（例如创建任务或 esp_timer 200~500 ms 后 esp_restart）。
+     */
+    void (*reboot)(void *ctx);
+    /**
+     * 恢复出厂（二次确认已在本层校验；实现方走 factory_reset_trigger）。
+     * ⚠ 同样**不得在回调内同步调用/阻塞**：factory_reset_trigger() 会 vTaskDelay
+     *   2s 后 esp_restart，若在 NimBLE host 任务里同步调用，响应永远发不出去。
+     *   实现方应创建任务/定时器异步触发并立即返回 ESP_OK。
+     */
+    esp_err_t (*factory_reset)(void *ctx);
+} ble_proto_ops_t;
+
+/* === 响应发送 === */
+/**
+ * @brief 发送一条完整响应帧（不含分片头）。
+ *
+ * ble_mgr 的实现按 MTU 用 `ble_proto_frag_iter_*` 切片后 Notify；
+ * 宿主测试直接抓字节。**必须同步完成拷贝**（帧缓冲在 ble_proto 实例内复用）。
+ */
+typedef void (*ble_proto_emit_fn)(void *ctx, const uint8_t *frame, size_t len);
+
+typedef struct {
+    ble_proto_ops_t ops;
+    /** 鉴权实例（由集成交付创建；NULL ⇒ 所有命令回 unauthorized）。 */
+    ble_auth_t *auth;
+    ble_proto_emit_fn emit;
+    void *emit_ctx;
+    uint32_t auth_timeout_ms;        /* 0 = BLE_PROTO_DEFAULT_AUTH_TIMEOUT_MS */
+    uint32_t reassembly_timeout_ms;  /* 0 = BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS */
+} ble_proto_config_t;
+
+/** 不透明实例（内部含 2 KB 重组缓冲 + 1 KB 发送缓冲）。 */
+typedef struct ble_proto ble_proto_t;
+
+/* === 生命周期 === */
+
+/** @return 实例；参数非法/内存不足返回 NULL。`cfg` 会被复制。 */
+ble_proto_t *ble_proto_create(const ble_proto_config_t *cfg);
+/** 释放实例（会清零重组缓冲里的请求字节）。 */
+void ble_proto_destroy(ble_proto_t *proto);
+
+/* === 事件入口（由 GATT 层调用）=== */
+
+/**
+ * @brief 喂入一次 GATT 写入（**一个分片**）。
+ *
+ * 行为：
+ *   - 校验分片头（版本/长度/顺序/偏移）与重组上限；
+ *   - 重组完成后分发命令，并把响应交给 `emit`；
+ *   - 协议错误（乱序/超限/非法字段）同样产生一条 ERROR 响应（能定位到 opcode 时）。
+ *
+ * @return ESP_OK 表示已处理（无论命令结果）；ESP_ERR_INVALID_ARG 表示入参本身非法。
+ */
+esp_err_t ble_proto_on_write(ble_proto_t *proto, const uint8_t *data, size_t len);
+
+/** 断开连接：清空重组缓冲与鉴权状态（下次连接必须重新握手）。 */
+void ble_proto_on_disconnect(ble_proto_t *proto);
+
+/**
+ * @brief 推进超时（每次 on_write 前由 ble_mgr 用 `esp_timer_get_time()/1000` 调用）。
+ *
+ * 为什么单独一个入口：超时语义要可测 —— 宿主测试传假时间即可穷举
+ * 「刚好到点 / 超时 1 ms」两个边界，不需要 sleep。
+ */
+void ble_proto_tick(ble_proto_t *proto, uint32_t now_ms);
+
+/** @return true 表示当前连接已通过握手。 */
+bool ble_proto_is_authenticated(const ble_proto_t *proto);
+
+/* === 发送分片工具（ble_mgr 与宿主测试共用同一实现）=== */
+
+typedef struct {
+    const uint8_t *frame;      /* 完整响应帧（首字节 opcode） */
+    size_t         frame_len;
+    uint16_t       offset;     /* 下一片的 offset */
+    uint8_t        seq;        /* 下一片的 seq */
+    uint16_t       max_frag;   /* 每片数据区上限 = att_payload - 8 */
+} ble_proto_frag_iter_t;
+
+/**
+ * @brief 初始化发送分片迭代器。
+ * @param att_payload 单次 ATT 通知的有效载荷上限（= MTU - 3，最小 20-3）。
+ */
+void ble_proto_frag_iter_init(ble_proto_frag_iter_t *it, const uint8_t *frame,
+                              size_t frame_len, uint16_t att_payload);
+
+/**
+ * @brief 取下一片（写入 8 B 头 + 数据）。
+ * @return 写入的字节数；0 表示没有更多（或参数非法）。
+ *
+ * 保证：第一片带 FIRST、最后一片带 LAST、offset/seq 单调、total 恒为 frame_len；
+ * 即使整个消息放得下一片，也**总是**带分片头（对端无需分支）。
+ */
+size_t ble_proto_frag_iter_next(ble_proto_frag_iter_t *it, uint8_t *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* EHOME_BLE_PROTO_H */

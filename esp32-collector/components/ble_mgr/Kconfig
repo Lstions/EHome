@@ -1,0 +1,72 @@
+menu "EHome BLE local management"
+
+    config EHOME_BLE_MGR_ADV_INTERVAL_MIN_MS
+        int "Minimum advertising interval (ms)"
+        range 100 10000
+        default 100
+        help
+            Advertising interval lower bound. 1 BLE interval unit is 0.625 ms;
+            the implementation clamps to the BLE spec range. Default 100-150 ms
+            keeps device discovery/connection fast (connection reliability
+            optimization 2026-12-17).
+
+    config EHOME_BLE_MGR_ADV_INTERVAL_MAX_MS
+        int "Maximum advertising interval (ms)"
+        range 100 10000
+        default 150
+        help
+            Advertising interval upper bound. If lower than the minimum, the
+            implementation uses the minimum for both.
+
+    config EHOME_BLE_MGR_PREFERRED_MTU
+        int "Preferred ATT MTU"
+        range 23 256
+        default 256
+        help
+            ATT MTU requested from the peer. When CONFIG_BT_NIMBLE_GATT_CLIENT
+            is enabled the device also initiates an MTU exchange procedure
+            after connect to request this value (up to 256). Notifications are
+            fragmented to MTU-3 bytes, so 23 (the BLE minimum) also works.
+
+    config EHOME_BLE_MGR_DEVICE_NAME_PREFIX
+        string "BLE device name prefix"
+        default "EHome-"
+        help
+            Advertised / GAP name is "<prefix><node_id>", e.g. EHome-F0F5BDFFFE02.
+
+    config EHOME_BLE_MGR_WORKER_STACK_SIZE
+        int "BLE command worker task stack size (bytes)"
+        range 2048 16384
+        default 4096
+        help
+            Stack for the worker task that runs ble_proto commands and ops
+            callbacks. Kept off the NimBLE host task so long commands (WiFi
+            scan, certificate trial connect) do not block the Bluetooth stack.
+
+    config EHOME_BLE_MGR_WORKER_QUEUE_DEPTH
+        int "BLE command worker queue depth"
+        range 2 16
+        default 4
+        help
+            Number of GATT fragments / connection events buffered for the
+            worker. GATT write callbacks enqueue without blocking; when full
+            they return BLE_ATT_ERR_INSUFFICIENT_RES. Control events
+            (connect/disconnect/reset) always make room by dropping the
+            newest queued fragment if needed.
+
+    config EHOME_BLE_MGR_WORKER_PRIORITY
+        int "BLE command worker task priority"
+        range 1 24
+        default 5
+        help
+            FreeRTOS priority of the BLE worker task.
+
+    config EHOME_BLE_MGR_TX_QUEUE_DEPTH
+        int "BLE response TX queue depth"
+        range 2 8
+        default 4
+        help
+            Number of complete response frames buffered between the worker and
+            the NimBLE host task before responses are dropped with a warning.
+
+endmenu
