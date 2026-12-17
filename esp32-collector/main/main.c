@@ -27,6 +27,9 @@
 #include "rgb_led.h"
 #include "factory_reset.h"
 #include "wifi_mgr.h"
+#include "cert_store.h"
+#include "link_cfg.h"
+#include "handler_cert.h"
 #include "transport.h"
 #include "bus_dma.h"
 #include "log_stream.h"
@@ -906,6 +909,86 @@ static void nvs_boot_init(void)
 }
 
 /* ================================================================== */
+/*  BLE 本地管理 / CERT_PUSH / 连接配置接线（task-7，方案 v0.2）          */
+/* ================================================================== */
+
+/* — CERT_PUSH (0x24) 的三个注入原语（试连 / ACK / 重载）— */
+
+static esp_err_t cert_push_trial_connect(const cert_bundle_t *candidate)
+{
+    esp_err_t err = (esp_err_t)device_link_try_connect_with(candidate);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "CERT_PUSH trial connect failed: %s (%s)",
+                 esp_err_to_name(err), device_link_try_connect_reason());
+    }
+    return err;
+}
+
+static bool cert_push_send_ack(const uint8_t *payload, size_t len)
+{
+    if (payload == NULL || len == 0) return false;
+    /* 走当前设备链路（mTLS）发送；无可用传输时 publish_checked 返回错误，
+     * 由 handler_cert.c 记录“ACK 未发出”，不静默假装成功。 */
+    return msg_handler_publish_checked(payload, len) == ESP_OK;
+}
+
+static void cert_push_apply(void)
+{
+    (void)device_link_reload_certs();
+}
+
+static const handler_cert_hooks_t s_cert_push_hooks = {
+    .trial_connect = cert_push_trial_connect,
+    .send_ack = cert_push_send_ack,
+    .apply = cert_push_apply,
+};
+
+/* — cert_store 事务锁（评审 P1-4）—
+ *
+ * 一次证书轮换（stage → verify → 试连 → activate/discard）是跨多次调用的
+ * 读-改-写事务：mTLS CERT_PUSH（handler_cert，内部持锁）与 BLE CERT_COMMIT
+ * 必须共用同一把锁，否则两个交换证并发会互相踩 PROVISIONAL/STAGE 状态。
+ * 这里创建 FreeRTOS 互斥量并通过 cert_store_set_lock_ops 注入（早于
+ * cert_store_init）；cert_store_lock()/unlock() 本身不可重入，调用方在事务
+ * 边界成对调用，持有期间可任意调用 cert_store_* 普通接口。 */
+static SemaphoreHandle_t s_cert_store_tx_lock;
+
+static void cert_store_tx_lock(void *ctx)
+{
+    (void)ctx;
+    if (s_cert_store_tx_lock != NULL) {
+        (void)xSemaphoreTake(s_cert_store_tx_lock, portMAX_DELAY);
+    }
+}
+
+static void cert_store_tx_unlock(void *ctx)
+{
+    (void)ctx;
+    if (s_cert_store_tx_lock != NULL) {
+        (void)xSemaphoreGive(s_cert_store_tx_lock);
+    }
+}
+
+/** 创建事务锁并注入 cert_store；必须在任何 cert_store_init/load/事务之前调用。 */
+static void cert_store_install_tx_lock(void)
+{
+    if (s_cert_store_tx_lock == NULL) {
+        s_cert_store_tx_lock = xSemaphoreCreateMutex();
+    }
+    if (s_cert_store_tx_lock == NULL) {
+        ESP_LOGE(TAG, "cert_store tx lock: failed to create mutex (cert mutations stay serialized only by protocol order)");
+        return;
+    }
+    const cert_store_lock_ops_t ops = {
+        .lock = cert_store_tx_lock,
+        .unlock = cert_store_tx_unlock,
+        .ctx = NULL,
+    };
+    cert_store_set_lock_ops(&ops);
+    ESP_LOGI(TAG, "cert_store tx lock installed (FreeRTOS mutex)");
+}
+
+/* ================================================================== */
 /*  app_main                                                          */
 /* ================================================================== */
 
@@ -1042,6 +1125,38 @@ void app_main(void)
     rgb_led_init(BOARD_LED_GPIO);
     rgb_led_start();
     factory_reset_init();
+
+    /* ---- Device identity / server link cfg / CERT_PUSH hooks (task-7) ----
+     * cert_store 绑定 certs 分区双槽（旧 NVS eh_tls 兼容由 device_link_wiring_init
+     * 注入 legacy loader 后生效）；link_cfg 读取 NVS 覆盖值（无/坏则编译期默认）。
+     * 这里预先初始化并登记 cert_store/link_cfg，是为了让随后的 BLE 本地管理
+     * 启动时（早于 wifi_mgr_start）即可读取证书槽状态与 ble_auth_key。 */
+    {
+        /* 评审 P1-4：先注入事务锁，再 init/load。handler_cert（mTLS）与
+         * BLE CERT_COMMIT 共用该锁；不注入时 cert_store_lock 为 no-op。 */
+        cert_store_install_tx_lock();
+        esp_err_t cs_err = cert_store_init();
+        if (cs_err == ESP_OK) {
+            ESP_LOGI(TAG, "cert_store initialized (certs partition A/B)");
+        } else {
+            ESP_LOGW(TAG, "cert_store_init: %s (certs partition unavailable; device link "
+                          "will fall back to legacy NVS eh_tls / embedded certs)",
+                     esp_err_to_name(cs_err));
+        }
+        link_cfg_t lcfg;
+        memset(&lcfg, 0, sizeof(lcfg));
+        esp_err_t lc_err = link_cfg_load(&lcfg);
+        if (lc_err == ESP_OK) {
+            ESP_LOGI(TAG, "link_cfg: %s:%u (source=%s)",
+                     lcfg.host, (unsigned)lcfg.port,
+                     link_cfg_source_name(link_cfg_get_source()));
+        } else {
+            ESP_LOGW(TAG, "link_cfg_load failed: %s (device link will use compiled defaults)",
+                     esp_err_to_name(lc_err));
+        }
+        /* CERT_PUSH 的试连 / ACK / 重载注入（msg_handler 路由表已注册 0x24）。 */
+        handler_cert_set_hooks(&s_cert_push_hooks);
+    }
 
     /* ---- OTA 回滚确认：独立执行体，必须早于 wifi_mgr_start() ----
      *

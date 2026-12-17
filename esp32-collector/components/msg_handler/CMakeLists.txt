@@ -1,4 +1,4 @@
-idf_component_register(SRCS "msg_handler.c" "handler_hello.c" "handler_config.c" "handler_writecmd.c" "handler_channel_cmd_v2.c" "handler_data.c" "handler_periph.c" "periph_config_apply.c" "data_report_codec.c" "data_batch_codec.c" "handler_diag.c" "handler_device_op.c"
+idf_component_register(SRCS "msg_handler.c" "handler_hello.c" "handler_config.c" "handler_writecmd.c" "handler_channel_cmd_v2.c" "handler_data.c" "handler_periph.c" "periph_config_apply.c" "data_report_codec.c" "data_batch_codec.c" "handler_diag.c" "handler_device_op.c" "handler_cert.c"
                        INCLUDE_DIRS "."
                        # D-14（2026-10-06）：去掉 bus_worker —— 原先只为 3 个上报统计量而依赖它，
 # 而 bus_worker 又依赖本组件，构成唯一的组件依赖环。
@@ -11,7 +11,7 @@ idf_component_register(SRCS "msg_handler.c" "handler_hello.c" "handler_config.c"
 #     补成**直接依赖**，不再依赖别人顺便带进来。
 # ⭐ 2026-11-19：补 dispatch —— msg_handler_process 现在按 dispatch 组件的数据表路由
 #    （原先的 switch 已删除；"有哪些消息类型"只在 msg_handler.c 的 s_msg_routes 里定义一次）。
-REQUIRES frame config_mgr ota sync_manager hw_profile transport scheduler report_stats gpio_ctrl pwm_ctrl periph_owner wifi_mgr device_op esp_timer dispatch)
+REQUIRES frame config_mgr ota sync_manager hw_profile transport scheduler report_stats gpio_ctrl pwm_ctrl periph_owner wifi_mgr device_op esp_timer dispatch cert_store)
 
 # EHOME_FRAME_GUARD: 组件级栈帧上限门禁。
 #

@@ -1684,3 +1684,58 @@ target_include_directories(device_op_wiring_tests PRIVATE
 )
 target_compile_options(device_op_wiring_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME device_op_wiring_tests COMMAND device_op_wiring_tests)
+
+# ---- certs 分区双槽存储（方案 v0.2 §5.2/§5.3，task-2）----
+# 被测：cert_store_codec.c（CRC/SHA/槽头/证书包/选槽）+ cert_store.c
+# （stage->verify->activate->rollback、非激活槽写入失败/半写/损坏不破坏
+# ACTIVE、旧 NVS 回退、BLE 上传保留 ble_auth_key）。
+# 真实后端 cert_store_idf.c 依赖 esp_partition，不进宿主；测试用 RAM 假后端
+# 并自己提供 cert_store_default_io()。
+add_executable(cert_store_tests
+    cert_store_tests.c
+    ../components/cert_store/cert_store.c
+    ../components/cert_store/cert_store_codec.c
+)
+target_include_directories(cert_store_tests PRIVATE
+    stubs
+    ../components/cert_store/include
+    ../components/cert_store
+)
+target_compile_options(cert_store_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME cert_store_tests COMMAND cert_store_tests)
+
+# ---- 服务器连接信息运行期配置（方案 v0.2 §4.4，task-2）----
+# 被测：link_cfg_codec.c（IPv4/域名/port 校验、单 blob 编解码/CRC）+
+# link_cfg.c（NVS 覆盖值优先，无 NVS/损坏/写入失败回退编译期默认）。
+add_executable(link_cfg_tests
+    link_cfg_tests.c
+    ../components/link_cfg/link_cfg.c
+    ../components/link_cfg/link_cfg_codec.c
+)
+target_include_directories(link_cfg_tests PRIVATE
+    stubs
+    ../components/link_cfg/include
+)
+target_compile_options(link_cfg_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME link_cfg_tests COMMAND link_cfg_tests)
+
+# ---- CERT_PUSH (0x24) / CERT_PUSH_ACK (0x25) 处理（方案 v0.2 §5.4，task-2）----
+# 被测：handler_cert.c（解析、sha256/epoch 校验、写非激活槽、校验、试连、
+# 激活、ACK 编码/发送顺序）。试连/ACK/重连由 main 注入，这里用 mock 观察
+# “只有试连成功才激活”与失败面不动 ACTIVE 槽。
+add_executable(handler_cert_tests
+    handler_cert_tests.c
+    ../components/msg_handler/handler_cert.c
+    ../components/cert_store/cert_store.c
+    ../components/cert_store/cert_store_codec.c
+    ../components/frame/frame_codec.c
+)
+target_include_directories(handler_cert_tests PRIVATE
+    stubs
+    ../components/frame
+    ../components/msg_handler
+    ../components/cert_store/include
+    ../components/cert_store
+)
+target_compile_options(handler_cert_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME handler_cert_tests COMMAND handler_cert_tests)

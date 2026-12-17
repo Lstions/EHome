@@ -30,7 +30,7 @@ static int s_failures = 0;
  * 为什么断言具体名字：这三个名字各自对应一类设备配置，改错了会**丢用户数据**。 */
 static void test_whitelist_is_exactly_expected(void)
 {
-    static const char *const want[] = { "wifi_cfg", "config", "ota" };
+    static const char *const want[] = { "wifi_cfg", "config", "ota", "link_cfg" };
     const size_t want_n = sizeof(want) / sizeof(want[0]);
 
     CHECK(FACTORY_RESET_NAMESPACE_COUNT == want_n,

@@ -303,6 +303,7 @@ void handler_data_process_ota(frame_decoder_t *d) { (void)d; }
 void handler_channel_cmd_v2_process(frame_decoder_t *d) { (void)d; }
 void handler_periph_process(frame_decoder_t *d) { (void)d; }
 void handler_diag_process_ack(frame_decoder_t *d) { (void)d; }
+void handler_cert_process(frame_decoder_t *d) { (void)d; }
 void on_query_resources_received(const char *request_id) { (void)request_id; }
 void on_write_cmd_received(uint32_t a, uint32_t b, const uint8_t *c, size_t d,
                            uint32_t e, uint32_t f, uint32_t g)

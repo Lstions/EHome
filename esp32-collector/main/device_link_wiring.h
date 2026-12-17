@@ -293,6 +293,60 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
                                        devlink_dispatch_fn dispatch,
                                        devlink_rx_stats_t *stats);
 
+/* ── 证书材料来源与连接配置（task-2：cert_store / link_cfg 接线）──
+ *
+ * ## 为什么这里用**前置声明**而不是 include 那两个头
+ * 本头文件会被 4 个宿主 target 包含（device_link_wiring_tests /
+ * device_link_downlink_tests / session_transport_tests / firmware_tcp_e2e_client），
+ * 而它们的 include 路径里**没有** esp_err.h 的桩（cert_store.h 与 link_cfg.h
+ * 都 include 它）。为两个原型往 4 个 target 里塞 stubs/ 目录，会让
+ * stubs/frame_codec.h 之类的**假头**参与头文件搜索 —— 那正是"宿主绿、目标红"
+ * 的一类来源。⇒ 沿用本文件已有的写法（见 device_link_wiring_session 的
+ * `struct session *`）：前置声明 + 注释钉住契约。
+ *
+ * ⚠ 返回值的类型：esp_err_t 在 IDF 与宿主桩里都是 `typedef int`，
+ *   因此下面用 `int` 声明与实现**完全同型**（函数指针赋值不需要转换）。
+ *   调用方（components/msg_handler/handler_cert.c）看到的是 esp_err_t 版本。 */
+
+struct cert_bundle;   /* = cert_store.h 的 cert_bundle_t */
+struct link_cfg;      /* = link_cfg.h 的 link_cfg_t */
+
+/**
+ * 用**候选**证书材料试连一次服务端（mTLS 握手完成即视为可用）。
+ *
+ * 为什么必须有：写进分区只证明"字节搬对了"，不证明"这套材料能建立 mTLS"。
+ * 方案 §5.4 第 ④ 步："能连上"是证书有效的唯一证据。
+ *
+ * 连接参数（host/port）取**当前生效**配置（link_cfg），CA/客户端证书取
+ * candidate ⇒ "服务端同时信任旧/新 CA" 期间，新证书能独立证明自己可用。
+ *
+ * @param candidate 候选材料（PEM 指针 + 长度；不需要 NUL 终止）
+ * @return 0 成功；ESP_ERR_INVALID_STATE 链路未启用；其它 = 失败（原因见
+ *         device_link_try_connect_reason()）
+ *
+ * ⚠ 阻塞调用（一次完整 TLS 握手，受 CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS 约束）。
+ *   它在调用者任务的栈上运行，不要在中断/小栈任务里调。
+ */
+int device_link_try_connect_with(const struct cert_bundle *candidate);
+
+/** 最近一次试连失败的原因（静态字符串；成功时返回 "OK"）。 */
+const char *device_link_try_connect_reason(void);
+
+/**
+ * 应用新的服务器连接配置（host/port）并**重连**（方案 §4.4）。
+ *
+ * 语义：只登记"待应用"，由链路任务在安全点拆掉旧会话、按新配置重建 ——
+ * 不在本函数里销毁正在被其他上下文使用的会话（那会留下悬空指针）。
+ * 因此返回 ESP_OK 表示**已接受**；连接结果由链路状态（日志/状态机）体现。
+ *
+ * @return 0 已接受；ESP_ERR_INVALID_ARG 配置非法（host/port 校验在 link_cfg）；
+ *         ESP_ERR_INVALID_STATE 链路未启用
+ */
+int device_link_apply_cfg(const struct link_cfg *cfg);
+
+/** 按当前证书重新建链（证书轮换激活后调用；语义同 apply_cfg 但不改配置）。 */
+int device_link_reload_certs(void);
+
 /* ── 胶水 ── */
 
 /**

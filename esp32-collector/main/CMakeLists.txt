@@ -36,6 +36,9 @@ idf_component_register(SRCS "main.c"
                        sync_manager bus_dma hw_profile dma_pool
                        bus_worker bus_manager log_stream gpio_ctrl pwm_ctrl periph_owner
                        esp_driver_dma netpolicy report_stats
+                       # task-7 集成：设备身份材料（certs 分区双槽）、服务器连接信息
+                       # 运行期配置。
+                       cert_store link_cfg
                        LDFRAGMENTS "linker.lf")
 
 # Inject version from top-level CMakeLists.txt PROJECT_VER as a compile definition.

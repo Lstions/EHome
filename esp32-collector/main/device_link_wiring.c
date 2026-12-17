@@ -408,6 +408,8 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 #include "esp_err.h"
 #include "esp_heap_caps.h"
@@ -440,6 +442,8 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
 #include "wifi_mgr.h"
 #include "sntp_mgr.h"     /* IDF 无关的头（组件约束 C2），只在这里被胶水用到 */
 #include "tls_guard.h"    /* 「时间是否可信」的单一来源（P4）—— 不再写第二份阈值 */
+#include "cert_store.h"   /* certs 分区双槽（task-2）：证书材料唯一来源 */
+#include "link_cfg.h"     /* host/port 运行期配置（task-2） */
 
 static const char *TAG = "DEV_LINK";
 
@@ -659,6 +663,8 @@ static uint8_t *s_key;  static size_t s_key_len;
 /* 前向声明：devlink_load_certs 的"NVS 失败"分支要回收已 malloc 的部分，
  * 而定义在它下方（顺序历史原因）。 */
 static void devlink_free_certs(void);
+/* 旧 NVS `eh_tls` 兼容读取器（迁移期；由 cert_store_load 在两槽都非法时回调）。 */
+static esp_err_t devlink_legacy_nvs_loader(void *ctx, cert_bundle_t *out);
 
 static esp_err_t nvs_read_blob_alloc(nvs_handle_t h, const char *key,
                                      uint8_t **out, size_t *out_len)
@@ -788,32 +794,87 @@ static esp_err_t devlink_load_embedded_certs(tls_esp_certs_t *out)
 #endif
 }
 
+/** 把一段 PEM 原样拷到新缓冲，并在末尾补 NUL（esp-tls 的契约）。
+ *  cert_store 的 arena 里是紧凑字节（无 NUL），这里负责把 NUL 契约收口到一处。 */
+static esp_err_t devlink_pem_copy_terminated(uint8_t **dst, size_t *dst_len,
+                                             const uint8_t *src, size_t src_len)
+{
+    if (dst == NULL || dst_len == NULL || src == NULL || src_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const size_t cap = devlink_pem_buf_bytes(src_len);
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (buf == NULL) return ESP_ERR_NO_MEM;
+    memcpy(buf, src, src_len);
+    size_t out_len = 0;
+    if (!devlink_pem_terminate(buf, cap, src_len, &out_len)) {
+        free(buf);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    *dst = buf;
+    *dst_len = out_len;
+    return ESP_OK;
+}
+
 /** 读全部证书材料。任一缺失即如实返回该错误码。
  *
- * 顺序：先 NVS（运行期可更新），失败再考虑内嵌副本（固件自带）。
- * 两者都没有则**如实失败** —— 不猜、不降级到"不校验"，因为跳过证书校验
+ * 顺序（方案 §5.2）：
+ *   1. cert_store（certs 分区双槽；启动选 ACTIVE / 合法且 epoch 最大）；
+ *   2. 两槽都非法时由 cert_store_load 回调旧 NVS `eh_tls` 兼容读取器（迁移期）；
+ *   3. 再不行才考虑内嵌副本（EHOME_EMBED_DEVICE_CERTS，生产构建不启用）。
+ * 三者都没有则**如实失败** —— 不猜、不降级到"不校验"，因为跳过证书校验
  * 等于让 mTLS 变成明文。 */
 static esp_err_t devlink_load_certs(tls_esp_certs_t *out)
 {
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(CONFIG_EHOME_DEVICE_LINK_NVS_NS, NVS_READONLY, &h);
-    if (err == ESP_OK) {
-        err = nvs_read_blob_alloc(h, "ca",   &s_ca,   &s_ca_len);
-        if (err == ESP_OK) err = nvs_read_blob_alloc(h, "cert", &s_cert, &s_cert_len);
-        if (err == ESP_OK) err = nvs_read_blob_alloc(h, "key",  &s_key,  &s_key_len);
-        nvs_close(h);
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
 
-        if (err == ESP_OK) {
+    /* 旧材料先释放：cert_store_load 的旧 NVS 回退路径会直接往 s_ca/s_cert/s_key
+     * 里分配（loader 所有权），不清空会泄漏上一套。重载路径已把旧指针另存。 */
+    devlink_free_certs();
+
+    cert_bundle_t bundle;
+    cert_store_status_t status;
+    memset(&bundle, 0, sizeof(bundle));
+    memset(&status, 0, sizeof(status));
+
+    esp_err_t err = cert_store_load(&bundle, &status);
+    if (err == ESP_OK && status.legacy_nvs) {
+        /* 旧 NVS 读取器已经把带 NUL 的缓冲放进 s_ca/s_cert/s_key。 */
+        if (s_ca != NULL && s_cert != NULL && s_key != NULL) {
             out->ca_pem   = s_ca;   out->ca_len   = s_ca_len;
             out->cert_pem = s_cert; out->cert_len = s_cert_len;
             out->key_pem  = s_key;  out->key_len  = s_key_len;
+            ESP_LOGW(TAG, "证书材料来自旧 NVS 命名空间 '%s'（迁移期；certs 分区未铺开或无有效槽）",
+                     CONFIG_EHOME_DEVICE_LINK_NVS_NS);
             return ESP_OK;
         }
+        err = ESP_ERR_NOT_FOUND;
+    } else if (err == ESP_OK) {
+        esp_err_t e = devlink_pem_copy_terminated(&s_ca, &s_ca_len,
+                                                  bundle.ca_pem, bundle.ca_len);
+        if (e == ESP_OK) {
+            e = devlink_pem_copy_terminated(&s_cert, &s_cert_len,
+                                            bundle.cert_pem, bundle.cert_len);
+        }
+        if (e == ESP_OK) {
+            e = devlink_pem_copy_terminated(&s_key, &s_key_len,
+                                            bundle.key_pem, bundle.key_len);
+        }
+        cert_store_bundle_free(&bundle);
+        if (e == ESP_OK) {
+            out->ca_pem   = s_ca;   out->ca_len   = s_ca_len;
+            out->cert_pem = s_cert; out->cert_len = s_cert_len;
+            out->key_pem  = s_key;  out->key_len  = s_key_len;
+            ESP_LOGI(TAG, "证书材料来自 certs 分区槽 %s（epoch=%u）",
+                     cert_store_slot_name(status.active), (unsigned)status.epoch);
+            return ESP_OK;
+        }
+        devlink_free_certs();
+        err = e;
+    } else {
+        ESP_LOGW(TAG, "cert_store_load 不可用（%s），尝试内嵌副本", esp_err_to_name(err));
     }
-
-    /* NVS 不可用（命名空间不存在 / key 缺失 / 超上限）—— 记下真实原因再试内嵌。
-     * 两条日志的差别是排障时最先要看的：NOT_FOUND=没铺证书，INVALID_SIZE=证书过大。 */
-    ESP_LOGW(TAG, "NVS 证书不可用（err=0x%x），尝试内嵌副本", err);
 
     /* 已经 malloc 出来的部分要回收，否则走内嵌路径会泄漏。 */
     devlink_free_certs();
@@ -821,7 +882,7 @@ static esp_err_t devlink_load_certs(tls_esp_certs_t *out)
     esp_err_t eerr = devlink_load_embedded_certs(out);
     if (eerr == ESP_OK) return ESP_OK;
 
-    /* 两条路都不通：如实返回 NVS 的错误码。 */
+    /* 两条路都不通：如实返回前一条路（cert_store/旧 NVS）的错误码。 */
     return err;
 }
 
@@ -830,6 +891,45 @@ static void devlink_free_certs(void)
     free(s_ca);   s_ca = NULL;   s_ca_len = 0;
     free(s_cert); s_cert = NULL; s_cert_len = 0;
     free(s_key);  s_key = NULL;  s_key_len = 0;
+}
+
+/**
+ * 旧 NVS `eh_tls` 读取器（迁移期兼容；方案 §5.2）。
+ *
+ * 仅当 certs 分区不存在或两槽都非法时由 cert_store_load 回调。
+ * 分配的所有权放在本文件：读取器把带 NUL 的缓冲写进 s_ca/s_cert/s_key，
+ * 由 devlink_free_certs 统一释放；cert_store_bundle_free 不碰它们
+ * （cert_store_load 在旧路径把 owned_arena 置 NULL）。
+ *
+ * ⚠ 键名/命名空间是跨语言契约（tools/check_cert_nvs_contract.py 按本文件扫描）：
+ * 必须保持对 ca / cert / key 三个键的 nvs_read_blob_alloc 调用形态，
+ * 注释里也不要写出完整的调用字面量（扫描按字面量匹配）。 */
+static esp_err_t devlink_legacy_nvs_loader(void *ctx, cert_bundle_t *out)
+{
+    (void)ctx;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(CONFIG_EHOME_DEVICE_LINK_NVS_NS, NVS_READONLY, &h);
+    if (err != ESP_OK) return err;
+
+    err = nvs_read_blob_alloc(h, "ca",   &s_ca,   &s_ca_len);
+    if (err == ESP_OK) err = nvs_read_blob_alloc(h, "cert", &s_cert, &s_cert_len);
+    if (err == ESP_OK) err = nvs_read_blob_alloc(h, "key",  &s_key,  &s_key_len);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        /* 已读到的部分要回收，否则回退内嵌路径会泄漏。 */
+        devlink_free_certs();
+        return err;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->ca_pem   = s_ca;   out->ca_len   = s_ca_len;
+    out->cert_pem = s_cert; out->cert_len = s_cert_len;
+    out->key_pem  = s_key;  out->key_len  = s_key_len;
+    out->has_ble_auth_key = false;
+    out->epoch = 0;
+    return ESP_OK;
 }
 
 /* ── SNTP：sntp_mgr 的真 I/O 适配器 ──
@@ -925,6 +1025,232 @@ static bool devext_psram_available(void)
 {
     return heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
 }
+
+/* 定义在本文件更下方（保持原顺序）；试连/重连接口需要先看到原型。 */
+static bool devlink_wanted(void);
+
+/* ── 运行期连接配置 / 证书重载（task-2）──
+ *
+ * 安全点语义：device_link_apply_cfg / device_link_reload_certs 只登记请求并
+ * 返回，由链路任务在下一轮循环开头拆旧会话、按新配置/新证书重建 —— 绝不在
+ * 调用方上下文里销毁正在被 session_poll 使用的会话（悬空指针）。 */
+static link_cfg_t s_link_cfg;
+static bool       s_link_cfg_valid;
+static link_cfg_t s_pending_cfg;
+static bool       s_pending_cfg_valid;
+static bool       s_reload_certs_pending;
+static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
+static tls_esp_config_t *s_tls_cfg;
+
+/* 试连最近一次失败原因（诊断/ACK error_msg 用；成功时为 "OK"）。 */
+static char s_trial_reason[96] = "not attempted";
+
+static void devlink_set_trial_reason(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s_trial_reason, sizeof(s_trial_reason), fmt, ap);
+    va_end(ap);
+}
+
+/** 读生效连接配置（NVS 覆盖值优先，否则编译期默认；失败也回退默认）。 */
+static void devlink_load_link_cfg(void)
+{
+    esp_err_t err = link_cfg_load(&s_link_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "link_cfg_load 失败（%s）—— 回退编译期默认值", esp_err_to_name(err));
+        (void)link_cfg_load_defaults(&s_link_cfg);
+    }
+    s_link_cfg_valid = true;
+    ESP_LOGI(TAG, "连接配置：%s:%u（来源=%s）",
+             s_link_cfg.host, (unsigned)s_link_cfg.port,
+             link_cfg_source_name(link_cfg_get_source()));
+}
+
+/** 用当前证书材料 + 给定 host/port 构造 tls_esp 配置（浅拷贝证书指针，由本文件持有）。 */
+static tls_esp_config_t *devlink_tls_config_build(const link_cfg_t *cfg)
+{
+    if (cfg == NULL) return NULL;
+    tls_esp_config_t tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.host = cfg->host;
+    tcfg.port = cfg->port;
+    tcfg.timeout_ms = CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS;
+    tcfg.certs.ca_pem   = s_ca;   tcfg.certs.ca_len   = s_ca_len;
+    tcfg.certs.cert_pem = s_cert; tcfg.certs.cert_len = s_cert_len;
+    tcfg.certs.key_pem  = s_key;  tcfg.certs.key_len  = s_key_len;
+    tcfg.now_epoch = devlink_now_epoch;
+    return tls_esp_config_new(&tcfg);
+}
+
+/** 用已分配好的缓冲 + tls 配置构造会话。 */
+static session_t *devlink_session_build(tls_esp_config_t *tls_cfg)
+{
+    session_config_t scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.io = tls_esp_io();
+    scfg.io_ctx = tls_cfg;
+    scfg.max_payload = (uint32_t)CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD;
+    scfg.rx_buf = s_rx_buf;
+    scfg.rx_buf_cap = CONFIG_EHOME_DEVICE_LINK_RX_BUF;
+    scfg.delim_buf = s_delim_buf;
+    scfg.delim_buf_cap = (size_t)device_link_delim_bytes(
+        (uint32_t)CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD);
+    scfg.now_ms = devlink_now_ms;
+    scfg.rand_permille = devlink_rand_permille;
+    scfg.on_msg = devlink_on_msg;
+    scfg.on_msg_ctx = NULL;
+    return session_create(&scfg);
+}
+
+/** 把候选证书包拷成三段 NUL 结尾的 PEM（esp-tls 契约），共用一个 arena。 */
+static esp_err_t devlink_trial_certs_prepare(const cert_bundle_t *candidate,
+                                             tls_esp_certs_t *out, uint8_t **arena_out)
+{
+    if (candidate == NULL || out == NULL || arena_out == NULL) return ESP_ERR_INVALID_ARG;
+    if (candidate->ca_pem == NULL || candidate->ca_len == 0 ||
+        candidate->cert_pem == NULL || candidate->cert_len == 0 ||
+        candidate->key_pem == NULL || candidate->key_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (candidate->ca_len > CERT_PEM_MAX_BYTES ||
+        candidate->cert_len > CERT_PEM_MAX_BYTES ||
+        candidate->key_len > CERT_PEM_MAX_BYTES) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    const size_t ca_cap   = candidate->ca_len + 1u;
+    const size_t cert_cap = candidate->cert_len + 1u;
+    const size_t key_cap  = candidate->key_len + 1u;
+    const size_t total = ca_cap + cert_cap + key_cap;
+    uint8_t *arena = (uint8_t *)malloc(total);
+    if (arena == NULL) return ESP_ERR_NO_MEM;
+
+    uint8_t *p = arena;
+    memcpy(p, candidate->ca_pem, candidate->ca_len);
+    p[candidate->ca_len] = 0;
+    out->ca_pem = p; out->ca_len = ca_cap;
+    p += ca_cap;
+    memcpy(p, candidate->cert_pem, candidate->cert_len);
+    p[candidate->cert_len] = 0;
+    out->cert_pem = p; out->cert_len = cert_cap;
+    p += cert_cap;
+    memcpy(p, candidate->key_pem, candidate->key_len);
+    p[candidate->key_len] = 0;
+    out->key_pem = p; out->key_len = key_cap;
+
+    *arena_out = arena;
+    return ESP_OK;
+}
+
+int device_link_try_connect_with(const struct cert_bundle *candidate)
+{
+    if (!devlink_wanted()) {
+        devlink_set_trial_reason("device link disabled");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    tls_esp_certs_t certs;
+    memset(&certs, 0, sizeof(certs));
+    uint8_t *arena = NULL;
+    esp_err_t err = devlink_trial_certs_prepare((const cert_bundle_t *)candidate,
+                                                &certs, &arena);
+    if (err != ESP_OK) {
+        devlink_set_trial_reason("invalid candidate (%s)", esp_err_to_name(err));
+        return err;
+    }
+
+    link_cfg_t cfg;
+    bool have_cfg = false;
+    portENTER_CRITICAL(&s_link_lock);
+    if (s_link_cfg_valid) {
+        cfg = s_link_cfg;
+        have_cfg = true;
+    }
+    portEXIT_CRITICAL(&s_link_lock);
+    if (!have_cfg && link_cfg_load(&cfg) != ESP_OK) {
+        free(arena);
+        devlink_set_trial_reason("link config unavailable");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* C6/S3 内部 RAM 余量提示：试连与在役会话**同时**持有 mbedTLS 记录缓冲
+     * （IN + OUT，默认 8192+4096）。连最大一笔都放不下时直接如实失败，
+     * 不去触发一次可能把别处挤垮的分配。 */
+#if defined(CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN) && defined(CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN)
+    const size_t record_bytes = (size_t)CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN +
+                                (size_t)CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN;
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (largest < record_bytes) {
+        free(arena);
+        devlink_set_trial_reason("insufficient internal RAM for concurrent TLS (largest=%u need=%u)",
+                                 (unsigned)largest, (unsigned)record_bytes);
+        ESP_LOGE(TAG, "证书试连中止：%s", s_trial_reason);
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "证书试连前内部堆：free=%u largest=%u（并发 TLS 需至少 %u）",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)largest, (unsigned)record_bytes);
+#endif
+
+    tls_esp_config_t tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.host = cfg.host;
+    tcfg.port = cfg.port;
+    tcfg.timeout_ms = CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS;
+    tcfg.certs = certs;
+    tcfg.now_epoch = devlink_now_epoch;
+
+    ESP_LOGI(TAG, "证书试连：%s:%u（候选材料；当前会话保持不动）",
+             cfg.host, (unsigned)cfg.port);
+    bool hard_fatal = false;
+    void *conn = tls_esp_connect(&tcfg, &hard_fatal);
+    free(arena);
+    if (conn == NULL) {
+        devlink_set_trial_reason("tls handshake failed (hard_fatal=%d)", hard_fatal ? 1 : 0);
+        ESP_LOGW(TAG, "证书试连失败：%s", s_trial_reason);
+        return ESP_FAIL;
+    }
+    tls_esp_close(conn);
+    devlink_set_trial_reason("OK");
+    ESP_LOGI(TAG, "证书试连成功（mTLS 握手完成）");
+    return ESP_OK;
+}
+
+const char *device_link_try_connect_reason(void)
+{
+    return s_trial_reason;
+}
+
+int device_link_apply_cfg(const struct link_cfg *cfg)
+{
+    if (cfg == NULL) return ESP_ERR_INVALID_ARG;
+    const link_cfg_t *c = (const link_cfg_t *)cfg;
+    if (!link_cfg_validate(c)) return ESP_ERR_INVALID_ARG;
+    if (!devlink_wanted() || s_session == NULL) return ESP_ERR_INVALID_STATE;
+
+    portENTER_CRITICAL(&s_link_lock);
+    s_pending_cfg = *c;
+    s_pending_cfg_valid = true;
+    portEXIT_CRITICAL(&s_link_lock);
+
+    ESP_LOGI(TAG, "已登记新连接配置：%s:%u（链路任务安全点重连）",
+             c->host, (unsigned)c->port);
+    return ESP_OK;
+}
+
+int device_link_reload_certs(void)
+{
+    if (!devlink_wanted() || s_session == NULL) return ESP_ERR_INVALID_STATE;
+
+    portENTER_CRITICAL(&s_link_lock);
+    s_reload_certs_pending = true;
+    portEXIT_CRITICAL(&s_link_lock);
+
+    ESP_LOGI(TAG, "已登记证书重载（链路任务安全点重建会话）");
+    return ESP_OK;
+}
+
 static const char *s_state_txt = "NONE";
 static sntp_mgr_state_t s_sntp_last = SNTP_MGR_DISABLED;
 
@@ -1116,7 +1442,7 @@ static void devlink_task(void *arg)
     s_state_txt = session_state_name(last);
 
     ESP_LOGI(TAG, "3.0 链路任务启动：host=%s port=%d max_payload=%d 初始状态=%s",
-             CONFIG_EHOME_DEVICE_LINK_HOST, (int)CONFIG_EHOME_DEVICE_LINK_PORT,
+             s_link_cfg.host, (int)s_link_cfg.port,
              (int)CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD, s_state_txt);
 
     for (;;) {
@@ -1153,6 +1479,111 @@ static void devlink_task(void *arg)
                          (unsigned long long)epoch);
                 s_sntp_last = sst;
             }
+        }
+
+        /* ── 安全点：应用挂起的连接配置 / 证书重载（task-2）──
+         * 由 BLE 任务（SET_LINK_CFG / CERT_COMMIT）或 CERT_PUSH 处理路径登记；
+         * 在这里拆旧会话再重建，避免在调用方上下文里销毁正在被 session_poll
+         * 使用的会话。配置/证书变化后重置握手代际，让 Hello 在新会话重发。 */
+        {
+            bool do_reload = false;
+            bool do_cfg = false;
+            link_cfg_t new_cfg;
+            memset(&new_cfg, 0, sizeof(new_cfg));
+            portENTER_CRITICAL(&s_link_lock);
+            do_reload = s_reload_certs_pending;
+            s_reload_certs_pending = false;
+            if (s_pending_cfg_valid) {
+                new_cfg = s_pending_cfg;
+                s_pending_cfg_valid = false;
+                do_cfg = true;
+            }
+            portEXIT_CRITICAL(&s_link_lock);
+
+            if (do_reload || do_cfg) {
+                ESP_LOGI(TAG, "重建设备链路：cfg_change=%d reload_certs=%d",
+                         (int)do_cfg, (int)do_reload);
+                if (s_session != NULL) {
+                    session_destroy(s_session);
+                    s_session = NULL;
+                    s = NULL;
+                }
+                if (s_tls_cfg != NULL) {
+                    tls_esp_config_free(s_tls_cfg);
+                    s_tls_cfg = NULL;
+                }
+
+                if (do_reload) {
+                    /* 先保留旧材料：重载失败时恢复它，绝不因为一次读失败把设备
+                     * 变成“无证书”而永久 FATAL。 */
+                    uint8_t *old_ca = s_ca; size_t old_ca_len = s_ca_len;
+                    uint8_t *old_cert = s_cert; size_t old_cert_len = s_cert_len;
+                    uint8_t *old_key = s_key; size_t old_key_len = s_key_len;
+                    s_ca = NULL; s_ca_len = 0;
+                    s_cert = NULL; s_cert_len = 0;
+                    s_key = NULL; s_key_len = 0;
+
+                    tls_esp_certs_t certs;
+                    memset(&certs, 0, sizeof(certs));
+                    esp_err_t cerr = devlink_load_certs(&certs);
+                    if (cerr == ESP_OK) {
+                        free(old_ca); free(old_cert); free(old_key);
+                        ESP_LOGI(TAG, "证书已重载（新会话将使用新证书）");
+                    } else {
+                        ESP_LOGE(TAG, "证书重载失败（%s）—— 恢复上一套材料，避免失联",
+                                 esp_err_to_name(cerr));
+                        devlink_free_certs();
+                        s_ca = old_ca; s_ca_len = old_ca_len;
+                        s_cert = old_cert; s_cert_len = old_cert_len;
+                        s_key = old_key; s_key_len = old_key_len;
+                    }
+                }
+
+                if (do_cfg) {
+                    portENTER_CRITICAL(&s_link_lock);
+                    s_link_cfg = new_cfg;
+                    s_link_cfg_valid = true;
+                    portEXIT_CRITICAL(&s_link_lock);
+                }
+
+                s_tls_cfg = devlink_tls_config_build(&s_link_cfg);
+                if (s_tls_cfg == NULL) {
+                    ESP_LOGE(TAG, "重建链路失败：tls_esp_config_new 失败（内存？）");
+                    s_prev_state = SESSION_DOWN;
+                    s_hello_sent = false;
+                    portENTER_CRITICAL(&s_link_lock);
+                    s_reload_certs_pending = true;
+                    portEXIT_CRITICAL(&s_link_lock);
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    continue;
+                }
+                s_session = devlink_session_build(s_tls_cfg);
+                if (s_session == NULL) {
+                    ESP_LOGE(TAG, "重建链路失败：session_create 失败（参数/内存）");
+                    tls_esp_config_free(s_tls_cfg);
+                    s_tls_cfg = NULL;
+                    s_prev_state = SESSION_DOWN;
+                    s_hello_sent = false;
+                    portENTER_CRITICAL(&s_link_lock);
+                    s_reload_certs_pending = true;
+                    portEXIT_CRITICAL(&s_link_lock);
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    continue;
+                }
+                s = s_session;
+                last = SESSION_DOWN;
+                s_prev_state = SESSION_DOWN;
+                s_hello_sent = false;
+                ESP_LOGI(TAG, "设备链路已重建：host=%s port=%u",
+                         s_link_cfg.host, (unsigned)s_link_cfg.port);
+            }
+        }
+
+        /* 重建失败后 s_session 为 NULL：不要拿 NULL 去 session_poll，
+         * 等下一轮重试（失败分支已重新登记 reload 标志）。 */
+        if (s_session == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
         }
 
         /* 网络没起来就不去连 —— 否则每次 session_poll 都白走一遍连接失败/退避，
@@ -1281,7 +1712,7 @@ static void devlink_task(void *arg)
                      (unsigned)session_reconnect_attempt(s));
             if (st == SESSION_FATAL) {
                 ESP_LOGE(TAG, "FATAL：重试无意义（证书/配置类）。"
-                              "请确认 NVS 命名空间 '%s' 里已铺开 ca/cert/key；"
+                              "请确认 certs 分区槽或旧 NVS 命名空间 '%s' 里已铺开 ca/cert/key；"
                               "时间源状态见上面的 SNTP 日志（now_epoch=%s）",
                          CONFIG_EHOME_DEVICE_LINK_NVS_NS,
                          (s_sntp != NULL) ? sntp_mgr_state_name(sntp_mgr_state(s_sntp))
@@ -1377,7 +1808,16 @@ void device_link_wiring_init(void)
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     }
 
-    /* ── 3) 证书 ── */
+    /* ── 3) 证书（certs 分区双槽；旧 NVS / 内嵌作为兜底）── */
+    /* 绑定 certs 分区后端，并注入旧 NVS eh_tls 兼容读取器（迁移期）。 */
+    cert_store_set_legacy_loader(devlink_legacy_nvs_loader, NULL);
+    {
+        esp_err_t cs_err = cert_store_init();
+        if (cs_err != ESP_OK) {
+            ESP_LOGW(TAG, "cert_store_init：%s（certs 分区不存在/不可用时回退旧 NVS/内嵌）",
+                     esp_err_to_name(cs_err));
+        }
+    }
     tls_esp_certs_t certs;
     memset(&certs, 0, sizeof(certs));
     esp_err_t cerr = devlink_load_certs(&certs);
@@ -1385,8 +1825,8 @@ void device_link_wiring_init(void)
         ESP_LOGW(TAG, "未取到完整证书材料（%s）：照常构造 ⇒ 由 tls_guard 判为 "
                       "hard_fatal ⇒ SESSION_FATAL（不重试，避免把'没铺开'掩盖成'网络抖动'）",
                  esp_err_to_name(cerr));
-        ESP_LOGW(TAG, "铺开步骤：把 ca/cert/key 三个 blob 写进 NVS 命名空间 '%s'"
-                      "（设计指定加密分区，该分区尚未实现）",
+        ESP_LOGW(TAG, "铺开步骤：通过 CERT_PUSH / BLE 证书推送写入 certs 分区；"
+                      "旧布局设备可继续把 ca/cert/key 写进 NVS 命名空间 '%s'",
                  CONFIG_EHOME_DEVICE_LINK_NVS_NS);
     }
 
@@ -1420,47 +1860,28 @@ void device_link_wiring_init(void)
 
     log_link_heap("certs:done");
 
-    /* ── 4) tls_esp 配置 ── */
-    tls_esp_config_t tcfg;
-    memset(&tcfg, 0, sizeof(tcfg));
-    tcfg.host = CONFIG_EHOME_DEVICE_LINK_HOST;
-    tcfg.port = (uint16_t)CONFIG_EHOME_DEVICE_LINK_PORT;
-    tcfg.timeout_ms = CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS;
-    tcfg.certs = certs;
-    /* now_epoch 接到 SNTP。取不到时间时它返回 **0**（而不是"看起来合理"的
+    /* ── 4) 连接配置（NVS link_cfg 覆盖值，无则编译期默认）── */
+    devlink_load_link_cfg();
+
+    /* ── 5) tls_esp 配置 ──
+     * now_epoch 接到 SNTP。取不到时间时它返回 **0**（而不是"看起来合理"的
      * 时间），于是 tls_guard 把证书类失败判为**可自愈**而不是致命 ——
      * 见 §52.2 的分级意图。 */
-    tcfg.now_epoch = devlink_now_epoch;
-
-    tls_esp_config_t *tls_cfg = tls_esp_config_new(&tcfg);
+    tls_esp_config_t *tls_cfg = devlink_tls_config_build(&s_link_cfg);
     if (tls_cfg == NULL) {
         ESP_LOGE(TAG, "tls_esp_config_new 失败（内存？）");
         devlink_free_certs();
         return;
     }
+    s_tls_cfg = tls_cfg;
     log_link_heap("tls_cfg:new");
 
-    /* ── 5) session ── */
-    session_config_t scfg;
-    memset(&scfg, 0, sizeof(scfg));
-    scfg.io = tls_esp_io();
-    scfg.io_ctx = tls_cfg;
-    scfg.max_payload = (uint32_t)CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD;
-    scfg.rx_buf = s_rx_buf;
-    scfg.rx_buf_cap = CONFIG_EHOME_DEVICE_LINK_RX_BUF;
-    /* task-34：定界器缓冲也由这里提供（放在哪个池由 devlink_buf_place 决定）。 */
-    scfg.delim_buf = s_delim_buf;
-    scfg.delim_buf_cap = (size_t)device_link_delim_bytes(
-        (uint32_t)CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD);
-    scfg.now_ms = devlink_now_ms;
-    scfg.rand_permille = devlink_rand_permille;
-    scfg.on_msg = devlink_on_msg;
-    scfg.on_msg_ctx = NULL;
-
-    s_session = session_create(&scfg);
+    /* ── 6) session ── */
+    s_session = devlink_session_build(tls_cfg);
     if (s_session == NULL) {
         ESP_LOGE(TAG, "session_create 失败（参数/内存）");
         tls_esp_config_free(tls_cfg);
+        s_tls_cfg = NULL;
         devlink_free_certs();
         return;
     }
@@ -1483,6 +1904,7 @@ void device_link_wiring_init(void)
         session_destroy(s_session);
         s_session = NULL;
         tls_esp_config_free(tls_cfg);
+        s_tls_cfg = NULL;
         devlink_free_certs();
         return;
     }
