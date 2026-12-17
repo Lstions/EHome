@@ -501,6 +501,49 @@ var (
 		Help: "Total device op ACKs for an unknown or already-expired request",
 	})
 
+	// --- certificate rotation (CERT_PUSH 0x24 / CERT_PUSH_ACK 0x25) ---
+	//
+	// These count the same four facts the device-op metrics do, and for the same
+	// reason (P1: an unanswered request is NOT a failed one -- the device may be
+	// running the new certificate and only the ACK was lost). "Which nodes have
+	// an unanswered rotation" is the query an operator runs before switching the
+	// server to trust only the new CA, so it must be a counter, not a log grep.
+
+	CertPushSentTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ehome_cert_push_sent_total",
+		Help: "Total CERT_PUSH frames handed to a device transport",
+	})
+
+	CertPushAckTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ehome_cert_push_ack_total",
+		Help: "Total CERT_PUSH_ACK frames received, by device verdict",
+	}, []string{"status"})
+
+	CertPushUnackedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ehome_cert_push_unacked_total",
+		Help: "Total CERT_PUSH frames that were never acknowledged (outcome unknown)",
+	})
+
+	CertPushSendFailedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ehome_cert_push_send_failed_total",
+		Help: "Total CERT_PUSH frames that could not be handed to a device transport",
+	})
+
+	CertPushRefusedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ehome_cert_push_refused_total",
+		Help: "Total CERT_PUSH requests refused locally because the node already had one in flight",
+	})
+
+	CertPushBadAckTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ehome_cert_push_bad_ack_total",
+		Help: "Total malformed CERT_PUSH_ACK frames dropped",
+	})
+
+	CertPushStaleAckTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "ehome_cert_push_stale_ack_total",
+		Help: "Total CERT_PUSH_ACK frames for a push with no pending attempt (server restarted or expired)",
+	})
+
 	// AutomationEventsTotal 按 result 统计已落库的自动化事件。
 	//
 	// 为什么必须有（2026-11-18 生产事故）：自动化失败曾静默 11 小时 ——

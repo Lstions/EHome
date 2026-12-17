@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"ehome/backend/internal/certmgr"
 	"ehome/backend/internal/commandexec"
 	"ehome/backend/internal/config"
 	"ehome/backend/internal/databus"
@@ -101,6 +102,14 @@ type Manager struct {
 	// request that triggered them (request_id -> chan i2cScanResult).
 	scanWaiters sync.Map
 	commandExec *commandexec.Service
+
+	// certMgr 证书轮换服务（CERT_PUSH / CERT_PUSH_ACK 0x24/0x25 的
+	// 服务端一半）。由 main.go 经 SetCertManager 注入；nil = 该部署未启用
+	// 证书管理（API-only / 单测），此时 ACK 帧只记日志不处理。
+	//
+	// 为什么注入而不是在 nodemgr 里 new：证书库存/校验/签发属于 certmgr，
+	// nodemgr 只负责「把收到的帧交给它」——与 otaMgr / commandExec 同一范式。
+	certMgr *certmgr.Manager
 
 	// parserConsumers 持有所有 sensor_parser 消费者引用, 供 setter
 	// 在 NewManager 之后注入 alert/automation/latest sink (并发安全: setter 与
@@ -411,6 +420,22 @@ func (m *Manager) SetCommandExecutionService(service *commandexec.Service) {
 	m.commandExec = service
 }
 
+// SetCertManager injects the certificate rotation service. Must be called
+// before Start (main.go wires it right after construction).
+//
+// nil is a supported state: a deployment without certificate management still
+// receives 0x25 frames from devices that were provisioned elsewhere, and those
+// must be logged and dropped rather than panic.
+func (m *Manager) SetCertManager(mgr *certmgr.Manager) {
+	m.certMgr = mgr
+}
+
+// CertManager exposes the certificate service (API handlers construct their
+// routes from it; nil means the feature is not configured on this deployment).
+func (m *Manager) CertManager() *certmgr.Manager {
+	return m.certMgr
+}
+
 // HandleMessage processes incoming MQTT messages from devices
 // HandleMessage is the 2.x (MQTT) entry point: the topic carries the node id.
 //
@@ -516,6 +541,11 @@ func (m *Manager) HandleFrame(deviceID string, msgType uint8, payload []byte) {
 		m.handleDiagReport(deviceID, payload)
 	case frame.MsgMemRpt:
 		m.handleMemReport(deviceID, payload)
+	case frame.MsgCertPushAck:
+		// CERT_PUSH_ACK (0x25). The certificate manager owns convergence; this
+		// is only the routing decision, so a malformed ACK is logged and dropped
+		// instead of tearing down the session (handler never returns fatally).
+		m.handleCertPushAck(deviceID, payload)
 
 	// Unimplemented message types — log warning, no panic
 	case frame.MsgConfigMfst:

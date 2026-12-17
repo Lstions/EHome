@@ -15,6 +15,7 @@
 package testutil
 
 import (
+	"ehome/backend/internal/certmgr"
 	"ehome/backend/internal/dbschema"
 	"fmt"
 	"os"
@@ -98,6 +99,10 @@ var allModels = []interface{}{
 	&models.SourceGroupMember{},
 	&models.SourceGroupFailoverLog{},
 	&models.SourceGroupHealth{},
+	// 证书轮换与 BLE 鉴权密钥 (方案 v0.2 §5 / §6.2; 与生产 AutoMigrate 列表同步)
+	&certmgr.DeviceCertificate{},
+	&certmgr.DeviceBLEAuthKey{},
+	&certmgr.DeviceCertPush{},
 }
 
 // OpenTestDB opens a test database based on EHOME_TEST_DB env var.
@@ -141,6 +146,11 @@ func openSQLite(t *testing.T) *gorm.DB {
 	// SG-04「两库各跑」会在 SQLite 测试库假绿。
 	if err := dbschema.EnsureSourceGroupSchema(db); err != nil {
 		t.Fatalf("sqlite source_group schema: %v", err)
+	}
+	// 证书清单单调性/唯一 active 索引：与生产启动共用同一函数（缺这一处
+	// 部分唯一索引只会在 PG 存在，SQLite 用例假绿）。
+	if err := dbschema.EnsureDeviceCertificateSchema(db); err != nil {
+		t.Fatalf("sqlite device certificate schema: %v", err)
 	}
 	// 固件身份 schema（方案 §5.6 / 附录 B）：与生产启动**同一组函数**。
 	// 缺这一处，uq_firmwares_elf 只在生产库存在 ⇒ AC-7/IT-MIG-* 在 SQLite 上假绿。
@@ -709,6 +719,10 @@ func openPostgres(t *testing.T) *gorm.DB {
 
 	if err := db.AutoMigrate(allModels...); err != nil {
 		t.Fatalf("postgres automigrate: %v", err)
+	}
+	// 证书清单 schema：与 SQLite 分支、生产启动同一函数。
+	if err := dbschema.EnsureDeviceCertificateSchema(db); err != nil {
+		t.Fatalf("postgres device certificate schema: %v", err)
 	}
 	// 固件身份 schema：与 SQLite 分支、生产启动**同一组函数**（方案 §5.6）。
 	// 两库都建出 uq_firmwares_elf，AC-7 才有证据。

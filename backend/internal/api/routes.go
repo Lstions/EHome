@@ -9,6 +9,7 @@ import (
 	authservice "ehome/backend/internal/auth"
 	"ehome/backend/internal/automation"
 	"ehome/backend/internal/buildinfo"
+	"ehome/backend/internal/certmgr"
 	"ehome/backend/internal/commandexec"
 	"ehome/backend/internal/datasource"
 	"ehome/backend/internal/deviceaction"
@@ -101,6 +102,11 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 	// 经 *sensorfield.Registry option 注入 (main.go); 未注入时四条 /sensor-fields
 	// 路由注册显式 503 占位，保持路由存在且不 nil 解引用 panic。
 	var fieldResolver *sensorfield.Registry
+	// certMgr 证书轮换/库存 + BLE 鉴权密钥服务 (方案 v0.2 §5 / §6.2)。
+	// 经 *certmgr.Manager option 注入 (main.go)；未注入时回落到
+	// nodeMgr.CertManager()，两者都为空则 /nodes/:id/certificates* 与
+	// /nodes/:id/ble-auth-key 注册显式 503 占位（不 404、不 nil panic）。
+	var certMgr *certmgr.Manager
 	for _, option := range options {
 		switch value := option.(type) {
 		case ControlPolicy:
@@ -123,9 +129,14 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 			notifyDispatcher = value
 		case *sensorfield.Registry:
 			fieldResolver = value
+		case *certmgr.Manager:
+			certMgr = value
 		case alertEvaluator:
 			alertEvaluatorOpt = value
 		}
+	}
+	if certMgr == nil && nodeMgr != nil {
+		certMgr = nodeMgr.CertManager()
 	}
 	controlPolicy = resolveControlPolicy(controlPolicy)
 	// 构建 id 响应头（§6.4 通道 1）：必须挂在所有路由之前 —— 挂在业务组里会让
@@ -190,6 +201,9 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 		// separately from registerNodeRoutes because it is the only node route
 		// that performs a synchronous, acknowledged downlink.
 		registerNodeDeviceOpRoutes(v1, db, nodeMgr)
+		// 证书库存 / CERT_PUSH 下发 / BLE 鉴权密钥 (方案 v0.2 §5 / §6.2)。
+		// certMgr 未注入时这些路由仍注册并返回 503。
+		registerCertRoutes(v1, db, nodeMgr, certMgr)
 		registerEdgeDeviceRoutes(v1, db, nodeMgr, driverRegistry)
 		// 电量预测（还要多久用完 / 还要多久充满）：GET /edge-devices/:id/energy-forecast。
 		// 只读端点，数据取自 telemetry_rollup_1m 的分钟桶（原始帧 24h@1Hz 会超

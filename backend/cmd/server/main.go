@@ -563,6 +563,20 @@ func main() {
 	otaMgr := ota.NewManager(db, publisher, wsHub, ota.WithFirmwareURLIssuer(api.NewOtaFirmwareURLIssuer()))
 	offlineDetector := offlinedetector.NewDetector(db, wsHub)
 	nodeMgr := nodemgr.NewManager(db, publisher, wsHub, offlineDetector, otaMgr, driverRegistry)
+	// 证书轮换 / 库存 + BLE 鉴权密钥服务 (方案 v0.2 §5 / §6.2)。
+	// 必须在监听启动前构造并注入：设备一连上就可能发 CERT_PUSH_ACK，而
+	// SetCertManager 晚于监听会让首批 ACK 落进 "no certificate manager" 丢弃分支。
+	certMgr, err := buildCertManager(cfg, db, publisher)
+	if err != nil {
+		logger.Fatalf("Certificate service startup failed: %v", err)
+	}
+	nodeMgr.SetCertManager(certMgr)
+	certCtx, certStop := context.WithCancel(context.Background())
+	defer certStop()
+	certMgr.Start(certCtx)
+	logger.Infof("Certificate service ready: trusted_ca=%d device_trust_ca=%d issuing_ca=%v private_key_encrypted=%v",
+		len(certMgr.TrustedCAs()), len(certMgr.DeviceTrustPEM()) > 0,
+		certMgr.HasIssuingCA(), certMgr.EncryptsPrivateKeys())
 	// 数据层时序化 (v3.4 §3.2.4): 最新值缓存回调接线 (api 包函数, 避免包依赖环)。
 	// Bring up the 3.0 listener now that FrameHandler exists. It uses the SAME
 	// registry the bridge above holds, so a device that authenticates becomes
@@ -1064,7 +1078,7 @@ func main() {
 	// RawDiagnosticsEnabled 是**代码字面量**，不是环境变量（2026-11-14）：
 	// 生产的取值从未被切换过；保留策略字段只是为了让「未审计的 raw 读写面」
 	// 在源码里显式可见。要关掉它，改这一行并随代码评审。
-	api.SetupRoutes(r, db, wsHub, nodeMgr, otaMgr, driverRegistry, commandService, alertEvaluator, automationEvaluator, automationPlanner, datasourceSvc, sourceGroupSvc, notifyDispatcher, fieldResolver.registry, api.ControlPolicy{
+	api.SetupRoutes(r, db, wsHub, nodeMgr, otaMgr, driverRegistry, commandService, alertEvaluator, automationEvaluator, automationPlanner, datasourceSvc, sourceGroupSvc, notifyDispatcher, fieldResolver.registry, certMgr, api.ControlPolicy{
 		RawDiagnosticsEnabled: true,
 	})
 
@@ -1327,6 +1341,9 @@ func main() {
 
 	nodeMgr.Stop()
 	logger.Infof("Collector manager stopped")
+
+	certMgr.Stop()
+	logger.Infof("Certificate service stopped")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

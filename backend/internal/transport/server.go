@@ -35,8 +35,8 @@ import (
 	"go.uber.org/zap"
 	"net"
 	"strings"
-	"sync/atomic"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ehome/backend/pkg/protoframe"
@@ -304,6 +304,13 @@ func (s *Server) Close() error {
 // this purpose and many PKI setups now only populate SAN. The first non-empty
 // of (CN, SAN DNS, SAN email) wins; we do NOT concatenate, because a compound
 // identity would have to match on both sides and neither end knows the rule.
+//
+// NodeIDFromCert is the exported form for packages that must apply the SAME
+// identity rule outside the handshake (certmgr validates a bundle before
+// pushing it: a certificate whose CN is not the node id would authenticate as
+// a different device). One definition, two callers.
+func NodeIDFromCert(cert *x509.Certificate) (string, error) { return nodeIDFromCert(cert) }
+
 func nodeIDFromCert(cert *x509.Certificate) (string, error) {
 	if cert == nil {
 		return "", errors.New("transport: no client certificate")
@@ -363,7 +370,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			session.Close("connection closed")
 		}
 		_ = conn.Close()
-		if s.cfg.OnDisconnect != nil {
+		// Only a connection that actually became this node's session is a
+		// disconnect event. A CERT_PUSH trial connect (TLS only, no frame) or
+		// any other connection that never published a session must not emit a
+		// spurious offline event for the healthy main session.
+		if session != nil && s.cfg.OnDisconnect != nil {
 			s.cfg.OnDisconnect(nodeID, closeErr)
 		}
 	}()
@@ -401,31 +412,69 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// Registration happens BEFORE OnConnect: a hook that wants to send
 	// something immediately (a config sync, say) would otherwise find no
 	// session for the node that just connected.
-	session = NewSession(nodeID, conn, s.cfg.WriteTimeout)
-	if s.registry != nil {
-		s.registry.Register(session) // closes any previous session for this node
+	publish := func() {
+		if session != nil {
+			return
+		}
+		session = NewSession(nodeID, conn, s.cfg.WriteTimeout)
+		if s.registry != nil {
+			s.registry.Register(session) // closes any previous session for this node
+		}
+		if s.cfg.OnConnect != nil {
+			s.cfg.OnConnect(nodeID, conn.RemoteAddr().String())
+		}
+		s.cfg.Logger.Infow("transport: device connected", "node", nodeID, "remote", conn.RemoteAddr())
 	}
-	if s.cfg.OnConnect != nil {
-		s.cfg.OnConnect(nodeID, conn.RemoteAddr().String())
-	}
-	s.cfg.Logger.Infow("transport: device connected", "node", nodeID, "remote", conn.RemoteAddr())
 
-	closeErr = s.readLoop(conn, nodeID)
+	// Do not let a bare TLS handshake displace an existing session.
+	//
+	// CERT_PUSH trial-connect (device_link_try_connect_with) opens a SECOND
+	// mTLS connection with the same client certificate, completes the
+	// handshake, and closes it WITHOUT sending a Hello/frame -- the device then
+	// sends CERT_PUSH_ACK on its original main session. Publishing the trial
+	// connection at handshake time replaces and closes that main session, so
+	// the ACK never arrives and the push looks timed out even though the device
+	// installed the certificate.
+	//
+	// A second connection is therefore only a candidate until its first
+	// complete frame (normally Hello) proves it speaks the protocol; then it
+	// replaces the old session exactly as before. With no existing session
+	// there is nothing to displace, so keep the historical behaviour: register
+	// right after the handshake.
+	if s.registry != nil {
+		if _, exists := s.registry.Get(nodeID); exists {
+			s.cfg.Logger.Debugw("transport: second connection for node; deferring session replacement until first frame",
+				"node", nodeID, "remote", conn.RemoteAddr())
+		} else {
+			publish()
+		}
+	} else {
+		publish()
+	}
+
+	closeErr = s.readLoop(conn, nodeID, publish)
 	if closeErr != nil {
-		s.cfg.Logger.Infow("transport: device disconnected",
-			"node", nodeID, "err", closeErr)
+		if session == nil {
+			// Trial / abandoned connection: it never owned the node's session.
+			s.cfg.Logger.Debugw("transport: connection closed before its first frame (no session published)",
+				"node", nodeID, "remote", conn.RemoteAddr(), "err", closeErr)
+		} else {
+			s.cfg.Logger.Infow("transport: device disconnected",
+				"node", nodeID, "err", closeErr)
+		}
 	}
 	_ = conn.Close()
 }
 
 // readLoop delimits the stream into frames and dispatches them.
-func (s *Server) readLoop(conn net.Conn, nodeID string) error {
+func (s *Server) readLoop(conn net.Conn, nodeID string, onFirstFrame func()) error {
 	// buf accumulates bytes until a whole frame (header + payload + optional
 	// CRC) is present. A TCP read boundary means nothing: one Read may return
 	// half a header, and one frame may span many Reads. Treating a Read as a
 	// frame is exactly the firmware D-09 defect, mirrored on the server.
 	buf := make([]byte, 0, 32*1024)
 	tmp := make([]byte, 16*1024)
+	firstFrame := true
 
 	for {
 		if s.cfg.ReadTimeout > 0 {
@@ -492,6 +541,16 @@ func (s *Server) readLoop(conn net.Conn, nodeID string) error {
 				}
 			}
 			s.stats.Frames.Add(1)
+			if firstFrame {
+				firstFrame = false
+				if onFirstFrame != nil {
+					// A deferred candidate connection replaces the old session
+					// HERE, before its first frame is dispatched. Hello handling
+					// needs the session registered so the HelloAck can be sent
+					// back on this connection.
+					onFirstFrame()
+				}
+			}
 			if err := s.cfg.OnFrame(nodeID, h, payload); err != nil {
 				return fmt.Errorf("transport: onFrame: %w", err)
 			}

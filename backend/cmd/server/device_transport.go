@@ -51,17 +51,9 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 	if err != nil {
 		return nil, fmt.Errorf("device transport: load server keypair: %w", err)
 	}
-	caPEM, err := os.ReadFile(cfg.Device.ClientCAFile)
+	pool, err := loadClientCAPool(cfg.Device.EffectiveClientCAFiles())
 	if err != nil {
-		return nil, fmt.Errorf("device transport: read client CA: %w", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		// An empty pool would make every device certificate fail verification,
-		// i.e. the listener would accept nobody -- a silent total outage that
-		// looks like a certificate problem on the device side.
-		return nil, fmt.Errorf("device transport: client CA file %q contains no usable certificates",
-			cfg.Device.ClientCAFile)
+		return nil, err
 	}
 
 	srv, err := transport.New(transport.Config{
@@ -95,6 +87,33 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 		server:   srv,
 		stopFunc: cancel,
 	}, nil
+}
+
+// loadClientCAPool builds the mTLS client-verification pool from every
+// configured CA file (device.client_ca_file + device.client_ca_files).
+//
+// Dual-CA rotation (证书轮换方案 §2.4) depends on this: the listener MUST
+// trust both the old and the new CA while devices move one by one. Reading
+// only ClientCAFile would silently ignore client_ca_files and make every
+// device signed by the new CA fail the handshake.
+func loadClientCAPool(files []string) (*x509.CertPool, error) {
+	if len(files) == 0 {
+		return nil, fmt.Errorf("device transport: no client CA files configured")
+	}
+	pool := x509.NewCertPool()
+	for _, file := range files {
+		caPEM, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("device transport: read client CA %q: %w", file, err)
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			// An empty pool would make every device certificate fail verification,
+			// i.e. the listener would accept nobody -- a silent total outage that
+			// looks like a certificate problem on the device side.
+			return nil, fmt.Errorf("device transport: client CA file %q contains no usable certificates", file)
+		}
+	}
+	return pool, nil
 }
 
 // stop shuts the listener down and cancels Serve.

@@ -119,6 +119,12 @@ func TestReconnectDoesNotLeaveTwoSessions(t *testing.T) {
 	waitNodePresent(t, srv, "node-flap")
 
 	second := dialDevice(t, pki, addr, "node-flap")
+	// A real reconnect identifies itself with a frame (in production: Hello).
+	// A bare TLS handshake from the same node is a CERT_PUSH trial connect and
+	// must NOT replace the main session (see session_replacement_test.go).
+	if _, err := second.Write(buildFrame(t, 0x01, 1, []byte{0x01})); err != nil {
+		t.Fatalf("write first frame on reconnect: %v", err)
+	}
 	// Wait for the replacement to be installed.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {

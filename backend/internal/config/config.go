@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"ehome/backend/pkg/frame"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -27,6 +29,58 @@ type Config struct {
 	// Telemetry 是遥测写入策略（设计/遥测存储优化方案-2026-11-06.md §3 L1）。
 	// ⚠ 与 field_resolver 同理：本仓**没有配置热加载**，改配置必须重启。
 	Telemetry TelemetryConfig `yaml:"telemetry"`
+	// Cert 是设备证书轮换与 BLE 鉴权密钥服务配置（方案 v0.2 §5 / §6.2）。
+	// 只走 config.yaml：证书路径/密钥属于部署身份材料，不新增 EHOME_* 环境变量
+	// （env_surface_gate_test 的白名单只放行既有部署身份变量）。
+	Cert CertConfig `yaml:"cert"`
+}
+
+// CertConfig 配置证书轮换服务（internal/certmgr）。
+//
+// 默认行为：客户端 CA 信任列表默认取 device 段的有效 client CA 文件
+// （device.client_ca_file 或 device.client_ca_files），因此“双 CA 并存”只需
+// 把旧/新 CA 一起放进同一个 PEM bundle 或两个文件——与 mTLS 监听器的
+// 校验池同源，不存在两套信任配置漂移的问题。
+type CertConfig struct {
+	// TrustedCAFiles 是服务端校验设备证书所信任的 CA 文件列表（每个文件可包含
+	// 多个 CERTIFICATE 块）。为空时回落 device 段的有效 client CA 文件。
+	TrustedCAFiles []string `yaml:"trusted_ca_files"`
+	// DeviceTrustCAFiles 是下发给设备的 ca_pem 来源（签发服务器证书的 CA）。
+	// 为空时与 TrustedCAFiles 相同（当前单 CA 部署的正确取值）。
+	DeviceTrustCAFiles []string `yaml:"device_trust_ca_files"`
+	// IssueCAFile / IssueCAKeyFile 启用 POST .../certificates/issue 的在线签发。
+	// 生产建议离线签发后走 import；在线签发仅用于开发/测试环境。
+	IssueCAFile    string `yaml:"issue_ca_file"`
+	IssueCAKeyFile string `yaml:"issue_ca_key_file"`
+	// StoreEncryptionKey 是 32 字节（64 位 hex）AES-256-GCM 密钥，用于静态加密
+	// 设备私钥（device_certificates.key_pem）。为空 = 明文存储并在启动时告警。
+	StoreEncryptionKey     string `yaml:"store_encryption_key"`
+	StoreEncryptionKeyFile string `yaml:"store_encryption_key_file"`
+	// CertificateTTLDays 在线签发证书有效期（天），0 = 365。
+	CertificateTTLDays int `yaml:"certificate_ttl_days"`
+	// PushTimeoutSec 等待 CERT_PUSH_ACK 的秒数，0 = 30。
+	PushTimeoutSec int `yaml:"push_timeout_sec"`
+	// DeviceLinkMaxPayload 是设备 3.0 链路单帧 payload 上限（字节），必须与
+	// 设备固件的 CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD 一致；0 = 4096（固件
+	// 默认值），合法范围 256..8176。CERT_PUSH 编码超过此值时在发送前拒绝，
+	// 不会记录/下发一个设备必然拒收的帧。
+	DeviceLinkMaxPayload int `yaml:"device_link_max_payload"`
+}
+
+// CertSettings 返回补齐默认值后的证书配置。只做路径/数值归一，不读文件
+// （文件读取与校验在 certmgr.NewManager 里统一做，失败即拒绝启动）。
+func (c *Config) CertSettings() CertConfig {
+	cc := c.Cert
+	if len(cc.TrustedCAFiles) == 0 {
+		cc.TrustedCAFiles = c.Device.EffectiveClientCAFiles()
+	}
+	if len(cc.DeviceTrustCAFiles) == 0 {
+		cc.DeviceTrustCAFiles = cc.TrustedCAFiles
+	}
+	if cc.DeviceLinkMaxPayload == 0 {
+		cc.DeviceLinkMaxPayload = frame.DeviceLinkPayloadDefault
+	}
+	return cc
 }
 
 // TelemetryConfig 是 L1「值不变不入库」写入收窄策略（方案 §3.1；2026-11-07 起无条件生效）。
@@ -120,8 +174,14 @@ type DeviceConfig struct {
 
 	// ClientCAFile is the CA bundle used to verify DEVICE certificates.
 	// Required when Enabled: without it the listener would accept any client,
-	// which is the opposite of mTLS.
+	// which is the opposite of mTLS. A single file may contain several CA
+	// certificates (PEM bundle) -- that is the dual-trust mechanism for
+	// certificate rotation (证书轮换方案 §2.4).
 	ClientCAFile string `yaml:"client_ca_file"`
+	// ClientCAFiles 是可选的额外 CA 文件列表；与 ClientCAFile 合并成信任池。
+	// 双 CA 轮换期间可把旧 CA 放 client_ca_file、新 CA 放 client_ca_files，
+	// 或全部放进一个 bundle。空 = 只用 ClientCAFile。
+	ClientCAFiles []string `yaml:"client_ca_files"`
 
 	// ReadTimeoutSec / WriteTimeoutSec bound a single read/write.
 	// 0 means "use the built-in default".
@@ -135,8 +195,27 @@ type DeviceConfig struct {
 // 是否齐全」推导。校验规则变成：**完全没配 ⇒ 合法（不监听）；配了一部分 ⇒ 拒绝**。
 // 后者是关键：有 cert/key 但没 CA 的「半配置 mTLS」会接受任意客户端，比不监听更危险，
 // 而它恰好在「开关默认 false」时代会被静默跳过。
+// EffectiveClientCAFiles 返回实际参与 mTLS 信任池的 CA 文件列表（去重保序）。
+// ClientCAFile 在前、ClientCAFiles 在后。
+func (d DeviceConfig) EffectiveClientCAFiles() []string {
+	out := make([]string, 0, 1+len(d.ClientCAFiles))
+	seen := map[string]bool{}
+	add := func(f string) {
+		if f == "" || seen[f] {
+			return
+		}
+		seen[f] = true
+		out = append(out, f)
+	}
+	add(d.ClientCAFile)
+	for _, f := range d.ClientCAFiles {
+		add(f)
+	}
+	return out
+}
+
 func (d DeviceConfig) Validate() error {
-	if !d.Enabled && d.CertFile == "" && d.KeyFile == "" && d.ClientCAFile == "" {
+	if !d.Enabled && d.CertFile == "" && d.KeyFile == "" && len(d.EffectiveClientCAFiles()) == 0 {
 		return nil // 完全没配：不监听（合法）
 	}
 	if d.Addr == "" {
@@ -145,8 +224,8 @@ func (d DeviceConfig) Validate() error {
 	if d.CertFile == "" || d.KeyFile == "" {
 		return fmt.Errorf("device.cert_file and device.key_file are required when device mTLS material is configured")
 	}
-	if d.ClientCAFile == "" {
-		return fmt.Errorf("device.client_ca_file is required when device mTLS material is configured " +
+	if len(d.EffectiveClientCAFiles()) == 0 {
+		return fmt.Errorf("device.client_ca_file (or device.client_ca_files) is required when device mTLS material is configured " +
 			"(a device listener without client verification is not mTLS)")
 	}
 	return nil
@@ -392,7 +471,7 @@ func Load() *Config {
 	// 设备监听 = 「证书三件套齐全」。没有 enabled 开关，也就没有「忘了开」：
 	// 部分配置（例如只给 cert/key 没给 CA）会被 Validate 拒绝 —— 半配置的 mTLS
 	// 比不监听更危险。
-	cfg.Device.Enabled = cfg.Device.CertFile != "" && cfg.Device.KeyFile != "" && cfg.Device.ClientCAFile != ""
+	cfg.Device.Enabled = cfg.Device.CertFile != "" && cfg.Device.KeyFile != "" && len(cfg.Device.EffectiveClientCAFiles()) > 0
 
 	return cfg
 }

@@ -103,6 +103,19 @@ const (
 	// 0x21 MEM_REPORT were already taken).
 	MsgDeviceOp    = 0x22 // SVR→ESP: ask the device to perform an operation
 	MsgDeviceOpAck = 0x23 // ESP→SVR: result (sent BEFORE a reboot)
+
+	// --- 3.0 certificate rotation (added 2026-12-17) ---
+	//
+	// MSG_CERT_PUSH / MSG_CERT_PUSH_ACK as frozen in
+	// docs/设计/证书轮换方案-2026-10-18.md §2.2: the ONLY way a device can
+	// receive a new CA/certificate/private key without a USB cable. The body
+	// format lives in cert_push_wire.go.
+	//
+	// Why the server may only SEND 0x24: it travels exclusively on an
+	// already-authenticated mTLS session, so "who may receive a new identity"
+	// is answered by the PKI in force, not by an in-band claim.
+	MsgCertPush    = 0x24 // SVR→ESP: stage + verify + trial-connect a new cert bundle
+	MsgCertPushAck = 0x25 // ESP→SVR: staged/activated/rejected, with reason
 )
 
 // DeviceOp codes (wire values -- append only, never renumber).
@@ -112,8 +125,8 @@ const (
 type DeviceOp uint8
 
 const (
-	DeviceOpReboot                 DeviceOp = 1 // reboot only
-	DeviceOpFactoryResetKeepConn   DeviceOp = 2 // factory reset, keep connectivity/identity
+	DeviceOpReboot               DeviceOp = 1 // reboot only
+	DeviceOpFactoryResetKeepConn DeviceOp = 2 // factory reset, keep connectivity/identity
 )
 
 // DeviceOp results (wire values -- append only).
@@ -123,12 +136,12 @@ const (
 type DeviceOpResult uint8
 
 const (
-	DeviceOpOK                 DeviceOpResult = 0
-	DeviceOpErrUnknownOp       DeviceOpResult = 1 // unknown op (version mismatch)
-	DeviceOpErrBusy            DeviceOpResult = 2 // another op in flight
-	DeviceOpErrEraseFailed     DeviceOpResult = 3 // erase failed; device did NOT reboot, retryable
-	DeviceOpErrBadArg          DeviceOpResult = 4
-	DeviceOpErrAckFlushFailed  DeviceOpResult = 5 // ACK not delivered; did NOT reboot
+	DeviceOpOK                DeviceOpResult = 0
+	DeviceOpErrUnknownOp      DeviceOpResult = 1 // unknown op (version mismatch)
+	DeviceOpErrBusy           DeviceOpResult = 2 // another op in flight
+	DeviceOpErrEraseFailed    DeviceOpResult = 3 // erase failed; device did NOT reboot, retryable
+	DeviceOpErrBadArg         DeviceOpResult = 4
+	DeviceOpErrAckFlushFailed DeviceOpResult = 5 // ACK not delivered; did NOT reboot
 )
 
 // DeviceOpResultName is the single place a result becomes human-readable.
@@ -443,6 +456,10 @@ func MsgTypeName(msgType uint8) string {
 		MsgDiagAck:           "diag_ack",
 		MsgDataBatch:         "data_batch",
 		MsgMemRpt:            "mem_report",
+		MsgDeviceOp:          "device_op",
+		MsgDeviceOpAck:       "device_op_ack",
+		MsgCertPush:          "cert_push",
+		MsgCertPushAck:       "cert_push_ack",
 	}
 	if name, ok := names[msgType]; ok {
 		return name

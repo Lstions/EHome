@@ -1,6 +1,7 @@
 package database
 
 import (
+	"ehome/backend/internal/certmgr"
 	"ehome/backend/internal/dbschema"
 	"ehome/backend/internal/models"
 	"ehome/backend/pkg/logger"
@@ -165,6 +166,13 @@ func AutoMigrate() error {
 		&models.SensorFieldObs{},
 		&models.SensorFieldMeta{},
 
+		// 证书轮换与 BLE 鉴权密钥 (方案 v0.2 §5 / §6.2):
+		// 设备证书清单（含私钥，KeyPEM json:"-"）、每设备 16B BLE 鉴权密钥、
+		// CERT_PUSH 下发/ACK 收敛审计。⚠ 与 testutil/db.go 的 allModels 同步。
+		&certmgr.DeviceCertificate{},
+		&certmgr.DeviceBLEAuthKey{},
+		&certmgr.DeviceCertPush{},
+
 		// v2.2 新表 (Phase 2A-2: DB 迁移)
 		// 注意: Node 和 EdgeDevice struct 由 T-BE-RENAME-01 并行添加
 		// 如果 struct 尚未定义, 注释掉这两行, 等 struct 改名完成后再启用
@@ -179,6 +187,11 @@ func AutoMigrate() error {
 	// 来源组部分唯一索引 + 旧表补洞（方案 §6.2 / N-23）：
 	// 必须在 AutoMigrate 之后（表已存在）执行；冲突时 fail-closed。
 	if err := dbschema.EnsureSourceGroupSchema(DB); err != nil {
+		return err
+	}
+	// 证书清单部分唯一索引（每节点至多一条 ACTIVE）+ (node_id, epoch) 唯一：
+	// 必须在 AutoMigrate 之后（表已存在）；重复 active 时 fail-closed。
+	if err := dbschema.EnsureDeviceCertificateSchema(DB); err != nil {
 		return err
 	}
 	if _, err = MigrateGPIOChannels(DB); err != nil {

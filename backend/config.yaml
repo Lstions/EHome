@@ -17,3 +17,23 @@ control:
   # Operator intent only. Raw routes remain closed until the audited
   # diagnostics service is implemented.
   raw_diagnostics_enabled: false
+# 证书轮换与 BLE 鉴权密钥服务（仅 config.yaml，不新增 EHOME_* 环境变量）。
+# 未配置 device.client_ca_file(s) 且未配置 cert.trusted_ca_files 时服务以 API-only
+# 启动（BLE 密钥/库存可用），但证书 Import/Issue fail-closed（503 cert_trust_unconfigured）。
+# 完整说明与双 CA 轮换示例见 docs/设计/证书轮换方案-2026-10-18.md §6。
+# cert:
+#   trusted_ca_files:
+#     - /etc/ehome/ca.pem
+#     - /etc/ehome/ca-next.pem
+#   device_trust_ca_files:
+#     - /etc/ehome/ca.pem
+#     - /etc/ehome/ca-next.pem
+#   # 在线签发仅用于开发/测试；生产走离线签发 + import
+#   issue_ca_file: /etc/ehome/ca.pem
+#   issue_ca_key_file: /etc/ehome/ca.key
+#   # 设备私钥静态加密；留空 = 明文存储（启动告警）
+#   store_encryption_key_file: /etc/ehome/cert_store.key
+#   certificate_ttl_days: 365
+#   push_timeout_sec: 30
+#   # 必须与设备 CONFIG_EHOME_DEVICE_LINK_MAX_PAYLOAD 一致；默认 4096，范围 256..8176
+#   device_link_max_payload: 4096
