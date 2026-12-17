@@ -27,6 +27,13 @@
 
 ## 变更清单
 
+### 2026-12-17（**节点存储可靠性与蓝牙本地管理** —— 已实现）
+
+- **文档**：[计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md](计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md)（v1.1，已实现，含连接可靠性优化设计与验证）；[设计/证书轮换方案-2026-10-18.md](设计/证书轮换方案-2026-10-18.md) 对齐 0x24/0x25 实现与 `certs` 分区双槽；[验证/内存与吞吐基线-2026-10-05.md](验证/内存与吞吐基线-2026-10-05.md) 更新 BLE 集成与连接可靠性优化后的门禁基线与 S3P 真机数据。
+- **最终能力**：固件 NVS 启动不再自动整片擦除（统计/告警），OTA replay 单 blob、写失败不阻塞、拒绝回执、内存门禁拒绝撤销身份；证书改为独立 `certs` 分区 A/B 双槽（旧 NVS `eh_tls` 兼容），mTLS `CERT_PUSH`/`ACK` 与 BLE 本地证书上传共用 `cert_store` 与事务锁；BLE 本地管理（NimBLE 单连接、HMAC 双向握手、WiFi 配网、服务器 host/port 读写、证书上传、重启/恢复出厂）；连接可靠性优化（固件 `ble_worker` 队列/任务、GATT 回调只入队、响应经 TX 队列与 NimBLE host 事件在写响应后按 MTU 分片 Notify、ENOMEM/EBUSY callout 重试、generation 隔离、100~150 ms 快速广播、GATT client 发起 MTU 256 交换；前端连接重试状态机复用已选设备、最多 3 次尝试、500/1000 ms 退避、AUTH 单次超时 5 s、诊断事件）；后端 certmgr（库存/推送/ACK/双 CA/私钥可选 AES-GCM 加密/BLE 密钥懒生成/证书 API）与 Web Bluetooth 管理页。
+- **真机验证**：ESP32-S3 n16r8（s3p-n16）完整 e2e 通过（CERT_PUSH、SET_LINK_CFG 双向切换后 StatusReport 持续、BLE 全流程、REBOOT/FACTORY_RESET、OTA 同版本 force、host tests 109/109）；最终回归固件覆盖 EC 叶证书在线签发与推送、同 epoch 幂等/材料不一致拒绝、显式 epoch、RSA 载荷 422、EC 叶 + 双 RSA CA 通过、BLE 回归，后端 `go test ./...` 全绿；连接可靠性优化新固件干净烧录启动在线，20/20 连接+握手成功、connect+handshake P95 5125 ms / max 6024 ms，MTU 交换 43/43 到 256，单次 WiFi 扫描 3.4 s、连续 6 次约 21 s 期间并发 GATT 读 35/35 成功且连接不断，CERT_PUSH（EC、epoch13）ACK/激活/在线、SET_LINK_CFG 双向重连后 StatusReport 持续，运行期 heap 稳态 free≈52.7 KB / largest 31.7 KB、连接命令期 free≈50.3~50.7 KB，前端新构建与 BLE 相关测试 10 files / 157 tests、typecheck、build 通过；C6-n8 仅静态构建与池收缩（DIRAM 218,379 ≤ 224,500，S3P 153,056 ≤ 157,000）。
+- **已知限制/后续**：BLE OTA 首期未实现；C6 运行期 BLE/内存未真机验证；真机 NVS 满/写失败仅 host tests 覆盖；Chrome Linux/BlueZ Web Bluetooth 真机连接需用户手测（自动验证用本机 BlueZ+bleak，未自动完成 Chrome 设备选择；iOS Safari 不支持，原生 App/SoftAP 兜底后续）；Notify 重试/队列满异常分支未做故障注入；WIFI_SCAN 与周期配置同步重叠时的 120 s sync 看门狗为观察项（非 BLE 连接故障，不计入本次范围）；BLE 链路无 SMP/链路加密，仅应用层 HMAC 握手；BLE 本地换证需用显式 epoch Issue/Import 收敛后端库存；CERT_PUSH 单帧 4096 B（双 RSA CA 场景需 EC 叶证书）；会话重建约 2~4 s StatusReport 空窗；NVS 清理不再自动擦 `ota`/`crashdiag`；前端全量测试有 2 个与本次无关的既有失败。
+
 ### 2026-12-16（**BMS 与逆变器统一设备页设计** —— 已实施）
 
 - **新增文档**：[设计/逆变器参数与开关控制-2026-12-16.md](设计/逆变器参数与开关控制-2026-12-16.md)：清点 GB3024 V05 未接入的参数设置、PE/PD 开关与控制指令；以现有 BMS 详情页为基础统一设备页框架（页头 + 运行总览 / 参数设置页签），保留 BMS 全部现有功能，将 BMS 参数与标定迁入统一参数设置页；给出共享组件、读取/草稿/确认/写后回读流程、前后端目录结构、设置元数据与动作/编译器/校验器接口设计、分阶段实施与 9 项待审核决策。
