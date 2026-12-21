@@ -84,7 +84,7 @@ async function connectTransport(
   return { ...fake, transport }
 }
 
-type GattOp = 'connect' | 'service' | 'rx' | 'tx' | 'notify' | 'write'
+type GattOp = 'connect' | 'service' | 'rx' | 'tx' | 'bulk' | 'notify' | 'write'
 
 interface TrackedFixtureOptions {
   /** 每个操作在成功前先抛 busy 的次数 */
@@ -93,6 +93,8 @@ interface TrackedFixtureOptions {
   fail?: Partial<Record<GattOp, Error>>
   /** 依次注入到 write 调用中的错误（用完后成功） */
   writeFailures?: Error[]
+  /** BULK writeValueWithoutResponse 超过该长度时按 MTU 拒绝（模拟协商 MTU 上限） */
+  rejectBulkOver?: number
 }
 
 /**
@@ -145,9 +147,30 @@ function makeTrackedBluetooth(options: TrackedFixtureOptions = {}) {
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   }
+  const bulkWrites: number[] = []
+  const bulk: BluetoothCharacteristicLike = {
+    value: null,
+    writeValueWithoutResponse: vi.fn(async (value: BufferSource) => {
+      const bytes =
+        value instanceof Uint8Array ? value : new Uint8Array(value as ArrayBuffer)
+      bulkWrites.push(bytes.length)
+      if (options.rejectBulkOver !== undefined && bytes.length > options.rejectBulkOver) {
+        throw nameError(
+          'NotSupportedError',
+          'GATT operation failed for unknown reason: Invalid Attribute Value Length',
+        )
+      }
+    }),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }
   const service = {
     getCharacteristic: vi.fn((uuid: string) =>
-      uuid === BLE_GATT.rx ? op('rx', async () => rx) : op('tx', async () => tx),
+      uuid === BLE_GATT.rx
+        ? op('rx', async () => rx)
+        : uuid === BLE_GATT.bulk
+          ? op('bulk', async () => bulk)
+          : op('tx', async () => tx),
     ),
   }
   const server = {
@@ -177,6 +200,8 @@ function makeTrackedBluetooth(options: TrackedFixtureOptions = {}) {
     device,
     rx,
     tx,
+    bulk,
+    bulkWrites,
     events,
     get maxActive() {
       return maxActive
@@ -277,7 +302,7 @@ describe('WebBluetoothTransport connect 串行化', () => {
   it('connect / service / rx / tx / startNotifications 严格顺序执行，无并发 GATT 操作', async () => {
     const fixture = makeTrackedBluetooth()
     const transport = await connectTracked(fixture)
-    expect(fixture.events).toEqual(['connect', 'service', 'rx', 'tx', 'notify'])
+    expect(fixture.events).toEqual(['connect', 'service', 'rx', 'tx', 'bulk', 'notify'])
     expect(fixture.maxActive).toBe(1)
     expect(transport.connected).toBe(true)
   })
@@ -530,5 +555,102 @@ describe('WebBluetoothTransport 复用已选设备（用户手势约束）', () 
     stages.length = 0
     await transport.connect({ reuseDevice: true })
     expect(stages).toEqual(['gatt-connect', 'discover', 'subscribe'])
+  })
+})
+
+describe('WebBluetoothTransport BULK 特征与可写长度探测（OTA）', () => {
+  it('connect 发现 BULK 特征；浏览器不支持 writeValueWithoutResponse 时 probe/writeBulk 给出明确 unsupported', async () => {
+    const { transport } = await connectTransport(async () => {})
+    expect(transport.bulkSupported).toBe(false)
+    await expect(transport.probeBulkChunk()).rejects.toMatchObject({
+      code: 'unsupported',
+      message: expect.stringContaining('Write Without Response'),
+    })
+    await expect(transport.writeBulk(new Uint8Array([0, 0, 0, 0, 1]))).rejects.toMatchObject({
+      code: 'unsupported',
+    })
+  })
+
+  it('设备缺少 BULK 特征（NotFoundError）时普通管理连接不受影响，仅 OTA 明确报错', async () => {
+    const fixture = makeTrackedBluetooth({
+      fail: { bulk: nameError('NotFoundError', 'Characteristic not found') },
+    })
+    const transport = await connectTracked(fixture)
+    expect(transport.connected).toBe(true)
+    expect(transport.bulkSupported).toBe(false)
+    await expect(transport.probeBulkChunk()).rejects.toMatchObject({
+      code: 'service-not-found',
+      message: expect.stringContaining('BULK'),
+    })
+    await expect(transport.writeBulk(new Uint8Array([0, 0, 0, 0, 1]))).rejects.toMatchObject({
+      code: 'service-not-found',
+    })
+  })
+
+  it('探测可写长度从 253 开始，成功后缓存且只写一次探测包', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = await connectTracked(fixture)
+    expect(transport.bulkSupported).toBe(true)
+    await expect(transport.probeBulkChunk()).resolves.toBe(253)
+    expect(fixture.bulkWrites).toEqual([253])
+    await expect(transport.probeBulkChunk()).resolves.toBe(253)
+    expect(fixture.bulkWrites).toEqual([253])
+    expect(fixture.rx.writeValueWithResponse).not.toHaveBeenCalled()
+  })
+
+  it('写失败（载荷过长）时取更小候选并缓存：253/247 被拒 → 244 成功', async () => {
+    const fixture = makeTrackedBluetooth({ rejectBulkOver: 244 })
+    const transport = await connectTracked(fixture)
+    await expect(transport.probeBulkChunk()).resolves.toBe(244)
+    expect(fixture.bulkWrites).toEqual([253, 247, 244])
+    await expect(transport.probeBulkChunk()).resolves.toBe(244)
+    expect(fixture.bulkWrites).toEqual([253, 247, 244])
+  })
+
+  it('所有候选均被拒时报 write-failed 且尝试完整候选列表', async () => {
+    const fixture = makeTrackedBluetooth({ rejectBulkOver: 10 })
+    const transport = await connectTracked(fixture)
+    await expect(transport.probeBulkChunk()).rejects.toMatchObject({
+      code: 'write-failed',
+      message: expect.stringContaining('探测 BULK 可写长度失败'),
+    })
+    expect(fixture.bulkWrites).toEqual([253, 247, 244, 240, 224, 208, 192, 176, 160, 144, 128, 112, 96, 80, 64, 48, 40, 32, 24, 20])
+  })
+
+  it('writeBulk 走 writeValueWithoutResponse 且拒绝超过已探测长度的包', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = await connectTracked(fixture)
+    await transport.probeBulkChunk()
+    const packet = new Uint8Array(253)
+    await expect(transport.writeBulk(packet)).resolves.toBeUndefined()
+    expect(fixture.bulk.writeValueWithoutResponse).toHaveBeenCalledTimes(2)
+    expect(fixture.rx.writeValueWithResponse).not.toHaveBeenCalled()
+    await expect(transport.writeBulk(new Uint8Array(254))).rejects.toMatchObject({
+      code: 'write-failed',
+      detail: 'mtu',
+    })
+    expect(fixture.bulk.writeValueWithoutResponse).toHaveBeenCalledTimes(2)
+  })
+
+  it('writeBulk 遇到瞬时 busy 会有限重试后成功', async () => {
+    const fixture = makeTrackedBluetooth()
+    const sleep = makeSleepSpy()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth, sleep })
+    await transport.connect()
+    const mocked = fixture.bulk.writeValueWithoutResponse as ReturnType<typeof vi.fn>
+    mocked.mockRejectedValueOnce(networkError('GATT operation already in progress'))
+    await expect(transport.writeBulk(new Uint8Array([0, 0, 0, 0, 1]))).resolves.toBeUndefined()
+    expect(mocked).toHaveBeenCalledTimes(2)
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([80])
+  })
+
+  it('重连后清空探测缓存，按新连接重新探测', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = await connectTracked(fixture)
+    await expect(transport.probeBulkChunk()).resolves.toBe(253)
+    transport.disconnect()
+    await transport.connect({ reuseDevice: true })
+    await expect(transport.probeBulkChunk()).resolves.toBe(253)
+    expect(fixture.bulkWrites).toEqual([253, 253])
   })
 })

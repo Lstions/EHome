@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import BluetoothManage from '../BluetoothManage.vue'
+import FirmwareUpgrade from '../components/FirmwareUpgrade.vue'
 import { fromHex, type BleDiagnostic } from '@/services/ble'
 
 /**
@@ -281,6 +282,58 @@ describe('蓝牙本地管理页 — 管理操作', () => {
     expect(client.disconnect).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-test="ble-info-card"]').text()).not.toContain('c6-n8')
     expect(wrapper.find('[data-test="ble-state"]').text()).toBe('已断开')
+  })
+})
+
+describe('蓝牙本地管理页 — BLE OTA 入口与升级锁', () => {
+  it('挂载固件升级入口；升级期间禁用 WiFi/服务器地址/证书/恢复出厂/重启等操作，结束后恢复', async () => {
+    const wrapper = mountPage()
+    const client = await connectPage(wrapper)
+    expect(wrapper.find('[data-test="ble-ota-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="ble-ota-panel"]').exists()).toBe(true)
+    const upgrade = wrapper.findComponent(FirmwareUpgrade)
+    expect(upgrade.exists()).toBe(true)
+
+    upgrade.vm.$emit('upgrading', true)
+    await flushPromises()
+    expect(wrapper.find('[data-test="ble-ota-lock"]').exists()).toBe(true)
+    for (const selector of [
+      'ble-connect',
+      'ble-disconnect',
+      'ble-refresh-info',
+      'ble-refresh-status',
+      'ble-refresh-link',
+      'ble-wifi-scan',
+      'ble-wifi-save',
+      'ble-link-save',
+      'ble-push-cert',
+      'ble-reboot',
+      'ble-factory-reset',
+    ]) {
+      expect(wrapper.find(`[data-test="${selector}"]`).attributes('disabled')).toBeDefined()
+    }
+    expect(wrapper.find('#ble-link-host').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('#ble-wifi-ssid').attributes('disabled')).toBeDefined()
+
+    // 处理器也有保护：即使按钮事件被触发也不会发送管理命令/确认框
+    await wrapper.find('[data-test="ble-factory-reset"]').trigger('click')
+    await wrapper.find('[data-test="ble-wifi-save"]').trigger('click')
+    await wrapper.find('[data-test="ble-link-save"]').trigger('click')
+    await wrapper.find('[data-test="ble-disconnect"]').trigger('click')
+    await flushPromises()
+    expect(client.factoryReset).not.toHaveBeenCalled()
+    expect(client.wifiSet).not.toHaveBeenCalled()
+    expect(client.setLinkConfig).not.toHaveBeenCalled()
+    expect(client.disconnect).not.toHaveBeenCalled()
+    expect(mockFeedback.confirmDanger).not.toHaveBeenCalled()
+
+    upgrade.vm.$emit('upgrading', false)
+    await flushPromises()
+    expect(wrapper.find('[data-test="ble-ota-lock"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="ble-wifi-save"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="ble-link-save"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="ble-factory-reset"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('#ble-link-host').attributes('disabled')).toBeUndefined()
   })
 })
 

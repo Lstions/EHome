@@ -39,6 +39,20 @@
       </p>
     </el-alert>
 
+    <el-alert
+      v-if="otaActive"
+      class="ble-alert"
+      type="warning"
+      :closable="false"
+      show-icon
+      data-test="ble-ota-lock"
+    >
+      <template #title>固件升级进行中</template>
+      <p class="ble-alert-text">
+        升级期间已禁用 WiFi、服务器地址、证书、恢复出厂与重启操作；仅保留升级进度与取消。请保持页面在前台、不要断电。
+      </p>
+    </el-alert>
+
     <div class="ble-grid">
       <!-- 连接 -->
       <el-card class="ble-card" shadow="never" data-test="ble-connection-card">
@@ -54,7 +68,7 @@
             id="ble-node-id"
             v-model="nodeId"
             placeholder="如 node-1a2b3c 或数字 ID；握手的 node_id 以后端/广播为准"
-            :disabled="connected"
+            :disabled="connected || otaActive"
             clearable
           />
         </div>
@@ -62,11 +76,11 @@
           <el-button
             type="primary"
             :loading="busy === 'connect'"
-            :disabled="!environment.supported || connected"
+            :disabled="!environment.supported || connected || otaActive"
             data-test="ble-connect"
             @click="handleConnect"
           >扫描并连接</el-button>
-          <el-button :disabled="!client" data-test="ble-disconnect" @click="handleDisconnect">断开</el-button>
+          <el-button :disabled="!client || otaActive" data-test="ble-disconnect" @click="handleDisconnect">断开</el-button>
         </div>
         <dl class="ble-kv">
           <div><dt>设备名称</dt><dd>{{ deviceName || '—' }}</dd></div>
@@ -83,7 +97,7 @@
         <template #header>
           <div class="ble-card-header">
             <span>设备信息</span>
-            <el-button size="small" :disabled="!connected" data-test="ble-refresh-info" @click="refreshInfo">刷新</el-button>
+            <el-button size="small" :disabled="!connected || otaActive" data-test="ble-refresh-info" @click="refreshInfo">刷新</el-button>
           </div>
         </template>
         <el-empty v-if="!info" description="连接并握手后自动读取" :image-size="60" />
@@ -104,7 +118,7 @@
         <template #header>
           <div class="ble-card-header">
             <span>运行状态</span>
-            <el-button size="small" :disabled="!connected" data-test="ble-refresh-status" @click="refreshStatus">刷新</el-button>
+            <el-button size="small" :disabled="!connected || otaActive" data-test="ble-refresh-status" @click="refreshStatus">刷新</el-button>
           </div>
         </template>
         <el-empty v-if="!status" description="连接并握手后自动读取" :image-size="60" />
@@ -122,16 +136,16 @@
         <template #header>
           <div class="ble-card-header">
             <span>WiFi 配置</span>
-            <el-button size="small" :loading="wifiScanning" :disabled="!connected" data-test="ble-wifi-scan" @click="handleWifiScan">扫描周边 WiFi</el-button>
+            <el-button size="small" :loading="wifiScanning" :disabled="!connected || otaActive" data-test="ble-wifi-scan" @click="handleWifiScan">扫描周边 WiFi</el-button>
           </div>
         </template>
         <div class="ble-field">
           <label class="ble-label" for="ble-wifi-ssid">WiFi 名称（SSID）</label>
-          <el-input id="ble-wifi-ssid" v-model="wifiForm.ssid" placeholder="请输入 SSID" clearable :disabled="!connected" />
+          <el-input id="ble-wifi-ssid" v-model="wifiForm.ssid" placeholder="请输入 SSID" clearable :disabled="!connected || otaActive" />
         </div>
         <div v-if="wifiAps.length" class="ble-field">
           <label class="ble-label" for="ble-wifi-ap">扫描结果（点击选择）</label>
-          <el-select id="ble-wifi-ap" v-model="wifiForm.ssid" placeholder="选择扫描到的 AP" :disabled="!connected">
+          <el-select id="ble-wifi-ap" v-model="wifiForm.ssid" placeholder="选择扫描到的 AP" :disabled="!connected || otaActive">
             <el-option
               v-for="ap in wifiAps"
               :key="ap.ssid + ap.rssi"
@@ -142,10 +156,10 @@
         </div>
         <div class="ble-field">
           <label class="ble-label" for="ble-wifi-password">WiFi 密码</label>
-          <el-input id="ble-wifi-password" v-model="wifiForm.password" type="password" show-password placeholder="开放网络可留空" :disabled="!connected" />
+          <el-input id="ble-wifi-password" v-model="wifiForm.password" type="password" show-password placeholder="开放网络可留空" :disabled="!connected || otaActive" />
         </div>
         <div class="ble-actions">
-          <el-button type="primary" :loading="busy === 'wifi'" :disabled="!connected" data-test="ble-wifi-save" @click="handleWifiSave">保存并重连</el-button>
+          <el-button type="primary" :loading="busy === 'wifi'" :disabled="!connected || otaActive" data-test="ble-wifi-save" @click="handleWifiSave">保存并重连</el-button>
         </div>
         <p class="ble-hint">保存后设备立即重连 WiFi；连接失败不会回滚配置，可再次通过蓝牙修改。</p>
       </el-card>
@@ -155,7 +169,7 @@
         <template #header>
           <div class="ble-card-header">
             <span>服务器连接信息</span>
-            <el-button size="small" :disabled="!connected" data-test="ble-refresh-link" @click="refreshLink">读取</el-button>
+            <el-button size="small" :disabled="!connected || otaActive" data-test="ble-refresh-link" @click="refreshLink">读取</el-button>
           </div>
         </template>
         <p v-if="linkConfig" class="ble-hint" data-test="ble-link-source">
@@ -163,14 +177,14 @@
         </p>
         <div class="ble-field">
           <label class="ble-label" for="ble-link-host">服务器地址（IPv4 或域名）</label>
-          <el-input id="ble-link-host" v-model="linkForm.host" placeholder="如 ehome.example.com" clearable :disabled="!connected" />
+          <el-input id="ble-link-host" v-model="linkForm.host" placeholder="如 ehome.example.com" clearable :disabled="!connected || otaActive" />
         </div>
         <div class="ble-field">
           <label class="ble-label" for="ble-link-port">端口</label>
-          <el-input id="ble-link-port" v-model="linkForm.port" placeholder="如 8883" clearable :disabled="!connected" />
+          <el-input id="ble-link-port" v-model="linkForm.port" placeholder="如 8883" clearable :disabled="!connected || otaActive" />
         </div>
         <div class="ble-actions">
-          <el-button type="primary" :loading="busy === 'link'" :disabled="!connected" data-test="ble-link-save" @click="handleSaveLink">保存并重连</el-button>
+          <el-button type="primary" :loading="busy === 'link'" :disabled="!connected || otaActive" data-test="ble-link-save" @click="handleSaveLink">保存并重连</el-button>
         </div>
         <p class="ble-hint">保存前会校验地址与端口；保存后设备按新地址重连，失败时仍可通过蓝牙再次修改。</p>
       </el-card>
@@ -182,15 +196,15 @@
         </template>
         <div class="ble-field">
           <label class="ble-label" for="ble-cert-ca">CA 证书（PEM）</label>
-          <input id="ble-cert-ca" class="ble-file" type="file" accept=".pem,.crt,.cer,text/plain" :disabled="!connected" @change="onCertFileChange('ca', $event)" />
+          <input id="ble-cert-ca" class="ble-file" type="file" accept=".pem,.crt,.cer,text/plain" :disabled="!connected || otaActive" @change="onCertFileChange('ca', $event)" />
         </div>
         <div class="ble-field">
           <label class="ble-label" for="ble-cert-device">设备证书（PEM）</label>
-          <input id="ble-cert-device" class="ble-file" type="file" accept=".pem,.crt,.cer,text/plain" :disabled="!connected" @change="onCertFileChange('cert', $event)" />
+          <input id="ble-cert-device" class="ble-file" type="file" accept=".pem,.crt,.cer,text/plain" :disabled="!connected || otaActive" @change="onCertFileChange('cert', $event)" />
         </div>
         <div class="ble-field">
           <label class="ble-label" for="ble-cert-key">设备私钥（PEM）</label>
-          <input id="ble-cert-key" class="ble-file" type="file" accept=".pem,.key,text/plain" :disabled="!connected" @change="onCertFileChange('key', $event)" />
+          <input id="ble-cert-key" class="ble-file" type="file" accept=".pem,.key,text/plain" :disabled="!connected || otaActive" @change="onCertFileChange('key', $event)" />
         </div>
         <el-progress
           v-if="busy === 'cert' || certProgress > 0"
@@ -200,12 +214,25 @@
           data-test="ble-cert-progress"
         />
         <div class="ble-actions">
-          <el-button type="primary" :loading="busy === 'cert'" :disabled="!connected" data-test="ble-push-cert" @click="handleCertPush">推送证书</el-button>
+          <el-button type="primary" :loading="busy === 'cert'" :disabled="!connected || otaActive" data-test="ble-push-cert" @click="handleCertPush">推送证书</el-button>
         </div>
         <p v-if="certResult" class="ble-hint" data-test="ble-cert-result">
           推送成功：激活槽 {{ certSlotLabel(certResult.activeSlot) }}，epoch {{ certResult.epoch }}。
         </p>
         <p class="ble-hint">证书包写入非激活槽 → 校验 → 试连 → 激活；失败自动回滚，不会影响当前 ACTIVE 槽。BLE 鉴权密钥由设备保留，不随包传输。</p>
+      </el-card>
+
+      <!-- 固件升级（BLE OTA） -->
+      <el-card class="ble-card" shadow="never" data-test="ble-ota-card">
+        <template #header>
+          <div class="ble-card-header"><span>固件升级（BLE OTA）</span></div>
+        </template>
+        <FirmwareUpgrade
+          :client="client"
+          :connected="connected"
+          :fw-version="info?.fwVersion ?? ''"
+          @upgrading="onOtaUpgrading"
+        />
       </el-card>
 
       <!-- 运维操作 -->
@@ -214,8 +241,8 @@
           <div class="ble-card-header"><span>运维操作</span></div>
         </template>
         <div class="ble-actions">
-          <el-button :loading="busy === 'reboot'" :disabled="!connected" data-test="ble-reboot" @click="handleReboot">重启设备</el-button>
-          <el-button type="danger" :loading="busy === 'factory'" :disabled="!connected" data-test="ble-factory-reset" @click="handleFactoryReset">恢复出厂</el-button>
+          <el-button :loading="busy === 'reboot'" :disabled="!connected || otaActive" data-test="ble-reboot" @click="handleReboot">重启设备</el-button>
+          <el-button type="danger" :loading="busy === 'factory'" :disabled="!connected || otaActive" data-test="ble-factory-reset" @click="handleFactoryReset">恢复出厂</el-button>
         </div>
         <p class="ble-hint">
           恢复出厂只清业务配置（WiFi、服务器地址等），默认保留证书槽与 BLE 鉴权密钥；清除身份材料请使用单独的运维工具。
@@ -229,6 +256,7 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHeader from '@/components/common/PageHeader.vue'
+import FirmwareUpgrade from './components/FirmwareUpgrade.vue'
 import feedback from '@/utils/feedback'
 import { isBleAuthKeyHex, nodeBleAuthKeyApi } from '@/api/nodeBleAuthKey'
 import {
@@ -272,6 +300,7 @@ const deviceName = ref('')
 const fragmentBytes = ref(20)
 const authenticated = ref(false)
 const busy = ref('')
+const otaActive = ref(false)
 const lastError = ref('')
 const lastDiagnostic = ref<BleDiagnostic | null>(null)
 
@@ -418,8 +447,12 @@ function requireClient(): BleClient {
   return instance
 }
 
+function onOtaUpgrading(value: boolean): void {
+  otaActive.value = value
+}
+
 async function refreshInfo(): Promise<void> {
-  if (!client.value?.isAuthenticated) return
+  if (!client.value?.isAuthenticated || otaActive.value) return
   try {
     info.value = await requireClient().getInfo()
   } catch (error) {
@@ -428,7 +461,7 @@ async function refreshInfo(): Promise<void> {
 }
 
 async function refreshStatus(): Promise<void> {
-  if (!client.value?.isAuthenticated) return
+  if (!client.value?.isAuthenticated || otaActive.value) return
   try {
     status.value = await requireClient().getStatus()
   } catch (error) {
@@ -437,7 +470,7 @@ async function refreshStatus(): Promise<void> {
 }
 
 async function refreshLink(): Promise<void> {
-  if (!client.value?.isAuthenticated) return
+  if (!client.value?.isAuthenticated || otaActive.value) return
   try {
     const config = await requireClient().getLinkConfig()
     linkConfig.value = config
@@ -453,7 +486,7 @@ async function handleConnect(): Promise<void> {
     feedback.warning(environment.reason ?? '当前浏览器不支持 Web Bluetooth')
     return
   }
-  if (busy.value) return
+  if (busy.value || otaActive.value) return
   busy.value = 'connect'
   lastError.value = ''
   stateDetail.value = ''
@@ -496,6 +529,7 @@ async function handleConnect(): Promise<void> {
 }
 
 function handleDisconnect(): void {
+  if (otaActive.value) return
   client.value?.disconnect()
   client.value = null
   authenticated.value = false
@@ -512,7 +546,7 @@ function handleDisconnect(): void {
 }
 
 async function handleWifiScan(): Promise<void> {
-  if (!client.value?.isAuthenticated) return
+  if (!client.value?.isAuthenticated || otaActive.value) return
   wifiScanning.value = true
   try {
     const result = await requireClient().wifiScan()
@@ -527,7 +561,7 @@ async function handleWifiScan(): Promise<void> {
 
 async function handleWifiSave(): Promise<void> {
   if (!client.value?.isAuthenticated) return
-  if (busy.value) return
+  if (busy.value || otaActive.value) return
   busy.value = 'wifi'
   try {
     await requireClient().wifiSet(wifiForm.ssid, wifiForm.password)
@@ -542,7 +576,7 @@ async function handleWifiSave(): Promise<void> {
 
 async function handleSaveLink(): Promise<void> {
   if (!client.value?.isAuthenticated) return
-  if (busy.value) return
+  if (busy.value || otaActive.value) return
   busy.value = 'link'
   try {
     const result = await requireClient().setLinkConfig(linkForm.host, linkForm.port)
@@ -562,6 +596,7 @@ function onCertFileChange(kind: 'ca' | 'cert' | 'key', event: Event): void {
 
 async function handleCertPush(): Promise<void> {
   if (!client.value?.isAuthenticated) return
+  if (otaActive.value) return
   if (!certFiles.ca || !certFiles.cert || !certFiles.key) {
     feedback.warning('请选择 CA 证书、设备证书与设备私钥（PEM）')
     return
@@ -596,6 +631,7 @@ async function handleCertPush(): Promise<void> {
 
 async function handleReboot(): Promise<void> {
   if (!client.value?.isAuthenticated) return
+  if (otaActive.value) return
   const confirmed = await feedback.confirmDanger('设备将立即重启，蓝牙连接会断开。', {
     title: '重启设备',
     confirmText: '重启',
@@ -615,6 +651,7 @@ async function handleReboot(): Promise<void> {
 
 async function handleFactoryReset(): Promise<void> {
   if (!client.value?.isAuthenticated) return
+  if (otaActive.value) return
   const confirmed = await feedback.confirmDanger(
     '将清除设备的业务配置（WiFi、服务器地址等），默认保留证书槽与 BLE 鉴权密钥。此操作不可撤销。',
     { title: '恢复出厂设置', confirmText: '恢复出厂' },

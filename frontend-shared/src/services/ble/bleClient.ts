@@ -61,10 +61,34 @@ import {
   type DeviceInfo,
   type DeviceStatus,
   type LinkConfig,
+  type OtaAbortResult,
+  type OtaBeginResult,
+  type OtaEndResult,
+  type OtaPhase,
+  type OtaStatus,
+  type OtaUploadCallbacks,
+  type OtaUploadResult,
   type SetLinkConfigResult,
   type WifiScanResult,
 } from './types'
 import { WebBluetoothTransport, isMtuWriteError, type BleTransport } from './webBluetooth'
+import {
+  OTA_BULK_OFFSET_BYTES,
+  OTA_BULK_WRITE_CANDIDATES,
+  OTA_MAX_STALL_MS,
+  OTA_STATUS_POLL_INTERVAL_MS,
+  computeFirmwareSha256,
+  decodeOtaAbort,
+  decodeOtaBegin,
+  decodeOtaEnd,
+  decodeOtaStatus,
+  encodeOtaAbort,
+  encodeOtaBegin,
+  encodeOtaEnd,
+  isOtaOpcode,
+  runOtaUpload,
+  validateFirmwareFile,
+} from './ota'
 
 /** 单条管理命令的默认超时（设备无响应时唯一能给出结论的机制）。 */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 8000
@@ -74,6 +98,14 @@ export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 export const CERT_REQUEST_TIMEOUT_MS = 15000
 /** CERT_COMMIT 要等设备校验 + 试连，给足时间（方案 §5.3 试连流程）。 */
 export const CERT_COMMIT_TIMEOUT_MS = 30000
+/** OTA_BEGIN：设备要检查分区/大小并初始化本地 OTA，给 15s。 */
+export const OTA_BEGIN_TIMEOUT_MS = 15000
+/** OTA_STATUS：普通查询，8s。 */
+export const OTA_STATUS_TIMEOUT_MS = 8000
+/** OTA_END：设备要落完剩余数据、校验 SHA-256 并切换启动分区，给 60s。 */
+export const OTA_END_TIMEOUT_MS = 60000
+/** OTA_ABORT：幂等终止请求，8s。 */
+export const OTA_ABORT_TIMEOUT_MS = 8000
 /** 连接最多尝试次数（含首次）：方案 §5.2 最多 3 次。 */
 export const MAX_CONNECT_ATTEMPTS = 3
 /** 连接重试退避：第 1 次失败后 500ms，第 2 次失败后 1000ms。 */
@@ -104,6 +136,12 @@ export interface BleClientOptions {
   sleep?: (ms: number) => Promise<void>
   /** 连接诊断事件回调（也可之后赋值 onDiagnostic） */
   onDiagnostic?: (diagnostic: BleDiagnostic) => void
+  /** OTA 窗口阻塞时轮询 OTA_STATUS 的间隔（ms），默认 100 */
+  otaStatusPollIntervalMs?: number
+  /** OTA 传输中设备 bytes_received 长时间不推进的超时（ms），默认 15000 */
+  otaMaxStallMs?: number
+  /** 时钟实现（默认 Date.now；测试可注入以断言速度/耗时） */
+  now?: () => number
 }
 
 /**
@@ -133,6 +171,7 @@ interface PendingRequest {
 
 /** 排队中的完整请求（写帧 → 等响应/超时）。同一时刻只允许一个在途。 */
 interface QueuedRequest {
+  kind: 'request'
   opcode: BleOpcode
   requestId: number
   frame: Uint8Array
@@ -140,6 +179,16 @@ interface QueuedRequest {
   resolve: (reader: TlvReader) => void
   reject: (error: unknown) => void
 }
+
+/** 排队中的 BULK 写入（OTA 数据包）：与命令共用串行队列，逐包 await。 */
+interface QueuedBulkWrite {
+  kind: 'bulk'
+  packet: Uint8Array
+  resolve: () => void
+  reject: (error: unknown) => void
+}
+
+type QueueEntry = QueuedRequest | QueuedBulkWrite
 
 /** 从广播名解析 node_id（`EHome-<node_id>`）；不匹配返回 null。 */
 export function parseNodeIdFromDeviceName(name: string | null | undefined): string | null {
@@ -156,13 +205,16 @@ export class BleClient {
   private readonly handshakeTimeoutMs: number
   private readonly connectRetryDelaysMs: number[]
   private readonly sleep: (ms: number) => Promise<void>
+  private readonly otaStatusPollIntervalMs: number
+  private readonly otaMaxStallMs: number
+  private readonly now: () => number
   /** transport 是否实现 onStage 阶段上报（WebBluetoothTransport 会；旧假 transport 不会）。 */
   private readonly transportReportsStages: boolean
 
   private readonly assembler = new FragmentAssembler()
   private readonly pending = new Map<number, PendingRequest>()
   /** 等待发送的请求队列（连接后的所有命令与握手请求共用，按调用顺序执行）。 */
-  private readonly queue: QueuedRequest[] = []
+  private readonly queue: QueueEntry[] = []
   private draining = false
   private nextRequestId = 0
   private chunkBytes: number
@@ -174,6 +226,10 @@ export class BleClient {
   private deviceIdValue: string | null = null
   private nodeIdValue: string | null = null
   private authenticated = false
+  /** 固件升级进行中：其它非 OTA 管理命令本地拒绝，避免与 OTA 数据/状态交错。 */
+  private otaUploading = false
+  /** 最近一次 OTA_BEGIN 的固件信息（OTA_END 未显式给 sha256 时沿用）。 */
+  private otaSession: { totalSize: number; sha256: string } | null = null
 
   /** 状态变化回调（页面绑定到 ref 渲染状态标签）。 */
   onStateChange: ((state: BleConnectionState, detail?: string) => void) | null = null
@@ -192,6 +248,9 @@ export class BleClient {
     this.sleep =
       options.sleep ??
       ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+    this.otaStatusPollIntervalMs = options.otaStatusPollIntervalMs ?? OTA_STATUS_POLL_INTERVAL_MS
+    this.otaMaxStallMs = options.otaMaxStallMs ?? OTA_MAX_STALL_MS
+    this.now = options.now ?? (() => Date.now())
     this.chunkBytes = options.fragmentBytes ?? BLE_FRAGMENT.defaultChunkBytes
     if (!Number.isSafeInteger(this.chunkBytes) || this.chunkBytes <= 0) {
       throw new BleError('invalid-argument', `分片长度非法：${this.chunkBytes}`)
@@ -385,6 +444,135 @@ export class BleClient {
     return decodeCertCommit(reader)
   }
 
+  /* === 固件升级（BLE OTA，0x40~0x43 + BULK） === */
+
+  /**
+   * 开始一次本地固件升级（OTA_BEGIN）：本地校验文件并计算 SHA-256，
+   * 发送 begin + confirm=1；响应返回设备协商的 chunk_max/window_bytes/容量。
+   */
+  async otaBegin(
+    file: Blob & { name?: string },
+    options: { sha256?: string; version?: string } = {},
+  ): Promise<OtaBeginResult> {
+    const fileError = validateFirmwareFile(file)
+    if (fileError) throw new BleError('invalid-argument', fileError)
+    this.assertOtaReady()
+    const sha256 = options.sha256 !== undefined ? options.sha256 : await computeFirmwareSha256(file)
+    return this.sendOtaBegin(file.size, sha256, options.version)
+  }
+
+  /** 查询设备 OTA 状态（OTA_STATUS，始终可用）。 */
+  async otaStatus(): Promise<OtaStatus> {
+    return decodeOtaStatus(
+      await this.request(BLE_OPCODES.OTA_STATUS, undefined, { timeoutMs: OTA_STATUS_TIMEOUT_MS }),
+    )
+  }
+
+  /** 结束升级（OTA_END）：校验并切换启动分区；不显式给 sha256 时沿用 BEGIN 的值。 */
+  async otaEnd(sha256?: string): Promise<OtaEndResult> {
+    const sha = sha256 ?? this.otaSession?.sha256
+    const reader = await this.requestEncoded(
+      BLE_OPCODES.OTA_END,
+      (requestId) => encodeOtaEnd(requestId, sha),
+      { timeoutMs: OTA_END_TIMEOUT_MS },
+    )
+    const result = decodeOtaEnd(reader)
+    if (result.verified) this.otaSession = null
+    return result
+  }
+
+  /** 终止升级（OTA_ABORT，幂等；失败/取消时必须调用）。 */
+  async otaAbort(): Promise<OtaAbortResult> {
+    const reader = await this.requestEncoded(
+      BLE_OPCODES.OTA_ABORT,
+      (requestId) => encodeOtaAbort(requestId),
+      { timeoutMs: OTA_ABORT_TIMEOUT_MS },
+    )
+    const result = decodeOtaAbort(reader)
+    this.otaSession = null
+    return result
+  }
+
+  /**
+   * 完整升级流程：文件校验 → SHA-256 → BULK 可写长度探测 → OTA_BEGIN →
+   * 窗口流控逐包发 BULK（窗口边界 OTA_STATUS）→ OTA_END。
+   * 失败/取消自动调用 OTA_ABORT；不自动重启/重连（页面提示后由用户确认调用 reboot()）。
+   */
+  async uploadFirmware(
+    file: Blob & { name?: string },
+    callbacks: OtaUploadCallbacks = {},
+  ): Promise<OtaUploadResult> {
+    const fileError = validateFirmwareFile(file)
+    if (fileError) throw new BleError('invalid-argument', fileError)
+    this.assertOtaReady()
+    if (this.otaUploading) {
+      throw new BleError('device-error', '固件升级正在进行中，请等待当前升级结束', {
+        detail: 'ota-busy',
+      })
+    }
+    if (typeof this.transport.writeBulk !== 'function') {
+      throw new BleError(
+        'unsupported',
+        '当前设备或浏览器不支持 BULK 写无响应通道，无法进行 BLE 固件升级',
+      )
+    }
+    this.otaUploading = true
+    let begun = false
+    let flowStarted = false
+    const reportPhase = (phase: OtaPhase): void => {
+      try {
+        callbacks.onPhase?.(phase)
+      } catch {
+        // 页面回调异常不能中断协议流程。
+      }
+    }
+    try {
+      reportPhase('begin')
+      const probedMax = this.transport.probeBulkChunk
+        ? await this.transport.probeBulkChunk()
+        : OTA_BULK_WRITE_CANDIDATES[0]
+      if (!Number.isSafeInteger(probedMax) || probedMax <= OTA_BULK_OFFSET_BYTES) {
+        throw new BleError('write-failed', `探测到的 BULK 可写长度非法：${probedMax}`)
+      }
+      const sha256 = await computeFirmwareSha256(file)
+      const beginResult = await this.sendOtaBegin(file.size, sha256)
+      begun = true
+      const effectiveChunkMax = Math.min(beginResult.chunkMax, probedMax - OTA_BULK_OFFSET_BYTES)
+      if (effectiveChunkMax <= 0) {
+        throw new BleError(
+          'protocol-error',
+          `BULK 数据分片长度非法（chunk_max=${beginResult.chunkMax}，探测上限=${probedMax}）`,
+        )
+      }
+      flowStarted = true
+      return await runOtaUpload({
+        totalSize: file.size,
+        sha256,
+        chunkMax: effectiveChunkMax,
+        windowBytes: beginResult.windowBytes,
+        readData: async (offset, length) =>
+          new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()),
+        sendPacket: (packet) => this.enqueueBulkWrite(packet),
+        status: () => this.otaStatus(),
+        end: (value) => this.otaEnd(value),
+        abort: () => this.abortOtaQuietly(),
+        callbacks,
+        sleep: this.sleep,
+        now: this.now,
+        statusPollIntervalMs: this.otaStatusPollIntervalMs,
+        maxStallMs: this.otaMaxStallMs,
+      })
+    } catch (error) {
+      if (!flowStarted) {
+        if (begun) await this.abortOtaQuietly()
+        reportPhase(callbacks.signal?.aborted ? 'aborted' : 'error')
+      }
+      throw error
+    } finally {
+      this.otaUploading = false
+    }
+  }
+
   /** 重启设备（设备先回 0xB0 再重启）。 */
   async reboot(): Promise<void> {
     await this.request(BLE_OPCODES.REBOOT)
@@ -396,6 +584,80 @@ export class BleClient {
   }
 
   /* === 内部：握手 === */
+
+  private assertOtaReady(): void {
+    if (!this.transport.connected) throw new BleError('disconnected', '蓝牙未连接')
+    if (!this.authenticated) {
+      throw new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法进行固件升级')
+    }
+  }
+
+  private async sendOtaBegin(
+    totalSize: number,
+    sha256: string,
+    version?: string,
+  ): Promise<OtaBeginResult> {
+    const reader = await this.requestEncoded(
+      BLE_OPCODES.OTA_BEGIN,
+      (requestId) => encodeOtaBegin(requestId, totalSize, sha256, version),
+      { timeoutMs: OTA_BEGIN_TIMEOUT_MS },
+    )
+    let result: OtaBeginResult
+    try {
+      result = decodeOtaBegin(reader)
+    } catch (error) {
+      await this.abortOtaQuietly()
+      throw error
+    }
+    if (result.maxImageSize > 0 && totalSize > result.maxImageSize) {
+      await this.abortOtaQuietly()
+      throw new BleError(
+        'invalid-argument',
+        `固件大小 ${totalSize} 字节超过设备允许上限 ${result.maxImageSize} 字节`,
+      )
+    }
+    if (result.partitionSize > 0 && totalSize > result.partitionSize) {
+      await this.abortOtaQuietly()
+      throw new BleError(
+        'invalid-argument',
+        `固件大小 ${totalSize} 字节超过升级分区容量 ${result.partitionSize} 字节`,
+      )
+    }
+    this.otaSession = { totalSize, sha256 }
+    return result
+  }
+
+  /** 把一个 BULK 数据包压入与命令共享的串行队列（同一时刻只有一个 GATT 操作）。 */
+  private enqueueBulkWrite(packet: Uint8Array): Promise<void> {
+    if (!this.transport.connected) {
+      return Promise.reject(new BleError('disconnected', '蓝牙未连接'))
+    }
+    if (!this.authenticated) {
+      return Promise.reject(new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法发送固件数据'))
+    }
+    if (typeof this.transport.writeBulk !== 'function') {
+      return Promise.reject(
+        new BleError(
+          'unsupported',
+          '当前设备或浏览器不支持 BULK 写无响应通道，无法进行 BLE 固件升级',
+        ),
+      )
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.queue.push({ kind: 'bulk', packet, resolve, reject })
+      void this.drainQueue()
+    })
+  }
+
+  /** 失败/取消时尽力发送 OTA_ABORT（未连接/未鉴权时直接跳过）。 */
+  private async abortOtaQuietly(): Promise<void> {
+    if (!this.transport.connected || !this.authenticated) return
+    try {
+      await this.otaAbort()
+    } catch {
+      // 失败/取消时的终止尽力而为：原错误才是用户需要看到的。
+    }
+  }
 
   private async handshake(): Promise<void> {
     const clientNonce = randomNonce()
@@ -535,11 +797,18 @@ export class BleClient {
         new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法执行管理命令'),
       )
     }
+    if (this.otaUploading && !isOtaOpcode(opcode)) {
+      return Promise.reject(
+        new BleError('device-error', '固件升级进行中，请等待升级完成或取消后再操作', {
+          detail: 'ota-busy',
+        }),
+      )
+    }
     return new Promise<TlvReader>((resolve, reject) => {
       // Chrome Web Bluetooth 同一时刻只允许一个 GATT 操作：把完整请求（写帧 +
       // 等响应）串行化，Promise.all 的调用方仍可工作，但实际按调用顺序依次执行。
       // 超时从请求真正开始发送时计时，排队等待不计入。
-      this.queue.push({ opcode, requestId, frame, options, resolve, reject })
+      this.queue.push({ kind: 'request', opcode, requestId, frame, options, resolve, reject })
       void this.drainQueue()
     })
   }
@@ -550,18 +819,31 @@ export class BleClient {
     this.draining = true
     try {
       while (this.queue.length > 0) {
-        const item = this.queue.shift() as QueuedRequest
+        const item = this.queue.shift() as QueueEntry
         // 入队后到真正发送前可能已断开或失去鉴权：直接失败，不写链路也不悬挂。
         if (!this.transport.connected) {
           item.reject(new BleError('disconnected', '蓝牙未连接'))
           continue
         }
-        if (item.options.requireAuth !== false && !this.authenticated) {
+        if (item.kind === 'request' && item.options.requireAuth !== false && !this.authenticated) {
           item.reject(new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法执行管理命令'))
           continue
         }
+        if (item.kind === 'bulk' && !this.authenticated) {
+          item.reject(new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法发送固件数据'))
+          continue
+        }
         try {
-          item.resolve(await this.sendRequest(item))
+          if (item.kind === 'bulk') {
+            const writeBulk = this.transport.writeBulk
+            if (typeof writeBulk !== 'function') {
+              throw new BleError('unsupported', '当前设备或浏览器不支持 BULK 写无响应通道，无法进行 BLE 固件升级')
+            }
+            await writeBulk.call(this.transport, item.packet)
+            item.resolve()
+          } else {
+            item.resolve(await this.sendRequest(item))
+          }
         } catch (error) {
           item.reject(error)
           // 真断连（即便 transport 未触发 onDisconnect 事件）也要清理后续排队请求，
@@ -685,6 +967,7 @@ export class BleClient {
     this.failAllPending(error)
     this.clearQueue(error)
     this.authenticated = false
+    this.otaSession = null
     this.assembler.reset()
     this.transport.onDisconnect = null
     try {

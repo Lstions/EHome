@@ -44,6 +44,8 @@ export type BleErrorCode =
   | 'api-error'
   /** 本地参数非法（host/port/ssid 等） */
   | 'invalid-argument'
+  /** 用户主动取消（如固件升级取消） */
+  | 'cancelled'
 
 export interface BleErrorOptions {
   /** 原始异常（DOMException / APIError 等），仅用于排查，不展示给用户 */

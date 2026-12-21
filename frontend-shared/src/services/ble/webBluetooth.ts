@@ -12,6 +12,7 @@
  */
 import { BleError } from './errors'
 import { BLE_GATT, type BleDiagnosticStage } from './types'
+import { OTA_BULK_WRITE_CANDIDATES } from './ota'
 
 /** GATT 特征（只声明本仓用到的成员）。 */
 export interface BluetoothCharacteristicLike {
@@ -19,6 +20,8 @@ export interface BluetoothCharacteristicLike {
   startNotifications?(): Promise<BluetoothCharacteristicLike>
   stopNotifications?(): Promise<BluetoothCharacteristicLike>
   writeValueWithResponse?(value: BufferSource): Promise<void>
+  /** Write Without Response：BLE OTA BULK 数据通道使用（方案 §6.6） */
+  writeValueWithoutResponse?(value: BufferSource): Promise<void>
   writeValue?(value: BufferSource): Promise<void>
   addEventListener?(type: string, listener: (event: Event) => void): void
   removeEventListener?(type: string, listener: (event: Event) => void): void
@@ -148,6 +151,18 @@ export interface BleTransport {
   disconnect(): void
   write(packet: Uint8Array): Promise<void>
   subscribe(handler: (data: Uint8Array) => void): void
+  /**
+   * 可选：BULK 批量数据写入（Write Without Response，OTA 数据通道）。
+   * 仅在已连接、已鉴权且 OTA 接收态由 BleClient 调用；失败必须抛出 BleError。
+   */
+  writeBulk?(packet: Uint8Array): Promise<void>
+  /**
+   * 可选：探测并缓存 BULK 单次可写最大字节数（含 4 字节 offset 头），
+   * 候选从 253 递减到 20（ATT 载荷上限）。写失败时取更小候选并缓存。
+   */
+  probeBulkChunk?(): Promise<number>
+  /** 可选：当前连接是否具备 BULK 写无响应能力 */
+  readonly bulkSupported?: boolean
 }
 
 /** 把 DOMException/text 收敛成可执行的 BleError。 */
@@ -199,6 +214,13 @@ function normalizeGattError(error: unknown): BleError {
   return new BleError('connect-failed', `GATT 连接失败：${message || name || '未知错误'}`, {
     cause: error,
   })
+}
+
+/** 特征/服务不存在的 DOMException（旧固件无 BULK 特征时用于降级为“不支持 OTA”）。 */
+function isNotFoundError(error: unknown): boolean {
+  if (error instanceof BleError) return error.code === 'service-not-found'
+  const name = (error as { name?: string } | null)?.name
+  return name === 'NotFoundError'
 }
 
 /** 写入被拒是否因为超过协商 MTU（需要降级到 20 字节分片重发）。 */
@@ -285,6 +307,10 @@ export class WebBluetoothTransport implements BleTransport {
   private selectedDevice: BluetoothDeviceLike | null = null
   private rx: BluetoothCharacteristicLike | null = null
   private tx: BluetoothCharacteristicLike | null = null
+  /** Write Without Response 批量数据特征（OTA）；设备未提供时为 null（其它管理功能仍可用） */
+  private bulk: BluetoothCharacteristicLike | null = null
+  /** 探测并缓存的 BULK 单次可写长度（含 4 字节 offset 头）；连接重建后失效 */
+  private bulkChunkBytes: number | null = null
   private notificationHandler: ((event: Event) => void) | null = null
 
   constructor(options: {
@@ -303,6 +329,11 @@ export class WebBluetoothTransport implements BleTransport {
 
   get connected(): boolean {
     return Boolean(this.selectedDevice?.gatt?.connected)
+  }
+
+  /** 当前连接是否具备 BULK 写无响应能力（特征存在且浏览器支持 writeValueWithoutResponse）。 */
+  get bulkSupported(): boolean {
+    return Boolean(this.bulk?.writeValueWithoutResponse)
   }
 
   async connect(options: BleTransportConnectOptions = {}): Promise<BleTransportConnection> {
@@ -356,8 +387,18 @@ export class WebBluetoothTransport implements BleTransport {
       const service = await this.withGattRetry(() => server.getPrimaryService(BLE_GATT.service))
       const rx = await this.withGattRetry(() => service.getCharacteristic(BLE_GATT.rx))
       const tx = await this.withGattRetry(() => service.getCharacteristic(BLE_GATT.tx))
+      // BULK 可选：旧固件可能没有该特征，不应因此阻断普通管理功能；
+      // 只有 OTA 才要求 BULK 可用（probeBulkChunk/writeBulk 会给出明确错误）。
+      let bulk: BluetoothCharacteristicLike | null = null
+      try {
+        bulk = await this.withGattRetry(() => service.getCharacteristic(BLE_GATT.bulk))
+      } catch (error) {
+        if (!isNotFoundError(error)) throw error
+      }
       this.rx = rx
       this.tx = tx
+      this.bulk = bulk
+      this.bulkChunkBytes = null
       if (tx.startNotifications) {
         this.onStage?.('subscribe')
         const startNotifications = tx.startNotifications.bind(tx)
@@ -375,6 +416,8 @@ export class WebBluetoothTransport implements BleTransport {
     const device = this.selectedDevice
     this.rx = null
     this.tx = null
+    this.bulk = null
+    this.bulkChunkBytes = null
     if (!device) return
     device.removeEventListener?.('gattserverdisconnected', this.handleDisconnected)
     try {
@@ -411,6 +454,81 @@ export class WebBluetoothTransport implements BleTransport {
     }
   }
 
+  /**
+   * 探测 BULK 单次可写长度（含 4 字节 offset 头）：候选 253→…→20 递减；
+   * 写失败（载荷超过协商 MTU / 浏览器拒绝）取更小候选，成功后缓存。
+   * 探测包为对应长度的全 0 数据；OTA_BEGIN 前设备未进入接收态，会忽略 BULK 数据。
+   */
+  async probeBulkChunk(): Promise<number> {
+    if (!this.connected) throw new BleError('disconnected', '蓝牙未连接')
+    const bulk = this.bulk
+    if (!bulk) {
+      throw new BleError(
+        'service-not-found',
+        '设备未提供 BULK 数据特征（固件不支持 BLE OTA 或未开启 BULK 通道）',
+      )
+    }
+    if (typeof bulk.writeValueWithoutResponse !== 'function') {
+      throw new BleError(
+        'unsupported',
+        '当前浏览器不支持 Write Without Response（BULK 通道），无法进行 BLE 固件升级；请使用支持 Web Bluetooth 的 Chrome / Edge',
+      )
+    }
+    if (this.bulkChunkBytes !== null) return this.bulkChunkBytes
+
+    let lastError: unknown
+    for (const candidate of OTA_BULK_WRITE_CANDIDATES) {
+      const probe = new Uint8Array(candidate)
+      try {
+        await this.withGattRetry(() =>
+          bulk.writeValueWithoutResponse!(probe as unknown as BufferSource),
+        )
+        this.bulkChunkBytes = candidate
+        return candidate
+      } catch (error) {
+        const normalized = normalizeWriteError(error, this.connected)
+        // 真实断开与耗尽重试的 busy 都不应继续换更小长度硬试。
+        if (normalized.code === 'disconnected' || normalized.detail === 'busy') throw normalized
+        // 其余写失败按“载荷过长被拒”处理：取下一个更小候选继续探测。
+        lastError = error
+      }
+    }
+    throw new BleError(
+      'write-failed',
+      `探测 BULK 可写长度失败：${OTA_BULK_WRITE_CANDIDATES[0]}~${OTA_BULK_WRITE_CANDIDATES[OTA_BULK_WRITE_CANDIDATES.length - 1]} 字节候选均被拒绝`,
+      { cause: lastError },
+    )
+  }
+
+  /** 通过 BULK 特征写无响应发送一个 OTA 数据包（offset + data，已由 BleClient 串行化）。 */
+  async writeBulk(packet: Uint8Array): Promise<void> {
+    if (!this.connected) throw new BleError('disconnected', '蓝牙未连接：无法发送固件数据')
+    const bulk = this.bulk
+    if (!bulk) {
+      throw new BleError('service-not-found', '设备未提供 BULK 数据特征（固件不支持 BLE OTA）')
+    }
+    if (typeof bulk.writeValueWithoutResponse !== 'function') {
+      throw new BleError(
+        'unsupported',
+        '当前浏览器不支持 Write Without Response（BULK 通道），无法进行 BLE 固件升级',
+      )
+    }
+    if (this.bulkChunkBytes !== null && packet.length > this.bulkChunkBytes) {
+      throw new BleError(
+        'write-failed',
+        `BULK 数据包 ${packet.length} 字节超过已探测可写长度 ${this.bulkChunkBytes} 字节`,
+        { detail: 'mtu' },
+      )
+    }
+    try {
+      await this.withGattRetry(() =>
+        bulk.writeValueWithoutResponse!(packet as unknown as BufferSource),
+      )
+    } catch (error) {
+      throw normalizeWriteError(error, this.connected)
+    }
+  }
+
   private async writeOnce(rx: BluetoothCharacteristicLike, packet: Uint8Array): Promise<void> {
     if (rx.writeValueWithResponse) {
       await rx.writeValueWithResponse(packet as unknown as BufferSource)
@@ -439,6 +557,8 @@ export class WebBluetoothTransport implements BleTransport {
   private readonly handleDisconnected = (): void => {
     this.rx = null
     this.tx = null
+    this.bulk = null
+    this.bulkChunkBytes = null
     this.onDisconnect?.()
   }
 

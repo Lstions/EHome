@@ -19,7 +19,7 @@ export const BLE_GATT = {
   rx: 'e0a00003-7b5a-4c4e-9a00-000000000003',
   /** Notify：响应/事件/进度 */
   tx: 'e0a00004-7b5a-4c4e-9a00-000000000004',
-  /** Write without response / Notify：批量数据通道（首期保留不用，证书分片也走 RX） */
+  /** Write Without Response：BLE OTA 批量数据通道（4 字节 offset + data；见 ota.ts） */
   bulk: 'e0a00005-7b5a-4c4e-9a00-000000000005',
 } as const
 
@@ -42,6 +42,10 @@ export const BLE_OPCODES = {
   CERT_STATUS: 0x23,
   REBOOT: 0x30,
   FACTORY_RESET: 0x31,
+  OTA_BEGIN: 0x40,
+  OTA_STATUS: 0x41,
+  OTA_END: 0x42,
+  OTA_ABORT: 0x43,
 } as const
 
 export type BleOpcode = (typeof BLE_OPCODES)[keyof typeof BLE_OPCODES]
@@ -207,6 +211,58 @@ export const FACTORY_RESET_REQUEST_FIELDS = {
   confirm: 2,
 } as const
 
+/** OTA_BEGIN 请求字段：2 = total_size，3 = sha256(ASCII hex64)，4 = version(可选)，5 = confirm(=1)。 */
+export const OTA_BEGIN_REQUEST_FIELDS = {
+  totalSize: 2,
+  sha256: 3,
+  version: 4,
+  confirm: 5,
+} as const
+
+/** OTA_BEGIN 响应字段（0xC0）：10 = chunk_max，11 = window_bytes，12 = max_image_size，13 = partition_size。 */
+export const OTA_BEGIN_RESPONSE_FIELDS = {
+  chunkMax: 10,
+  windowBytes: 11,
+  maxImageSize: 12,
+  partitionSize: 13,
+} as const
+
+/** OTA_STATUS 响应字段（0xC1）：10 = state，11 = bytes_received，12 = bytes_written，13 = total_size，14 = last_error。 */
+export const OTA_STATUS_FIELDS = {
+  state: 10,
+  bytesReceived: 11,
+  bytesWritten: 12,
+  totalSize: 13,
+  lastError: 14,
+} as const
+
+/** OTA_END 请求字段：2 = sha256(可选；若提供必须与 BEGIN 一致)。 */
+export const OTA_END_REQUEST_FIELDS = {
+  sha256: 2,
+} as const
+
+/** OTA_END 响应字段（0xC2）：10 = verified(1=通过)，11 = bytes，12 = version。 */
+export const OTA_END_RESPONSE_FIELDS = {
+  verified: 10,
+  bytes: 11,
+  version: 12,
+} as const
+
+/** OTA_ABORT 响应字段（0xC3）：10 = aborted(1=已终止)。 */
+export const OTA_ABORT_RESPONSE_FIELDS = {
+  aborted: 10,
+} as const
+
+/** 设备 OTA 状态（OTA_STATUS 字段 10）：0=空闲，1=接收中，2=收尾/校验中，3=校验成功，4=失败，5=已终止。 */
+export const OTA_STATE = {
+  IDLE: 0,
+  RECEIVING: 1,
+  VERIFYING: 2,
+  DONE: 3,
+  ERROR: 4,
+  ABORTED: 5,
+} as const
+
 /** 链路配置来源（GET_LINK_CFG 字段 12）。 */
 export const LINK_CFG_SOURCE = {
   /** 编译期默认（CONFIG_EHOME_DEVICE_LINK_HOST/PORT） */
@@ -359,4 +415,70 @@ export interface CertBundleFiles {
   caPem: string | Uint8Array
   certPem: string | Uint8Array
   keyPem: string | Uint8Array
+}
+
+/** OTA_BEGIN（0xC0）解码结果。 */
+export interface OtaBeginResult {
+  chunkMax: number
+  windowBytes: number
+  maxImageSize: number
+  partitionSize: number
+}
+
+/** OTA_STATUS（0xC1）解码结果。 */
+export interface OtaStatus {
+  state: number
+  bytesReceived: number
+  bytesWritten: number
+  totalSize: number
+  lastError: number
+}
+
+/** OTA_END（0xC2）解码结果。 */
+export interface OtaEndResult {
+  verified: boolean
+  bytes: number
+  version: string
+}
+
+/** OTA_ABORT（0xC3）解码结果。 */
+export interface OtaAbortResult {
+  aborted: boolean
+}
+
+/** 固件升级阶段（页面据此显示当前动作）。 */
+export type OtaPhase = 'begin' | 'transfer' | 'verify' | 'done' | 'aborted' | 'error'
+
+/** 固件升级进度（onProgress 回调；percent/speed 以设备已写 Flash 的 bytesWritten 为准）。 */
+export interface OtaProgress {
+  /** 前端已通过 BULK 写入的固件字节数 */
+  bytesSent: number
+  /** 设备已接收进队列的字节数（OTA_STATUS bytes_received） */
+  bytesReceived: number
+  /** 设备已写入 Flash 的字节数（OTA_STATUS bytes_written） */
+  bytesWritten: number
+  totalBytes: number
+  /** 0~100 的整数百分比（基于 bytesWritten） */
+  percent: number
+  /** 平均写入速度（字节/秒） */
+  speedBps: number
+  elapsedMs: number
+}
+
+/** uploadFirmware 回调与取消信号。 */
+export interface OtaUploadCallbacks {
+  onProgress?: (progress: OtaProgress) => void
+  onPhase?: (phase: OtaPhase) => void
+  /** 取消信号：中止后停止发送并调用 OTA_ABORT（设备保持旧固件） */
+  signal?: AbortSignal
+}
+
+/** uploadFirmware 成功结果。 */
+export interface OtaUploadResult {
+  sha256: string
+  totalSize: number
+  bytesSent: number
+  bytesWritten: number
+  elapsedMs: number
+  end: OtaEndResult
 }

@@ -28,6 +28,7 @@ export * from './hmac'
 export * from './commands'
 export * from './webBluetooth'
 export * from './bleClient'
+export * from './ota'
 
 import { BleClient, type BleClientOptions } from './bleClient'
 

@@ -1,6 +1,6 @@
 # 蓝牙本地管理（Web Bluetooth）
 
-方案依据：`docs/计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md` v0.2 §6 / §9.3 / §10。
+方案依据：`docs/计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md` v1.2 §6 / §9.3 / §10（BLE OTA 见 §6.6）。
 页面在**浏览器里直连设备**（不依赖设备到后端的 mTLS 链路），用于本地配网、修改服务器地址、证书恢复与紧急运维。
 
 ## 入口与路由
@@ -38,7 +38,8 @@ GET /api/v1/nodes/:nodeId/ble-auth-key         （JWT，已登录用户）
 ## 协议契约（与固件 `ble_proto.h` / `ble_auth.h` 对齐）
 
 GATT（128 位 UUID）：service `e0a00001-7b5a-4c4e-9a00-000000000001`，
-RX（Write with response）`...0003`，TX（Notify）`...0004`。
+RX（Write with response）`...0003`，TX（Notify）`...0004`，
+BULK（Write Without Response，BLE OTA 数据通道）`e0a00005-7b5a-4c4e-9a00-000000000005`。
 
 分片头 8 字节**小端**：`ver=1 | opcode | flags | seq | offset(u16) | total_len(u16)`，
 flags bit0=FIRST、bit1=LAST；单条消息上限 2048 B；每片数据不超过 `ATT 载荷 - 8`；
@@ -49,9 +50,10 @@ Web Bluetooth 不暴露 MTU，默认按 20 B 分片（最小 MTU 23-3），配�
 error 字段：**普通命令在字段 3；AUTH_HELLO/AUTH_PROOF 在字段 4**（字段 3 留给 nonce/proof）。
 payload 字段号（10 起）见 `src/services/ble/types.ts`。
 
-命令（方案 §6.3，首期不含 OTA）：0x01 AUTH_HELLO、0x02 AUTH_PROOF、0x10 GET_INFO、0x11 GET_STATUS、
+管理命令（方案 §6.3）：0x01 AUTH_HELLO、0x02 AUTH_PROOF、0x10 GET_INFO、0x11 GET_STATUS、
 0x12 WIFI_SCAN、0x13 WIFI_SET、0x14 GET_LINK_CFG、0x15 SET_LINK_CFG、0x20 CERT_BEGIN、0x21 CERT_DATA、
 0x22 CERT_COMMIT、0x23 CERT_STATUS、0x30 REBOOT、0x31 FACTORY_RESET。除 0x01/0x02 外未握手一律拒绝。
+BLE OTA 命令见下节。
 
 握手（HMAC-SHA256，WebCrypto）：
 `client_proof = trunc16(HMAC(key, "EHOME-BLE-AUTH-V1" || node_id || client_nonce || device_nonce))`；
@@ -71,7 +73,51 @@ CERT_COMMIT 由设备校验→试连→激活，失败自动回滚 ACTIVE 槽。
 - 连接/断开（自动握手，无需 PIN/按键/配对码），状态标签与可执行错误提示；
 - 设备信息（GET_INFO）、运行状态（GET_STATUS）、WiFi 扫描/保存（重连）、服务器 host/port 读取/保存（重连）；
 - 证书推送：选择 CA/设备证书/私钥文件 → 字节流 → 分片上传 → 进度条 → 结果；
+- 固件升级（BLE OTA）：选择 `.bin` 裸镜像 → 显示文件名/大小/SHA-256/设备当前版本 → 二次确认 →
+  进度/速度/耗时 → 取消 → 成功后提示重启（调用现有 REBOOT，不自动重连）；
 - 重启；恢复出厂（`confirmDanger` 二次确认，默认保留证书槽与 BLE 鉴权密钥）。
+
+## 固件升级（BLE OTA，协议 0x40~0x43）
+
+依据 `docs/计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md` §6.6。前端实现位于
+`src/services/ble/ota.ts`（编解码/分块/窗口状态机/SHA-256）、`bleClient.ts`（`otaBegin` /
+`otaStatus` / `otaEnd` / `otaAbort` / `uploadFirmware`）与 `views/device-ble/components/FirmwareUpgrade.vue`。
+
+### 控制命令（RX TLV，需已鉴权；响应 opcode = 请求 | 0x80，公共字段 1=request_id、2=status、3=error）
+
+| opcode | 命令 | 请求字段 | 成功响应字段 |
+|---|---|---|---|
+| 0x40 | OTA_BEGIN | 2:total_size(varint)；3:sha256(ASCII hex64)；4:version(可选)；5:confirm(=1) | 10:chunk_max；11:window_bytes；12:max_image_size；13:partition_size |
+| 0x41 | OTA_STATUS | — | 10:state；11:bytes_received；12:bytes_written；13:total_size；14:last_error |
+| 0x42 | OTA_END | 2:sha256(可选；不传时沿用 BEGIN 的 sha256) | 10:verified(1=通过)；11:bytes；12:version |
+| 0x43 | OTA_ABORT | — | 10:aborted(1=已终止) |
+
+- `state`：0 空闲、1 接收中、2 收尾/校验中、3 校验成功、4 失败、5 已终止。
+- BULK 数据包 = `offset(uint32 little-endian) + data`，`data ≤ chunk_max`；不经过 TLV/分片。
+- 只在前端已连接且已完成握手时发送；未鉴定/参数非法由设备返回 error。
+- 失败/取消必须调用 `OTA_ABORT`（幂等）；`OTA_END` 返回 verified=1 且 bytes=total_size 才算成功。
+
+### 数据流与流控
+
+- `uploadFirmware(file, callbacks)`：本地校验（仅非空 `.bin`，不解包 `.ehfw`）→ WebCrypto 计算
+  SHA-256 → 探测 BULK 可写长度 → `OTA_BEGIN` → 按 chunk 发送 BULK → `OTA_STATUS` 刷新进度 →
+  收齐后 `OTA_END`。
+- **BULK 探测**：连接阶段发现 BULK 特征（旧固件缺少 BULK 时普通管理功能仍可用，仅 OTA 报错）；
+  首次上传前从 253 递减到 20 的候选写包探测（写失败取更小候选并缓存；重连后重新探测）。
+  实际数据分片 = `min(设备 chunk_max, 探测长度 - 4)`。浏览器必须支持
+  `writeValueWithoutResponse`；不支持时明确报 `unsupported`，不会降级成 RX 控制命令逐字节发送。
+- **窗口**：每包发送前要求 `已发送 - 设备已接收 + 本包数据长度 ≤ window_bytes`；放不下时先发
+  `OTA_STATUS` 获取 `bytes_received`/`bytes_written`，设备未推进则按间隔轮询，超过 15s 判超时。
+  每个 BULK 包与命令共用 `BleClient` 的串行队列（同一时刻只有一个 GATT 操作），逐包 await。
+- **进度**：`onProgress({ bytesSent, bytesReceived, bytesWritten, totalBytes, percent, speedBps, elapsedMs })`；
+  `percent`/`speedBps` 以设备 `bytes_written` 为准；`onPhase` 依次为
+  `begin/transfer/verify/done`（失败 `error`、取消 `aborted`）。
+- **取消/失败**：`callbacks.signal`（AbortSignal）触发取消；失败或取消时若连接仍在则调用 `OTA_ABORT`，
+  旧固件继续运行，可重新选择文件开始。连接断开时已发起的任务以 `disconnected` 结束，重连后需整包重传。
+- **与其它操作互斥**：升级期间 `BleClient` 拒绝非 OTA 管理命令（`device-error` + `detail=ota-busy`）；
+  页面同步禁用连接/断开、WiFi、服务器地址、证书、重启、恢复出厂等操作，仅保留进度与取消。
+- **重启**：成功后页面提示“校验通过，需要重启生效”，用户确认后调用现有 `REBOOT`；不自动重连，
+  重启后需重新连接确认新版本，并稳定运行约 30 秒完成新固件确认。
 
 ## 连接可靠性（自动重试与诊断）
 
@@ -109,6 +155,6 @@ pnpm build
 
 ## 未包含 / 后续
 
-- BLE OTA（0x40/0x41/0x42）首期不实现（方案 §6.6）。
+- 浏览器解包 `.ehfw` 与清单校验、断点续传（首期只接受 `.bin` 裸镜像，断连后整包重传）。
 - 网页端不发起系统配对（SMP）；鉴权是应用层 HMAC 双向握手。
 - 证书文件在页面侧只做大小与十六进制密钥校验，PEM 合法性由设备 `cert_store` 校验并在出错时返回原因。
