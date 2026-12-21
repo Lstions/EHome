@@ -514,6 +514,99 @@ static bool uart_has_fixed_pins(uart_port_t port)
     return false;
 }
 
+/* ---- UART RX internal pull-up ownership ---- */
+
+/* One bit per pin, tracked independently of uart_port_entry_t lifetime so a
+ * pin from a removed or remapped controller is still cleaned up.  Updates are
+ * serialized by the configuration transaction lock (callers run under it). */
+static uint64_t s_uart_rx_pullup_mask;
+
+static bool uart_rx_pin_valid(int pin)
+{
+    return pin >= 0 && pin <= GPIO_PIN_MAX && GPIO_IS_VALID_GPIO(pin);
+}
+
+/* BOOT / factory-reset pin keeps its pull-up even when it leaves the UART RX
+ * set. */
+static bool uart_rx_pin_protected(int pin)
+{
+    return pin == HW_RESERVED_BOOT;
+}
+
+/* Internal pull-up on RX: disable the internal pulldown first so UART does
+ * not keep both enabled, then enable the pull-up.  Failures are WARN only. */
+static bool uart_rx_pullup_enable(int rx_pin)
+{
+    if (!uart_rx_pin_valid(rx_pin)) {
+        ESP_LOGW(TAG, "UART RX pull-up skipped: pin=%d invalid", rx_pin);
+        return false;
+    }
+    esp_err_t err = gpio_pulldown_dis(rx_pin);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART RX pull-up: gpio_pulldown_dis(pin=%d) failed: %s",
+                 rx_pin, esp_err_to_name(err));
+    }
+    err = gpio_pullup_en(rx_pin);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART RX pull-up: gpio_pullup_en(pin=%d) failed: %s",
+                 rx_pin, esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+/* Release only our pull-up; a pulldown set by the new owner is preserved. */
+static void uart_rx_pullup_disable(int rx_pin)
+{
+    if (!uart_rx_pin_valid(rx_pin)) {
+        ESP_LOGW(TAG, "UART RX pull-up release skipped: pin=%d invalid", rx_pin);
+        return;
+    }
+    esp_err_t err = gpio_pullup_dis(rx_pin);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART RX pull-up: gpio_pullup_dis(pin=%d) failed: %s",
+                 rx_pin, esp_err_to_name(err));
+    }
+}
+
+/* Apply and register the RX pull-up for an accepted UART configuration. */
+static void uart_rx_pullup_acquire(int rx_pin)
+{
+    if (uart_rx_pullup_enable(rx_pin)) {
+        s_uart_rx_pullup_mask |= (1ULL << rx_pin);
+    }
+}
+
+/* Target RX set: enabled UART channels only. */
+static uint64_t uart_rx_pullup_manifest_mask(const config_manifest_t *manifest)
+{
+    uint64_t mask = 0;
+    if (manifest == NULL) return 0;
+    size_t count = manifest->channel_count;
+    size_t cap = sizeof(manifest->channels) / sizeof(manifest->channels[0]);
+    if (count > cap) count = cap;
+    for (size_t i = 0; i < count; i++) {
+        const config_channel_t *ch = &manifest->channels[i];
+        if (!ch->enabled || ch->bus_type != BUS_TYPE_UART) continue;
+        if (ch->bus_config_len < 2) continue;
+        int rx_pin = ch->bus_config[1];
+        if (uart_rx_pin_valid(rx_pin)) mask |= (1ULL << rx_pin);
+    }
+    return mask;
+}
+
+static void uart_rx_pullup_clear_outside(uint64_t target_mask)
+{
+    for (int pin = 0; pin <= GPIO_PIN_MAX; pin++) {
+        uint64_t bit = 1ULL << pin;
+        if ((s_uart_rx_pullup_mask & bit) == 0) continue;
+        if ((target_mask & bit) != 0) continue;
+        if (uart_rx_pin_protected(pin)) continue;
+        uart_rx_pullup_disable(pin);
+        s_uart_rx_pullup_mask &= ~bit;
+    }
+}
+
 /* Apply pin/baud changes to an already-installed driver.
  *
  * On failure the entry's OLD pin/baud are written back so the caller's
@@ -556,6 +649,9 @@ static esp_err_t uart_reconfigure(uart_port_entry_t *entry, int tx_pin, int rx_p
     entry->tx_pin = tx_pin;
     entry->rx_pin = rx_pin;
     entry->baud = baud;
+    if (!uart_has_fixed_pins(port)) {
+        uart_rx_pullup_acquire(rx_pin);
+    }
     ESP_LOGI(TAG, "UART%d reused/reconfigured (TX=%d RX=%d baud=%lu)",
              (int)port, tx_pin, rx_pin, (unsigned long)baud);
     return ESP_OK;
@@ -564,7 +660,7 @@ static esp_err_t uart_reconfigure(uart_port_entry_t *entry, int tx_pin, int rx_p
 /* Install a brand-new driver and register the entry.  Only reached from
  * uart_port_acquire() when no resident driver can serve the request. */
 static esp_err_t uart_install_new(bus_dma_ctx_t *ctx, int tx_pin, int rx_pin,
-                                  uint32_t baud)
+                                  uint32_t baud, bool enable_rx_pullup)
 {
     const uart_port_t port = ctx->cfg.uart.port;
 
@@ -666,6 +762,9 @@ static esp_err_t uart_install_new(bus_dma_ctx_t *ctx, int tx_pin, int rx_pin,
      * still applies its protocol-independent idle fallback. */
     uart_set_rx_timeout(port, 4);
 
+    if (enable_rx_pullup && !uart_has_fixed_pins(port)) {
+        uart_rx_pullup_acquire(rx_pin);
+    }
     ESP_LOGI(TAG, "UART%d %s installed (TX=%d RX=%d baud=%lu)",
              (int)port, ctx->dma_enabled ? "DMA" : "polled",
              tx_pin, rx_pin, (unsigned long)baud);
@@ -794,6 +893,9 @@ static esp_err_t uart_port_acquire(bus_dma_ctx_t *ctx, const uint8_t *cfg, size_
         ctx->uart_event_queue = entry->event_queue;
         entry->leased = true;
         entry->ref_count++;
+        if (!uart_has_fixed_pins(entry->port)) {
+            uart_rx_pullup_acquire(rx_pin);
+        }
         ESP_LOGI(TAG, "UART%d %s reused (TX=%d RX=%d baud=%lu)",
                  (int)entry->port, ctx->dma_enabled ? "DMA" : "polled",
                  tx_pin, rx_pin, (unsigned long)baud);
@@ -861,7 +963,7 @@ static esp_err_t uart_port_acquire(bus_dma_ctx_t *ctx, const uint8_t *cfg, size_
     ctx->cfg.uart.rx_pin = rx_pin;
     ctx->uart_event_queue = NULL;
 
-    r = uart_install_new(ctx, tx_pin, rx_pin, baud);
+    r = uart_install_new(ctx, tx_pin, rx_pin, baud, true);
     if (r != ESP_OK) return r;
 
     entry = uart_find_installed(port);
@@ -946,7 +1048,7 @@ esp_err_t bus_dma_uart_preinstall(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud,
     }
 
     probe.cfg.uart.port = port;
-    r = uart_install_new(&probe, (int)tx_pin, (int)rx_pin, baud);
+    r = uart_install_new(&probe, (int)tx_pin, (int)rx_pin, baud, false);
     if (r != ESP_OK) return r;
     if (out_port) *out_port = port;
     return ESP_OK;
@@ -955,7 +1057,9 @@ esp_err_t bus_dma_uart_preinstall(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud,
 /* Release a controller's driver.  Only valid when installed && !leased; the
  * manager calls this after a successful apply for ports the new manifest no
  * longer uses (or explicitly for whole-runtime teardown).  Releasing a leased
- * port would yank the event queue out from under a live worker. */
+ * port would yank the event queue out from under a live worker.
+ * The RX pull-up registry is independent of driver lifetime and is left to
+ * the transaction's reconcile step (direct teardown callers reconcile too). */
 esp_err_t bus_dma_uart_teardown(uart_port_t port)
 {
     uart_port_entry_t *entry = uart_find_installed(port);
@@ -978,6 +1082,23 @@ esp_err_t bus_dma_uart_teardown(uart_port_t port)
     entry->ref_count = 0;
     ESP_LOGI(TAG, "UART%d driver torn down", (int)port);
     return ESP_OK;
+}
+
+void bus_dma_uart_pullup_prepare_manifest(const config_manifest_t *new_manifest)
+{
+    uart_rx_pullup_clear_outside(uart_rx_pullup_manifest_mask(new_manifest));
+}
+
+void bus_dma_uart_pullup_reconcile(const config_manifest_t *target_manifest)
+{
+    uint64_t target = uart_rx_pullup_manifest_mask(target_manifest);
+    uart_rx_pullup_clear_outside(target);
+    for (int pin = 0; pin <= GPIO_PIN_MAX; pin++) {
+        uint64_t bit = 1ULL << pin;
+        if ((target & bit) == 0) continue;
+        if (s_uart_rx_pullup_mask & bit) continue;
+        uart_rx_pullup_acquire(pin);
+    }
 }
 
 /* ==== UART: independent TX (fire-and-forget) ==== */

@@ -570,6 +570,8 @@ target_include_directories(config_apply_transaction_tests PRIVATE
     ../components/config_mgr
     ../components/frame
 )
+target_compile_definitions(config_apply_transaction_tests PRIVATE
+    EHOME_APP_CALLBACKS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../main/app_callbacks.c")
 target_compile_options(config_apply_transaction_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME config_apply_transaction_tests COMMAND config_apply_transaction_tests)
 

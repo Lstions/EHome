@@ -138,6 +138,12 @@ static esp_err_t no_op(void *ctx)
     return ESP_OK;
 }
 
+static void no_op_pullups(void *ctx, const config_manifest_t *manifest)
+{
+    (void)ctx;
+    (void)manifest;
+}
+
 static const config_apply_ops_t OPS = {
     .begin_transaction = gate_begin,
     .end_transaction = gate_end,
@@ -154,6 +160,7 @@ static const config_apply_ops_t OPS = {
     .restore_dma = no_op,
     .restore_peripherals = no_op,
     .restore_log_stream = no_op,
+    .reconcile_uart_pullups = no_op_pullups,
     .enter_safe_state = no_op,
 };
 

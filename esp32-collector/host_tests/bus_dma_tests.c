@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 /* ---- Include all stub headers FIRST for type definitions ---- */
 #include "freertos/FreeRTOS.h"
@@ -41,6 +42,9 @@
 #include "rgb_led.h"
 
 /* ---- Include component headers for types ---- */
+/* bus_dma.h's pull-up transaction API uses config_manifest_t.  This target has
+ * no config_mgr include path, so include the real header explicitly. */
+#include "../components/config_mgr/config_mgr.h"
 #include "bus_dma.h"
 #include "hw_tables.h"
 
@@ -61,8 +65,17 @@ static int g_failures = 0;
  * ===================================================================== */
 
 /* ---- Logging ---- */
+static char g_last_warn[256];
+static int g_warn_count;
 void host_test_log_record(char level, const char *tag, const char *format, ...) {
-    (void)level; (void)tag; (void)format;
+    (void)tag;
+    va_list ap;
+    va_start(ap, format);
+    if (level == 'W') {
+        g_warn_count++;
+        vsnprintf(g_last_warn, sizeof(g_last_warn), format, ap);
+    }
+    va_end(ap);
 }
 const char *esp_err_to_name(esp_err_t err) { (void)err; return "ESP_ERR"; }
 void esp_restart(void) { /* no-op */ }
@@ -75,12 +88,68 @@ int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; return 1; }
 void vSemaphoreDelete(SemaphoreHandle_t sem) { (void)sem; }
 
 /* ---- GPIO stubs ---- */
+#define TEST_GPIO_PIN_COUNT 64
+enum {
+    TEST_GPIO_OP_PULLUP_EN = 1,
+    TEST_GPIO_OP_PULLUP_DIS,
+    TEST_GPIO_OP_PULLDOWN_DIS,
+};
+typedef struct { int op; int pin; } test_gpio_op_t;
+static bool g_gpio_pullup[TEST_GPIO_PIN_COUNT];
+static bool g_gpio_pulldown[TEST_GPIO_PIN_COUNT];
+static int g_gpio_pullup_en_calls;
+static int g_gpio_pullup_dis_calls;
+static int g_gpio_pulldown_dis_calls;
+static esp_err_t g_gpio_pullup_en_err = ESP_OK;
+static esp_err_t g_gpio_pullup_dis_err = ESP_OK;
+static esp_err_t g_gpio_pulldown_dis_err = ESP_OK;
+static test_gpio_op_t g_gpio_ops[256];
+static int g_gpio_op_count;
+static bool g_gpio_invalid_pin_called;
 esp_err_t gpio_config(const gpio_config_t *c) { (void)c; return ESP_OK; }
 esp_err_t gpio_set_level(int pin, int level) { (void)pin; (void)level; return ESP_OK; }
 int gpio_get_level(int pin) { (void)pin; return 1; }
 esp_err_t gpio_reset_pin(int pin) { (void)pin; return ESP_OK; }
 esp_err_t gpio_set_direction(int pin, int mode) { (void)pin; (void)mode; return ESP_OK; }
 esp_err_t gpio_hold_en(int pin) { (void)pin; return ESP_OK; }
+static void record_gpio_pull_op(int op, int pin) {
+    if (g_gpio_op_count < (int)(sizeof(g_gpio_ops) / sizeof(g_gpio_ops[0]))) {
+        g_gpio_ops[g_gpio_op_count].op = op;
+        g_gpio_ops[g_gpio_op_count].pin = pin;
+        g_gpio_op_count++;
+    }
+}
+static bool gpio_pull_pin_ok(int pin) {
+    if (pin < 0 || pin >= TEST_GPIO_PIN_COUNT) {
+        g_gpio_invalid_pin_called = true;
+        return false;
+    }
+    return true;
+}
+esp_err_t gpio_pullup_en(int pin) {
+    if (!gpio_pull_pin_ok(pin)) return ESP_ERR_INVALID_ARG;
+    g_gpio_pullup_en_calls++;
+    record_gpio_pull_op(TEST_GPIO_OP_PULLUP_EN, pin);
+    if (g_gpio_pullup_en_err != ESP_OK) return g_gpio_pullup_en_err;
+    g_gpio_pullup[pin] = true;
+    return ESP_OK;
+}
+esp_err_t gpio_pullup_dis(int pin) {
+    if (!gpio_pull_pin_ok(pin)) return ESP_ERR_INVALID_ARG;
+    g_gpio_pullup_dis_calls++;
+    record_gpio_pull_op(TEST_GPIO_OP_PULLUP_DIS, pin);
+    if (g_gpio_pullup_dis_err != ESP_OK) return g_gpio_pullup_dis_err;
+    g_gpio_pullup[pin] = false;
+    return ESP_OK;
+}
+esp_err_t gpio_pulldown_dis(int pin) {
+    if (!gpio_pull_pin_ok(pin)) return ESP_ERR_INVALID_ARG;
+    g_gpio_pulldown_dis_calls++;
+    record_gpio_pull_op(TEST_GPIO_OP_PULLDOWN_DIS, pin);
+    if (g_gpio_pulldown_dis_err != ESP_OK) return g_gpio_pulldown_dis_err;
+    g_gpio_pulldown[pin] = false;
+    return ESP_OK;
+}
 
 /* ---- NVS stubs ---- */
 static uint8_t g_nvs_dl_flag = 0;
@@ -120,6 +189,8 @@ static size_t g_uart_rx_buf[UART_NUM_MAX];
 static size_t g_uart_tx_buf[UART_NUM_MAX];
 static int g_fake_uart_queues[UART_NUM_MAX];  /* distinct addresses */
 static int g_uart_delete_count[UART_NUM_MAX];
+static int g_uart_install_calls;
+static bool g_uart_install_fail_next;
 
 static uint32_t g_uart_baud[UART_NUM_MAX];
 esp_err_t uart_param_config(uart_port_t port, const uart_config_t *cfg) {
@@ -143,6 +214,11 @@ esp_err_t uart_driver_install(uart_port_t port, int rx_buf, int tx_buf,
                               int queue_size, QueueHandle_t *queue, int flags) {
     (void)queue_size; (void)flags;
     if (port < 0 || port >= UART_NUM_MAX) return ESP_ERR_INVALID_ARG;
+    g_uart_install_calls++;
+    if (g_uart_install_fail_next) {
+        g_uart_install_fail_next = false;
+        return ESP_ERR_NO_MEM;
+    }
     if (g_uart_installed[port]) return ESP_ERR_INVALID_STATE;
     g_uart_installed[port] = true;
     g_uart_rx_buf[port] = (size_t)rx_buf;
@@ -377,6 +453,7 @@ static void reset_all_state(void)
     for (int i = 0; i < MAX_UART_PORTS; i++)
         s_uart_ports[i].port = UART_NUM_MAX;
     s_uart_registry_initialized = true;
+    s_uart_rx_pullup_mask = 0;
 
     memset(s_spi_buses, 0, sizeof(s_spi_buses));
     for (int i = 0; i < MAX_SPI_BUSES; i++)
@@ -394,6 +471,21 @@ static void reset_all_state(void)
     memset(g_uart_tx_buf, 0, sizeof(g_uart_tx_buf));
     memset(g_uart_delete_count, 0, sizeof(g_uart_delete_count));
     memset(g_uart_baud, 0, sizeof(g_uart_baud));
+    g_uart_install_calls = 0;
+    g_uart_install_fail_next = false;
+    memset(g_gpio_pullup, 0, sizeof(g_gpio_pullup));
+    memset(g_gpio_pulldown, 0, sizeof(g_gpio_pulldown));
+    g_gpio_pullup_en_calls = 0;
+    g_gpio_pullup_dis_calls = 0;
+    g_gpio_pulldown_dis_calls = 0;
+    g_gpio_pullup_en_err = ESP_OK;
+    g_gpio_pullup_dis_err = ESP_OK;
+    g_gpio_pulldown_dis_err = ESP_OK;
+    memset(g_gpio_ops, 0, sizeof(g_gpio_ops));
+    g_gpio_op_count = 0;
+    g_gpio_invalid_pin_called = false;
+    g_warn_count = 0;
+    g_last_warn[0] = '\0';
     memset(g_spi_initialized, 0, sizeof(g_spi_initialized));
     memset(g_spi_dma_mode, 0, sizeof(g_spi_dma_mode));
     g_spi_dev_count = 0;
@@ -447,6 +539,29 @@ static void make_i2c_cfg(uint8_t *buf, int sda, int scl, uint8_t addr, uint32_t 
     buf[4] = (uint8_t)(freq >> 16);
     buf[5] = (uint8_t)(freq >> 8);
     buf[6] = (uint8_t)(freq);
+}
+
+/* Build a config_manifest_t with enabled/disabled UART channels. */
+static void manifest_reset(config_manifest_t *m)
+{
+    memset(m, 0, sizeof(*m));
+}
+
+static void manifest_add_uart(config_manifest_t *m, int tx, int rx,
+                              uint32_t baud, bool enabled)
+{
+    if (m->channel_count >= MAX_CHANNELS) return;
+    config_channel_t *ch = &m->channels[m->channel_count++];
+    memset(ch, 0, sizeof(*ch));
+    ch->enabled = enabled;
+    ch->bus_type = BUS_TYPE_UART;
+    make_uart_cfg(ch->bus_config, tx, rx, baud);
+    ch->bus_config_len = 6;
+}
+
+static bool test_pullup_registered(int pin)
+{
+    return pin >= 0 && pin < 64 && (s_uart_rx_pullup_mask & (1ULL << pin)) != 0;
 }
 
 /* =====================================================================
@@ -1317,6 +1432,536 @@ static void test_spi_transact_symmetric_and_tx_only(void)
 }
 
 /* =====================================================================
+ * UART RX pull-up ownership tests
+ * ===================================================================== */
+
+/* --- enable: pulldown_dis first, pullup_en second --- */
+static void test_uart_rx_pullup_enable_clears_pulldown(void)
+{
+    reset_all_state();
+    g_gpio_pulldown[21] = true;  /* stale internal pulldown before UART owns RX */
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 20, 21, 115200);  /* C6 UART1 default pins */
+
+    CHECK(bus_dma_init(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg)) == ESP_OK,
+          "UART init with RX pull-up should succeed");
+    CHECK(g_gpio_pullup[21], "RX pin internal pull-up must be enabled");
+    CHECK(!g_gpio_pulldown[21], "RX pin internal pulldown must be disabled");
+    CHECK(test_pullup_registered(21), "RX pin must be in the pull-up registry");
+    CHECK(!g_gpio_pullup[20] && !g_gpio_pulldown[20],
+          "TX pin must not get pull configuration");
+    CHECK(g_gpio_op_count == 2, "exactly pulldown_dis + pullup_en recorded");
+    if (g_gpio_op_count == 2) {
+        CHECK(g_gpio_ops[0].op == TEST_GPIO_OP_PULLDOWN_DIS && g_gpio_ops[0].pin == 21,
+              "pulldown_dis(pin) must run before pullup_en");
+        CHECK(g_gpio_ops[1].op == TEST_GPIO_OP_PULLUP_EN && g_gpio_ops[1].pin == 21,
+              "pullup_en(pin) must run second");
+    }
+
+    bus_dma_deinit(&ctx);
+    CHECK(test_pullup_registered(21),
+          "releasing the lease must not clear the registry (driver stays resident)");
+}
+
+/* --- cleanup only disables our pull-up and preserves a new owner's pulldown --- */
+static void test_uart_rx_pullup_cleanup_preserves_pulldown(void)
+{
+    reset_all_state();
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 20, 21, 115200);
+    CHECK(bus_dma_init(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg)) == ESP_OK,
+          "init should enable RX pull-up");
+    CHECK(g_gpio_pullup[21] && !g_gpio_pulldown[21], "initial pull-up state");
+    bus_dma_deinit(&ctx);
+
+    /* Simulate a pulldown owned by the pin's next owner; release must keep it. */
+    g_gpio_pulldown[21] = true;
+    int pullup_dis_before = g_gpio_pullup_dis_calls;
+    int pulldown_dis_before = g_gpio_pulldown_dis_calls;
+    int pullup_en_before = g_gpio_pullup_en_calls;
+    config_manifest_t empty;
+    manifest_reset(&empty);
+    bus_dma_uart_pullup_prepare_manifest(&empty);
+    CHECK(!g_gpio_pullup[21], "cleanup must disable the UART RX pull-up");
+    CHECK(g_gpio_pulldown[21], "cleanup must preserve the pulldown");
+    CHECK(!test_pullup_registered(21), "cleanup must remove the pin from registry");
+    CHECK(g_gpio_pullup_dis_calls == pullup_dis_before + 1,
+          "cleanup must call gpio_pullup_dis exactly once");
+    CHECK(g_gpio_pulldown_dis_calls == pulldown_dis_before,
+          "cleanup must not call gpio_pulldown_dis");
+    CHECK(g_gpio_pullup_en_calls == pullup_en_before,
+          "cleanup must not call gpio_pullup_en");
+}
+
+/* --- preinstall installs the driver without any pull-up side effect --- */
+static void test_uart_rx_pullup_preinstall_and_hot_path(void)
+{
+    reset_all_state();
+    uart_port_t port = UART_NUM_MAX;
+    CHECK(bus_dma_uart_preinstall(16, 17, 115200, false, -1, &port) == ESP_OK,
+          "preinstall should succeed");
+    CHECK(g_uart_installed[port], "driver should be installed by preinstall");
+    CHECK(g_gpio_op_count == 0, "preinstall must not touch GPIO pulls");
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "preinstall must not enable or register an RX pull-up");
+
+    /* Resident mapping: preinstall is a no-op and still side-effect free. */
+    CHECK(bus_dma_uart_preinstall(16, 17, 115200, false, -1, &port) == ESP_OK,
+          "preinstall of resident mapping should succeed");
+    CHECK(g_gpio_op_count == 0, "idempotent preinstall must not touch GPIO pulls");
+
+    /* Apply on the same pin/baud takes the hot path and enables the pull-up. */
+    int installs_before = g_uart_install_calls;
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "apply after preinstall should succeed");
+    CHECK(g_uart_install_calls == installs_before, "apply must not reinstall the driver");
+    CHECK(g_gpio_pullup[17], "hot-path apply must enable the RX pull-up");
+    CHECK(!g_gpio_pulldown[17], "hot-path apply must clear the internal pulldown");
+    CHECK(test_pullup_registered(17), "hot-path apply must register the RX pin");
+    CHECK(g_uart_delete_count[port] == 0, "no delete/reinstall churn");
+    bus_dma_deinit(&ctx);
+}
+
+/* --- failed preinstall still has no pull-up side effect --- */
+static void test_uart_rx_pullup_preinstall_failure_no_side_effect(void)
+{
+    reset_all_state();
+    g_uart_install_fail_next = true;
+    uart_port_t port = UART_NUM_MAX;
+    CHECK(bus_dma_uart_preinstall(20, 21, 115200, false, -1, &port) == ESP_ERR_NO_MEM,
+          "preinstall should propagate the install failure");
+    CHECK(g_gpio_op_count == 0, "failed preinstall must not touch GPIO pulls");
+    CHECK(!g_gpio_pullup[21] && !test_pullup_registered(21),
+          "failed preinstall must not enable or register an RX pull-up");
+    CHECK(!g_uart_installed[UART_NUM_1], "driver must not be installed on failure");
+}
+
+/* --- all accepted acquisition paths enable the RX pull-up --- */
+static void test_uart_rx_pullup_acquire_paths(void)
+{
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    config_manifest_t m;
+    int installs_before;
+
+    /* 1) First accepted apply: fresh install. */
+    reset_all_state();
+    make_uart_cfg(cfg, 20, 21, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 1) == ESP_OK,
+          "fresh apply install should succeed");
+    CHECK(g_uart_install_calls == 1, "fresh apply installs the driver once");
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21),
+          "fresh install path must enable the RX pull-up");
+    bus_dma_deinit(&ctx);
+
+    /* 2) Hot path: same pin/baud on the resident controller. */
+    reset_all_state();
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "install for hot-path test");
+    bus_dma_deinit(&ctx);
+    bus_dma_uart_pullup_reconcile(NULL);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "cleanup before hot-path re-apply");
+    installs_before = g_uart_install_calls;
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "hot-path apply should succeed");
+    CHECK(g_uart_install_calls == installs_before, "hot path must not reinstall");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17),
+          "hot path must re-enable and register the RX pull-up");
+    bus_dma_deinit(&ctx);
+
+    /* 3) preferred_controller reuse of an installed, unleased controller. */
+    reset_all_state();
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "install UART0 for preferred reuse");
+    bus_dma_deinit(&ctx);
+    manifest_reset(&m);
+    manifest_add_uart(&m, 3, 4, 57600, true);
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "prepare clears old RX before preferred reuse");
+    installs_before = g_uart_install_calls;
+    make_uart_cfg(cfg, 3, 4, 57600);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "preferred reuse apply should succeed");
+    CHECK(ctx.cfg.uart.port == UART_NUM_0, "controller should be reused");
+    CHECK(g_uart_install_calls == installs_before, "preferred reuse must not reinstall");
+    CHECK(g_gpio_pullup[4] && test_pullup_registered(4),
+          "preferred reuse reconfigure must enable the new RX pull-up");
+    bus_dma_deinit(&ctx);
+
+    /* 4) Reconfigure through an idle installed controller (no preference). */
+    reset_all_state();
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "install UART0 for idle-reuse reconfigure");
+    bus_dma_deinit(&ctx);
+    manifest_reset(&m);
+    manifest_add_uart(&m, 5, 6, 9600, true);
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "prepare clears old RX before idle reuse");
+    installs_before = g_uart_install_calls;
+    make_uart_cfg(cfg, 5, 6, 9600);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), -1) == ESP_OK,
+          "idle-reuse apply should succeed");
+    CHECK(ctx.cfg.uart.port == UART_NUM_0, "idle installed controller should be reused");
+    CHECK(g_uart_install_calls == installs_before, "idle reuse must not reinstall");
+    CHECK(g_gpio_pullup[6] && test_pullup_registered(6),
+          "idle-reuse reconfigure must enable the new RX pull-up");
+    bus_dma_deinit(&ctx);
+}
+
+/* --- prepare clears old RX only; reconcile fills missing target RX --- */
+static void test_uart_rx_pullup_prepare_and_reconcile(void)
+{
+    reset_all_state();
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "old apply");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17), "old RX pull-up enabled");
+    bus_dma_deinit(&ctx);
+
+    config_manifest_t target;
+    manifest_reset(&target);
+    manifest_add_uart(&target, 20, 21, 115200, true);
+    int pullup_en_before = g_gpio_pullup_en_calls;
+    bus_dma_uart_pullup_prepare_manifest(&target);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "prepare must clear the old non-target RX pull-up");
+    CHECK(!g_gpio_pullup[21] && !test_pullup_registered(21),
+          "prepare must not enable a new target RX pull-up");
+    CHECK(g_gpio_pullup_en_calls == pullup_en_before,
+          "prepare must not call gpio_pullup_en");
+
+    bus_dma_uart_pullup_reconcile(&target);
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21),
+          "reconcile must fill and register the missing target RX pull-up");
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "reconcile must not resurrect the old RX");
+    int dis_before = g_gpio_pullup_dis_calls;
+    bus_dma_uart_pullup_reconcile(&target);
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21), "reconcile is idempotent");
+    CHECK(g_gpio_pullup_dis_calls == dis_before, "idempotent reconcile disables nothing");
+    bus_dma_uart_pullup_prepare_manifest(&target);
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21),
+          "prepare must keep an RX pin that remains in target");
+    CHECK(g_gpio_pullup_dis_calls == dis_before,
+          "prepare must not disable a pin that remains in target");
+}
+
+/* --- disabled channels are not part of the target RX set --- */
+static void test_uart_rx_pullup_disabled_channel_not_target(void)
+{
+    reset_all_state();
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "old apply");
+    bus_dma_deinit(&ctx);
+
+    config_manifest_t target;
+    manifest_reset(&target);
+    manifest_add_uart(&target, 16, 17, 115200, false);
+    bus_dma_uart_pullup_prepare_manifest(&target);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "disabled UART channel RX must not be in the target set");
+    CHECK(g_gpio_pullup_dis_calls > 0, "old pull-up must be released");
+
+    reset_all_state();
+    manifest_reset(&target);
+    manifest_add_uart(&target, 20, 21, 115200, false);
+    bus_dma_uart_pullup_reconcile(&target);
+    CHECK(!g_gpio_pullup[21] && !test_pullup_registered(21),
+          "reconcile must not enable RX for a disabled channel");
+}
+
+static void install_old_uart0_rx17(void)
+{
+    reset_all_state();
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "old UART0 RX17 apply");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17), "old RX17 pull-up");
+    bus_dma_deinit(&ctx);
+}
+
+/* --- old RX pin reassigned to every other owner type is cleared first --- */
+static void test_uart_rx_pullup_old_pin_reassigned(void)
+{
+    config_manifest_t m;
+
+    /* ADC (bus_config: [unit, channel, pin, atten, bitwidth]) */
+    install_old_uart0_rx17();
+    manifest_reset(&m);
+    m.channel_count = 1;
+    m.channels[0].enabled = true;
+    m.channels[0].bus_type = BUS_TYPE_ADC;
+    m.channels[0].bus_config[0] = 0;
+    m.channels[0].bus_config[1] = 0;
+    m.channels[0].bus_config[2] = 17;
+    m.channels[0].bus_config_len = 5;
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "old RX reassigned to ADC must be cleared by prepare");
+
+    /* SPI */
+    install_old_uart0_rx17();
+    manifest_reset(&m);
+    m.channel_count = 1;
+    m.channels[0].enabled = true;
+    m.channels[0].bus_type = BUS_TYPE_SPI;
+    make_spi_cfg(m.channels[0].bus_config, 5, 0, 1000000, 17, 19, 18);
+    m.channels[0].bus_config_len = 9;
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "old RX reassigned to SPI must be cleared by prepare");
+
+    /* I2C */
+    install_old_uart0_rx17();
+    manifest_reset(&m);
+    m.channel_count = 1;
+    m.channels[0].enabled = true;
+    m.channels[0].bus_type = BUS_TYPE_I2C;
+    make_i2c_cfg(m.channels[0].bus_config, 17, 22, 0x48, 100000);
+    m.channels[0].bus_config_len = 7;
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "old RX reassigned to I2C must be cleared by prepare");
+
+    /* New UART TX (RX becomes a different pin) */
+    install_old_uart0_rx17();
+    manifest_reset(&m);
+    manifest_add_uart(&m, 17, 21, 115200, true);
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "old RX reassigned to UART TX must be cleared by prepare");
+
+    /* GPIO */
+    install_old_uart0_rx17();
+    manifest_reset(&m);
+    m.gpio_config_count = 1;
+    m.gpio_configs[0].pin = 17;
+    m.gpio_configs[0].direction = 1;
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "old RX reassigned to GPIO must be cleared by prepare");
+
+    /* PWM */
+    install_old_uart0_rx17();
+    manifest_reset(&m);
+    m.pwm_config_count = 1;
+    m.pwm_configs[0].pin = 17;
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "old RX reassigned to PWM must be cleared by prepare");
+
+    /* BOOT/factory-reset protected pin: never cleared */
+    reset_all_state();
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 16, HW_RESERVED_BOOT, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), -1) == ESP_OK,
+          "apply with RX on the BOOT pin for the protection test");
+    CHECK(g_gpio_pullup[HW_RESERVED_BOOT] && test_pullup_registered(HW_RESERVED_BOOT),
+          "BOOT pin pull-up must be registered by apply");
+    bus_dma_deinit(&ctx);
+    int dis_before = g_gpio_pullup_dis_calls;
+    manifest_reset(&m);
+    manifest_add_uart(&m, 20, 21, 115200, true);
+    bus_dma_uart_pullup_prepare_manifest(&m);
+    CHECK(g_gpio_pullup[HW_RESERVED_BOOT] && test_pullup_registered(HW_RESERVED_BOOT),
+          "BOOT pin pull-up must not be cleared by prepare");
+    CHECK(g_gpio_pullup_dis_calls == dis_before,
+          "prepare must not call pullup_dis on the BOOT pin");
+    bus_dma_uart_pullup_reconcile(&m);
+    CHECK(g_gpio_pullup[HW_RESERVED_BOOT] && test_pullup_registered(HW_RESERVED_BOOT),
+          "BOOT pin pull-up must not be cleared by reconcile");
+    bus_dma_uart_pullup_reconcile(NULL);
+    CHECK(g_gpio_pullup[HW_RESERVED_BOOT] && test_pullup_registered(HW_RESERVED_BOOT),
+          "BOOT pin pull-up must survive empty-target reconcile");
+    CHECK(!g_gpio_pullup[21] && !test_pullup_registered(21),
+          "non-protected new RX is cleared by empty-target reconcile");
+}
+
+/* --- UART0(RX17) -> UART1(RX21): prune tearing down UART0 keeps RX21 --- */
+static void test_uart_rx_pullup_uart0_to_uart1_prune_keeps_new_rx(void)
+{
+    reset_all_state();
+    config_manifest_t m_new;
+    manifest_reset(&m_new);
+    manifest_add_uart(&m_new, 20, 21, 115200, true);
+
+    bus_dma_ctx_t old_ctx, new_ctx;
+    uint8_t cfg_old[6], cfg_new[6];
+    make_uart_cfg(cfg_old, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&old_ctx, BUS_TYPE_UART, false, cfg_old,
+                                 sizeof(cfg_old), 0) == ESP_OK,
+          "old UART0 RX17 apply");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17), "old RX17 pull-up");
+
+    bus_dma_uart_pullup_prepare_manifest(&m_new);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "prepare clears RX17 before the new owner");
+    bus_dma_deinit(&old_ctx);
+
+    make_uart_cfg(cfg_new, 20, 21, 115200);
+    CHECK(bus_dma_init_preferred(&new_ctx, BUS_TYPE_UART, false, cfg_new,
+                                 sizeof(cfg_new), 1) == ESP_OK,
+          "new UART1 RX21 apply");
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21), "new RX21 pull-up");
+    int dis_before = g_gpio_pullup_dis_calls;
+    CHECK(bus_dma_uart_teardown(UART_NUM_0) == ESP_OK, "prune tears down old UART0");
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21),
+          "prune teardown must not clear the new RX21 pull-up");
+    CHECK(g_gpio_pullup_dis_calls == dis_before,
+          "prune teardown must not touch the pull-up registry");
+    bus_dma_uart_pullup_reconcile(&m_new);
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21), "reconcile keeps new RX21");
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17), "old RX17 stays cleared");
+    bus_dma_deinit(&new_ctx);
+}
+
+/* --- rollback reconcile restores old RX and clears newly introduced RX --- */
+static void test_uart_rx_pullup_reconcile_rollback(void)
+{
+    reset_all_state();
+    config_manifest_t m_old, m_new;
+    manifest_reset(&m_old);
+    manifest_add_uart(&m_old, 16, 17, 115200, true);
+    manifest_reset(&m_new);
+    manifest_add_uart(&m_new, 20, 21, 115200, true);
+
+    bus_dma_ctx_t ctx_old;
+    uint8_t cfg_old[6], cfg_new[6];
+    make_uart_cfg(cfg_old, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx_old, BUS_TYPE_UART, false, cfg_old,
+                                 sizeof(cfg_old), 0) == ESP_OK,
+          "old apply");
+    bus_dma_uart_pullup_prepare_manifest(&m_new);
+    bus_dma_deinit(&ctx_old);
+
+    bus_dma_ctx_t ctx_new;
+    make_uart_cfg(cfg_new, 20, 21, 115200);
+    CHECK(bus_dma_init_preferred(&ctx_new, BUS_TYPE_UART, false, cfg_new,
+                                 sizeof(cfg_new), 1) == ESP_OK,
+          "new apply");
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21), "new RX21 enabled");
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17), "old RX17 cleared");
+    bus_dma_deinit(&ctx_new);
+
+    /* Rollback: apply_buses(old_manifest), then reconcile(old_manifest). */
+    bus_dma_ctx_t ctx_old2;
+    CHECK(bus_dma_init_preferred(&ctx_old2, BUS_TYPE_UART, false, cfg_old,
+                                 sizeof(cfg_old), 0) == ESP_OK,
+          "rollback apply of old manifest");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17),
+          "rollback apply restores RX17 pull-up");
+    CHECK(bus_dma_uart_teardown(UART_NUM_1) == ESP_OK, "rollback prune UART1");
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21),
+          "teardown before reconcile must not clear RX21");
+    g_gpio_pulldown[21] = true;  /* pulldown owned by whatever reclaims pin 21 */
+    bus_dma_uart_pullup_reconcile(&m_old);
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17),
+          "reconcile old keeps RX17 pull-up");
+    CHECK(!g_gpio_pullup[21] && !test_pullup_registered(21),
+          "reconcile old clears RX21 introduced by the new manifest");
+    CHECK(g_gpio_pulldown[21], "reconcile old must preserve RX21 pulldown");
+    bus_dma_deinit(&ctx_old2);
+}
+
+/* --- teardown never touches the registry; direct callers reconcile --- */
+static void test_uart_rx_pullup_teardown_does_not_touch_registry(void)
+{
+    reset_all_state();
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 16, 17, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 0) == ESP_OK,
+          "apply");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17), "RX17 pull-up enabled");
+    bus_dma_deinit(&ctx);
+    int dis_before = g_gpio_pullup_dis_calls;
+    CHECK(bus_dma_uart_teardown(UART_NUM_0) == ESP_OK, "teardown");
+    CHECK(g_gpio_pullup[17] && test_pullup_registered(17),
+          "teardown must not change the pull-up registry");
+    CHECK(g_gpio_pullup_dis_calls == dis_before,
+          "teardown must not call gpio_pullup_dis");
+    bus_dma_uart_pullup_reconcile(NULL);
+    CHECK(!g_gpio_pullup[17] && !test_pullup_registered(17),
+          "explicit reconcile after teardown clears the pull-up");
+    CHECK(g_gpio_pullup_dis_calls == dis_before + 1,
+          "reconcile calls gpio_pullup_dis once");
+}
+
+/* --- GPIO API failures only WARN and never block UART configuration --- */
+static void test_uart_rx_pullup_failures_warn_only(void)
+{
+    reset_all_state();
+    g_gpio_pullup_en_err = ESP_FAIL;
+    bus_dma_ctx_t ctx;
+    uint8_t cfg[6];
+    make_uart_cfg(cfg, 20, 21, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 1) == ESP_OK,
+          "pullup_en failure must not fail UART init");
+    CHECK(ctx.initialized && g_uart_installed[UART_NUM_1],
+          "UART driver must still be installed");
+    CHECK(g_warn_count > 0, "pullup_en failure must log a WARN");
+    CHECK(strstr(g_last_warn, "pin=21") != NULL, "WARN must include the pin");
+    CHECK(strstr(g_last_warn, "pullup_en") != NULL, "WARN must name the failing API");
+    CHECK(strstr(g_last_warn, "ESP_ERR") != NULL, "WARN must include the error");
+    CHECK(!g_gpio_pullup[21], "failed pullup_en leaves the pull-up off");
+    CHECK(!test_pullup_registered(21), "failed pullup_en must not be registered");
+    bus_dma_deinit(&ctx);
+
+    reset_all_state();
+    g_gpio_pulldown_dis_err = ESP_FAIL;
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 1) == ESP_OK,
+          "pulldown_dis failure must not fail UART init");
+    CHECK(g_warn_count > 0 && strstr(g_last_warn, "pin=21") != NULL &&
+          strstr(g_last_warn, "pulldown_dis") != NULL,
+          "pulldown_dis failure must log a WARN with pin and error");
+    CHECK(g_gpio_pullup[21] && test_pullup_registered(21),
+          "pull-up still enabled after pulldown_dis failure");
+    bus_dma_deinit(&ctx);
+
+    reset_all_state();
+    make_uart_cfg(cfg, 20, 21, 115200);
+    CHECK(bus_dma_init_preferred(&ctx, BUS_TYPE_UART, false, cfg, sizeof(cfg), 1) == ESP_OK,
+          "init for cleanup-failure test");
+    bus_dma_deinit(&ctx);
+    g_gpio_pullup_dis_err = ESP_FAIL;
+    g_warn_count = 0;
+    g_last_warn[0] = '\0';
+    bus_dma_uart_pullup_reconcile(NULL);
+    CHECK(g_warn_count > 0 && strstr(g_last_warn, "pin=21") != NULL &&
+          strstr(g_last_warn, "pullup_dis") != NULL,
+          "cleanup failure must log a WARN with pin and error");
+    CHECK(!test_pullup_registered(21),
+          "registry entry must be removed even if pullup_dis fails");
+    CHECK(g_gpio_pullup[21], "stub state unchanged after failed pullup_dis");
+
+    reset_all_state();
+    uart_rx_pullup_acquire(99);
+    CHECK(g_warn_count > 0 && strstr(g_last_warn, "pin=99") != NULL,
+          "invalid pin must log a WARN with the pin");
+    CHECK(!g_gpio_invalid_pin_called, "GPIO API must not be called for an invalid pin");
+    CHECK(g_gpio_op_count == 0, "no GPIO pull op for an invalid pin");
+}
+
+/* =====================================================================
  * Main
  * ===================================================================== */
 int main(void)
@@ -1356,6 +2001,18 @@ int main(void)
     test_spi_transact_rx_longer_than_tx();
     test_spi_transact_short_command_long_response();
     test_spi_transact_symmetric_and_tx_only();
+    test_uart_rx_pullup_enable_clears_pulldown();
+    test_uart_rx_pullup_cleanup_preserves_pulldown();
+    test_uart_rx_pullup_preinstall_and_hot_path();
+    test_uart_rx_pullup_preinstall_failure_no_side_effect();
+    test_uart_rx_pullup_acquire_paths();
+    test_uart_rx_pullup_prepare_and_reconcile();
+    test_uart_rx_pullup_disabled_channel_not_target();
+    test_uart_rx_pullup_old_pin_reassigned();
+    test_uart_rx_pullup_uart0_to_uart1_prune_keeps_new_rx();
+    test_uart_rx_pullup_reconcile_rollback();
+    test_uart_rx_pullup_teardown_does_not_touch_registry();
+    test_uart_rx_pullup_failures_warn_only();
 
     if (g_failures > 0) {
         fprintf(stderr, "\nbus_dma_tests: %d FAILURES\n", g_failures);

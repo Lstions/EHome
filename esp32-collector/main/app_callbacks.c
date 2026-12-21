@@ -135,13 +135,18 @@ static esp_err_t tx_apply_dma(void *opaque, const config_manifest_t *manifest)
 static esp_err_t tx_apply_peripherals(void *opaque, const config_manifest_t *manifest)
 {
     (void)opaque;
+    /* Release UART RX pull-ups on pins that the new manifest does not use as
+     * UART RX before the new owner configures its own pull state. */
+    bus_dma_uart_pullup_prepare_manifest(manifest);
     return handler_periph_apply_configs_locked(manifest);
 }
 
 static esp_err_t tx_apply_buses(void *opaque, const config_manifest_t *manifest)
 {
     manifest_tx_ctx_t *tx = opaque;
-    return bus_manager_apply_manifest(&tx->app->bus_runtime, manifest);
+    esp_err_t err = bus_manager_apply_manifest(&tx->app->bus_runtime, manifest);
+    if (err == ESP_OK) bus_dma_uart_pullup_reconcile(manifest);
+    return err;
 }
 
 static esp_err_t tx_apply_scheduler(void *opaque, const config_manifest_t *manifest)
@@ -290,6 +295,16 @@ static esp_err_t tx_restore_log_stream(void *opaque)
     return log_stream_apply_state(tx->old_log_active, tx->old_log_level);
 }
 
+/* Rollback target for UART RX pull-ups: old manifest when one was applied,
+ * explicit empty target (NULL) otherwise. Runs after apply_buses() even if
+ * that rebuild failed or was skipped, because prepare_manifest() already
+ * cleared stale pull-ups. */
+static void tx_reconcile_uart_pullups(void *opaque, const config_manifest_t *manifest)
+{
+    (void)opaque;
+    bus_dma_uart_pullup_reconcile(manifest);
+}
+
 static esp_err_t tx_safe_state(void *opaque)
 {
     manifest_tx_ctx_t *tx = opaque;
@@ -300,6 +315,9 @@ static esp_err_t tx_safe_state(void *opaque)
     esp_err_t dma_err = tx->app->dma_pool
         ? dma_pool_reset_runtime(tx->app->dma_pool) : ESP_OK;
     esp_err_t periph_err = handler_periph_apply_configs_locked(&empty_manifest);
+    /* Explicit empty target: do not consult the (uncommitted) active
+     * manifest; clear any pull-up left behind by the failed transaction. */
+    bus_dma_uart_pullup_reconcile(NULL);
     /* Log streaming must not gate the safe state. A cooperative stop that has
      * not finished yet is not a reason to keep the runtime unrecovered, and
      * failing here is what escalated a log toggle into a fail-hard restart. */
@@ -325,6 +343,7 @@ static const config_apply_ops_t s_manifest_tx_ops = {
     .restore_peripherals = tx_restore_peripherals,
     .restore_log_stream = tx_restore_log_stream,
     .enter_safe_state = tx_safe_state,
+    .reconcile_uart_pullups = tx_reconcile_uart_pullups,
     /* WS-E memory needs: the contiguous allocation each step is expected to
      * make.  apply_buses keeps only SPI (~1.35 KB) and I2C (~1.42 KB) driver
      * rebuilds because the preinstall step installs UARTs beforehand, so 4 KiB

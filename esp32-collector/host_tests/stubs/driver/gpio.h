@@ -26,5 +26,14 @@ esp_err_t gpio_config(const gpio_config_t *config);
 esp_err_t gpio_set_level(int pin, int level);
 int gpio_get_level(int pin);
 esp_err_t gpio_reset_pin(int pin);
+esp_err_t gpio_pullup_en(int pin);
+esp_err_t gpio_pullup_dis(int pin);
+esp_err_t gpio_pulldown_dis(int pin);
+
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+#define GPIO_IS_VALID_GPIO(pin) ((pin) >= 0 && (pin) <= 48)
+#else
+#define GPIO_IS_VALID_GPIO(pin) ((pin) >= 0 && (pin) <= 30)
+#endif
 
 #endif

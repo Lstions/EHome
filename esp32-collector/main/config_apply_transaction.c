@@ -51,6 +51,7 @@ static bool valid_ops(const config_apply_ops_t *ops)
            ops->apply_log_stream && ops->commit_manifest &&
            ops->stop_scheduler && ops->cleanup_buses && ops->restore_dma &&
            ops->restore_peripherals && ops->restore_log_stream &&
+           ops->reconcile_uart_pullups &&
            ops->enter_safe_state;
 }
 
@@ -142,9 +143,14 @@ static config_apply_result_t rollback(const config_apply_ops_t *ops, void *ctx,
         } else if (ops->apply_buses(ctx, old_manifest) != ESP_OK) {
             rollback_err = ESP_FAIL;
         }
-        if (rollback_err == ESP_OK) {
-            if (ops->apply_scheduler(ctx, old_manifest) != ESP_OK) rollback_err = ESP_FAIL;
-        }
+    }
+    /* Always reconcile pull-ups after the bus rebuild attempt: apply_buses
+     * only reconciles on success, and prepare_manifest() may already have
+     * cleared stale pins. Pass NULL when there is no old manifest so the
+     * rollback leaves no pull-up behind for a config that never committed. */
+    ops->reconcile_uart_pullups(ctx, old_manifest);
+    if (old_manifest && rollback_err == ESP_OK) {
+        if (ops->apply_scheduler(ctx, old_manifest) != ESP_OK) rollback_err = ESP_FAIL;
     }
     if (ops->restore_log_stream(ctx) != ESP_OK) rollback_err = ESP_FAIL;
 

@@ -25,6 +25,16 @@
 #include "driver/uart.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
+/* config_mgr.h defines config_manifest_t for the RX pull-up transaction API.
+ * Host test targets carry the component include path; the one target without
+ * it pre-includes the header before this one. */
+#if defined(__has_include)
+#  if __has_include("config_mgr.h")
+#    include "config_mgr.h"
+#  endif
+#else
+#include "config_mgr.h"
+#endif
 #ifdef ESP_PLATFORM
 #include "esp_adc/adc_oneshot.h"
 #else
@@ -213,8 +223,48 @@ esp_err_t bus_dma_uart_preinstall(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud,
  * @param port  controller previously installed by bus_dma_init*()/preinstall
  * @return ESP_OK (also when already torn down); ESP_ERR_INVALID_STATE when the
  *         port is still leased and must not be removed.
+ * @note Does not touch the UART RX pull-up registry; direct callers must
+ *       reconcile afterwards with the target manifest (or NULL).
  */
 esp_err_t bus_dma_uart_teardown(uart_port_t port);
+
+/* ==================================================================
+ *  UART RX pull-up ownership
+ *
+ *  UART RX internal pull-up state is tracked per pin independently of
+ *  uart_port_entry_t lifetime so a pin left behind by a removed or remapped
+ *  channel can still be cleaned up.  The registry is protected by the
+ *  configuration transaction lock: all callers run serialized under it.
+ *
+ *  prepare_manifest() runs before peripheral apply: it clears pull-ups on
+ *  registered pins that are no longer UART RX in the new manifest, so a pin
+ *  reassigned to another owner is released before that owner is configured.
+ *  reconcile() runs after a successful apply, after rollback with the old
+ *  manifest, and in safe state with an explicit empty target.  Neither
+ *  function reads the active manifest from config_mgr.
+ *
+ *  The BOOT/factory-reset pin (HW_RESERVED_BOOT) is never cleared.  Pull-up
+ *  failures are logged as WARN and never fail UART configuration.
+ * ================================================================== */
+
+/**
+ * @brief Clear stale UART RX pull-ups before applying peripherals.
+ *
+ * Target RX pins are computed from enabled UART channels only.  Registered
+ * pins outside that set are disabled with pullup_dis only (a pulldown set by
+ * another owner is preserved) and removed from the registry.  Does not enable
+ * pull-ups for new RX pins; the apply paths and reconcile() do that.
+ */
+void bus_dma_uart_pullup_prepare_manifest(const config_manifest_t *new_manifest);
+
+/**
+ * @brief Make UART RX pull-ups match target_manifest after apply/rollback.
+ *
+ * Enables and registers missing RX pins of enabled UART channels and clears
+ * registered pins outside the target set (except the BOOT pin).  Pass NULL
+ * for an explicit empty target (safe state or direct teardown).
+ */
+void bus_dma_uart_pullup_reconcile(const config_manifest_t *target_manifest);
 
 /**
  * Initialize a bus while honoring a controller selected by the manifest

@@ -36,6 +36,12 @@ typedef struct {
     esp_err_t (*restore_dma)(void *ctx);
     esp_err_t (*restore_peripherals)(void *ctx);
     esp_err_t (*restore_log_stream)(void *ctx);
+    /* Rollback-only: reconcile UART RX pull-ups to the old manifest (NULL
+     * means an explicit empty target: no old manifest). Runs after
+     * apply_buses(old_manifest) and before apply_scheduler(old_manifest),
+     * even when apply_buses failed or was skipped by the memory gate, because
+     * apply_peripherals already ran prepare_manifest() and cleared old pins. */
+    void (*reconcile_uart_pullups)(void *ctx, const config_manifest_t *manifest);
     esp_err_t (*enter_safe_state)(void *ctx);
     /* ---- WS-E runtime memory gate (optional; 0 = module default) ----
      *
