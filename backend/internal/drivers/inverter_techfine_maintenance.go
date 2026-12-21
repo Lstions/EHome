@@ -49,19 +49,19 @@ func techfineMaintenancePlan(actionID string) (CompiledControlPlan, bool, error)
 	switch actionID {
 	case "power_on":
 		return CompiledControlPlan{AtMostOnce: true, Steps: []CompiledControlPlanStep{
-			{ID: "write_on", Kind: "write", TXData: []byte("SON\r"), ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 500},
-			{ID: "readback_status", Kind: "readback", TXData: []byte("HSTS\r"), ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 100},
+			{ID: "write_on", Kind: "write", TXData: []byte("SON\r"), ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 500},
+			{ID: "readback_status", Kind: "readback", TXData: []byte("HSTS\r"), ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 100},
 		}}, true, nil
 	case "clear_energy":
 		return CompiledControlPlan{AtMostOnce: true, Steps: []CompiledControlPlanStep{
-			{ID: "clear_energy", Kind: "write", TXData: techfineSettingFrame("^S???CLE"), ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 300},
-			{ID: "readback_energy", Kind: "readback", TXData: []byte("HGEN\r"), ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 100},
+			{ID: "clear_energy", Kind: "write", TXData: techfineSettingFrame("^S???CLE"), ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 300},
+			{ID: "readback_energy", Kind: "readback", TXData: []byte("HGEN\r"), ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 100},
 		}}, true, nil
 	case "sync_clock":
 		payload := "^S???DAT" + time.Now().Format("060102150405")
 		return CompiledControlPlan{AtMostOnce: true, Steps: []CompiledControlPlanStep{
-			{ID: "write_clock", Kind: "write", TXData: techfineSettingFrame(payload), ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 200},
-			{ID: "readback_energy", Kind: "readback", TXData: []byte("HGEN\r"), ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 100},
+			{ID: "write_clock", Kind: "write", TXData: techfineSettingFrame(payload), ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 200},
+			{ID: "readback_energy", Kind: "readback", TXData: []byte("HGEN\r"), ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 100},
 		}}, true, nil
 	default:
 		return CompiledControlPlan{}, false, nil

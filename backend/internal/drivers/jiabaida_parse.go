@@ -489,12 +489,16 @@ func (d *JiabaidaBMSDriver) parse0xF6(data []byte) ([]SensorData, error) {
 // ============================================================================
 
 func (d *JiabaidaBMSDriver) parse0xA2(data []byte) ([]SensorData, error) {
-	if len(data) < 2 {
+	if len(data) < 1 {
 		return nil, &ParseError{Code: ErrDataTooShort, Detail: "0xA2: empty"}
 	}
 	snLen := int(data[0])
 	if 1+snLen > len(data) {
-		snLen = len(data) - 1
+		return nil, &ParseError{Code: ErrDataTooShort, Detail: fmt.Sprintf("0xA2: sn length %d exceeds payload %d bytes (data=% X)", snLen, len(data), data)}
+	}
+	if snLen == 0 {
+		// 未写入 SN 的设备只回长度字节 0，这是读成功且 SN 为空，不是坏帧。
+		return []SensorData{}, nil
 	}
 	return []SensorData{{Name: "serial_number", Value: 0, Unit: "", StringValue: string(data[1 : 1+snLen])}}, nil
 }

@@ -160,6 +160,15 @@ func TestBoundedSequenceDispatchCompilesPlanAndPopulatesEnvelope(t *testing.T) {
 	}
 }
 
+func TestBoundedEnvelopeReadSizeKeepsLegacyFence(t *testing.T) {
+	if got := boundedEnvelopeReadSize(0); got == 0 {
+		t.Fatal("zero first-step read_size must still set a non-zero top-level fence signal")
+	}
+	if got := boundedEnvelopeReadSize(7); got != 7 {
+		t.Fatalf("non-zero first-step read_size = %d, want 7", got)
+	}
+}
+
 func TestBoundedSequenceDispatchRejectsZeroMaxBatchSteps(t *testing.T) {
 	db := testutil.OpenTestDB(t)
 	now := time.Date(2026, 7, 19, 2, 0, 0, 0, time.UTC)

@@ -128,7 +128,7 @@ const DEFS = {
   grid_range:{group:"output",label:"市电输入范围",desc:"市电输入允许的电压与频率窗口。",type:"enum",options:[{value:"APL",label:"APL 宽范围"},{value:"UPS",label:"UPS 窄范围"}],risk:"medium"},
   battery_type:{group:"battery",label:"电池类型",desc:"AGM 与 FLD 使用设备固定的充电电压；只有「自定义」可修改恒压、浮充与低电锁机电压。",type:"cards",options:[{value:"AGM",label:"AGM 铅酸",sub:"恒压 14.1 V / 浮充 13.5 V（每节）"},{value:"FLD",label:"FLD 注水",sub:"恒压 14.6 V / 浮充 13.5 V（每节）"},{value:"USER",label:"自定义",sub:"允许设置充电电压与锁机电压"}],risk:"medium",riskText:"切换电池类型会改变充电策略"},
   max_charge_current:{group:"battery",label:"最大充电电流",desc:"电池允许的最大总充电电流。",type:"int",unit:"A",min:10,max:80,step:1,precision:0,risk:"medium"},
-  grid_charge_current:{group:"battery",label:"市电充电电流",desc:"从市电给电池充电时允许的最大电流。",type:"int",unit:"A",min:10,max:60,step:1,precision:0,risk:"medium"},
+  grid_charge_current:{group:"battery",label:"市电充电电流",desc:"从市电给电池充电时允许的最大电流。",type:"int",unit:"A",min:2,max:60,step:1,precision:0,risk:"medium"},
   charge_voltage:{group:"battery",label:"恒压充电电压",desc:"电池充电进入恒压阶段的电压设定点，必须高于浮充充电电压。",type:"num",unit:"V",min:48,max:62,step:0.1,precision:1,risk:"medium"},
   float_voltage:{group:"battery",label:"浮充充电电压",desc:"电池充满后的浮充维持电压，必须低于恒压充电电压。",type:"num",unit:"V",min:48,max:62,step:0.1,precision:1,risk:"medium"},
   low_voltage:{group:"battery",label:"低电锁机电压",desc:"电池模式下电池电压降至该值时逆变器关机。",type:"num",unit:"V",min:42,max:50,step:0.1,precision:1,risk:"medium"},

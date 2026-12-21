@@ -57,7 +57,7 @@ export const SETTING_GROUP_DESCRIPTIONS: Record<string, string> = {
   maintenance: '会改变设备当前运行状态的操作；执行前需要确认，并会记录到操作历史。',
   protection: '写入时整块提交并通过回读校验；读取需要短暂进入工厂模式。',
   system: '整块写入系统参数并通过回读校验；读取需要短暂进入工厂模式。',
-  identity: '内阻表、自定义属性与 SN 按块读取并写入回读。',
+  identity: '内阻表与 SN 按块读取并写入回读。',
 }
 
 export const SETTING_GROUP_BANNERS: Record<string, string> = {

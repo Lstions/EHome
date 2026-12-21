@@ -13,6 +13,144 @@ func TestCRC16XMODEMKnownVector(t *testing.T) {
 	}
 }
 
+// 真机 2026-12-16 抓包：逆变器固件 0030.02 的 HEEP1 应答是 21 个字段，配置项被打包进
+// 两个多位配置串（与 ESun SMT-III 同平台协议一致）。解析结果必须覆盖旧格式全部 22 个传感器。
+func TestTechfineHEEP1Packed21FieldFirmware(t *testing.T) {
+	frame := []byte("(1 060 002 1021111 220 002 1 0 1 0 0 010 020 095 050 058.4 058.0 044.0 010 0 0 \r")
+	fields, err := techfineSplitFields(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 21 {
+		t.Fatalf("fixture has %d fields, want 21", len(fields))
+	}
+	sensors, err := (&TechfineInverterDriver{}).parseHEEP1(fields)
+	if err != nil {
+		t.Fatalf("parseHEEP1 packed: %v", err)
+	}
+	if len(sensors) != 22 {
+		t.Fatalf("got %d sensors, want 22", len(sensors))
+	}
+	byName := map[string]SensorData{}
+	for _, s := range sensors {
+		byName[s.Name] = s
+	}
+	checks := []struct {
+		name string
+		val  float64
+		str  string
+	}{
+		{"eeprom_work_mode", 1, "SUB"},
+		{"eeprom_max_charge_current", 60, ""},
+		{"eeprom_grid_charge_current", 2, ""},
+		{"eeprom_grid_input_range", 1, "UPS"},
+		{"eeprom_output_mode", 0, "SIG"},
+		{"eeprom_battery_type", 2, "USER"},
+		{"eeprom_overload_restart", 1, ""},
+		{"eeprom_overtemp_restart", 1, ""},
+		{"eeprom_output_voltage", 220, ""},
+		{"eeprom_output_frequency", 50, ""},
+		{"eeprom_charge_priority", 2, "SNU"},
+		{"eeprom_buzzer", 1, ""},
+		{"eeprom_lcd_backlight", 0, ""},
+		{"eeprom_overload_bypass", 1, ""},
+		{"eeprom_bms_control", 0, ""},
+		{"eeprom_bms_low_soc", 10, ""},
+		{"eeprom_bms_mains_return_soc", 20, ""},
+		{"eeprom_bms_battery_return_soc", 95, ""},
+		{"eeprom_bms_auto_on_soc", 50, ""},
+		{"eeprom_charge_voltage", 58.4, ""},
+		{"eeprom_float_voltage", 58.0, ""},
+		{"eeprom_low_voltage", 44.0, ""},
+	}
+	for _, c := range checks {
+		s, ok := byName[c.name]
+		if !ok {
+			t.Fatalf("missing sensor %q", c.name)
+		}
+		if s.Value != c.val || s.StringValue != c.str {
+			t.Errorf("%s = {value:%v str:%q}, want {%v %q}", c.name, s.Value, s.StringValue, c.val, c.str)
+		}
+	}
+}
+
+// 输出模式在 packed 格式里是 fields[9]，不是 fields[3] 的第 2 位（那是并网协议）。
+// 用只改 fields[9] 的合成帧锁定该槽位，避免两种格式再被映射回错位。
+func TestTechfineHEEP1PackedOutputModeUsesToken9(t *testing.T) {
+	frame := []byte("(01 060 002 1021111 220 002 1 0 1 4 0 010 020 095 050 058.4 058.0 044.0 010 0 0 \r")
+	fields, err := techfineSplitFields(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sensors, err := (&TechfineInverterDriver{}).parseHEEP1(fields)
+	if err != nil {
+		t.Fatalf("parseHEEP1 packed: %v", err)
+	}
+	for _, s := range sensors {
+		if s.Name == "eeprom_output_mode" {
+			if s.Value != 4 || s.StringValue != "3P3" {
+				t.Fatalf("output_mode = {%v %q}, want {4 3P3} from fields[9]", s.Value, s.StringValue)
+			}
+			return
+		}
+	}
+	t.Fatal("missing eeprom_output_mode")
+}
+
+// 写帧的 CRC 是 2 个原始字节（高字节在前），不是 4 位十六进制 ASCII。
+func TestTechfineSettingFrameUsesBinaryCRC(t *testing.T) {
+	payload := "PEx"
+	frame := techfineSettingFrame(payload)
+	if len(frame) != len(payload)+3 {
+		t.Fatalf("frame len=%d, want %d: %q", len(frame), len(payload)+3, frame)
+	}
+	if string(frame[:len(payload)]) != payload || frame[len(frame)-1] != '\r' {
+		t.Fatalf("frame=%q, want payload %q + 2-byte CRC + CR", frame, payload)
+	}
+	crc := crc16XMODEM([]byte(payload))
+	if frame[len(payload)] != byte(crc>>8) || frame[len(payload)+1] != byte(crc) {
+		t.Fatalf("CRC bytes=% X, want %04X big-endian", frame[len(payload):len(payload)+2], crc)
+	}
+}
+
+// 有界计划的每一步都必须是变长 ASCII 应答：节点批处理把 read_size 当期望长度
+// （收到 >=read_size 才结束），ACK 约 7 B、HEEP1 约 80 B，声明 256 会让写帧即使
+// 已被设备执行也报 0x1400 超时。ReadSize 必须为 0（行空闲定帧）。
+func TestTechfineBoundedPlansUseLineIdleFraming(t *testing.T) {
+	d := &TechfineInverterDriver{}
+	ids := []string{"set_work_mode", "set_output_voltage", "set_switch_backlight"}
+	params := map[string]string{
+		"set_work_mode":        `{"mode":"SUB"}`,
+		"set_output_voltage":   `{"voltage":"220"}`,
+		"set_switch_backlight": `{"enabled":true}`,
+	}
+	for _, id := range ids {
+		plan, err := d.CompileControlActionPlan(id, json.RawMessage(params[id]))
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if len(plan.Steps) < 2 {
+			t.Fatalf("%s: plan has %d steps, want >=2", id, len(plan.Steps))
+		}
+		for i, step := range plan.Steps {
+			if step.ReadSize != 0 {
+				t.Errorf("%s step %d (%s): ReadSize=%d, want 0 (line-idle framing)", id, i, step.ID, step.ReadSize)
+			}
+		}
+	}
+	for _, id := range []string{"power_on", "clear_energy", "sync_clock"} {
+		plan, handled, err := techfineMaintenancePlan(id)
+		if err != nil || !handled {
+			t.Fatalf("%s: handled=%v err=%v", id, handled, err)
+		}
+		for i, step := range plan.Steps {
+			if step.ReadSize != 0 {
+				t.Errorf("%s step %d (%s): ReadSize=%d, want 0 (line-idle framing)", id, i, step.ID, step.ReadSize)
+			}
+		}
+	}
+}
+
 func TestTechfineHEEP1FullParse(t *testing.T) {
 	frame := []byte("(1 060 020 0 2 0 1 230 1 2 1 1 1 0 1 010 020 030 040 56.4 54.0 44.0 O\r")
 	fields, err := techfineSplitFields(frame)

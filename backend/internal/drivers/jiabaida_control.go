@@ -129,13 +129,10 @@ func (d *JiabaidaBMSDriver) ControlActions() []ControlAction {
 				{Name: "custom_1", Type: "integer", Required: true, Minimum: floatPtr(0), Maximum: floatPtr(65535)},
 				{Name: "custom_2", Type: "integer", Required: true, Minimum: floatPtr(0), Maximum: floatPtr(65535)},
 				{Name: "custom_3", Type: "integer", Required: true, Minimum: floatPtr(0), Maximum: floatPtr(65535)},
-			},
-			Setting: &SettingSpec{Group: "identity", ReadAction: "read_custom_attributes", Fields: []SettingField{
-				{Param: "custom_1", Label: "自定义属性 1", ReadbackSensor: "custom_attr_1"},
-				{Param: "custom_2", Label: "自定义属性 2", ReadbackSensor: "custom_attr_2"},
-				{Param: "custom_3", Label: "自定义属性 3", ReadbackSensor: "custom_attr_3"},
-			}}},
+			}},
 		ControlAction{ID: "read_custom_attributes", Version: 1, Name: "读取自定义属性",
+			// 现网 BMS 固件不响应 F0 读（工厂模式下同样超时），自定义属性不挂进参数设置页，
+			// 避免整页读取始终带一条失败；读写动作仍留在动作目录，供支持 F0 的新固件使用。
 			Description: "F0 读 3 个 uint16 自定义字段",
 			Semantics:   "read", Risk: "low", Enabled: true,
 			TXData: []byte{0xDD, 0xA5, 0xF0, 0x00, 0xFF, 0x10, 0x77}, ReadSize: 256, RXTimeoutMS: 1000},

@@ -198,7 +198,7 @@ func (t *ChannelCmdV2Transport) dispatch(ctx context.Context, db *gorm.DB, execu
 		// top-level fields.
 		first := plan.Steps[0].SingleStep
 		envelope.TXData = append([]byte(nil), first.TXData...)
-		envelope.ReadSize = first.ReadSize
+		envelope.ReadSize = boundedEnvelopeReadSize(first.ReadSize)
 		envelope.RXTimeoutMS = first.RXTimeoutMS
 		envelope.PostTXDelayMS = first.PostTXDelayMS
 		// Bind the wire digest to the actual first plan step so it includes
@@ -233,6 +233,19 @@ func (t *ChannelCmdV2Transport) dispatch(ctx context.Context, db *gorm.DB, execu
 		return DispatchResult{}, fmt.Errorf("publish ChannelCmdV2: %w", err)
 	}
 	return DispatchResult{BootID: bootID, PublishedAt: t.now(), WireDigest: wireDigest}, nil
+}
+
+// boundedEnvelopeReadSize 给有界计划填顶层 read_size。
+//
+// 旧节点固件（如 2.8.0）只按顶层 read_size>0 判断发命令前要不要等上一条 UART
+// 响应收完；执行 plan 时用的是每一步自己的 read_size，顶层值只影响这个栅栏。
+// 批处理首步通常是 write ACK（read_size=0），顶层若保持 0，批处理会与 1Hz 轮询
+// 响应抢串口，最终 raw 超过 128B 被节点整条丢弃（1005）。
+func boundedEnvelopeReadSize(first uint32) uint32 {
+	if first == 0 {
+		return 1
+	}
+	return first
 }
 
 // channelCmdV2WireDigest binds the response identity to the final physical

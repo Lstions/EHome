@@ -2024,6 +2024,24 @@ func TestParse0x05_Empty(t *testing.T) {
 	}
 }
 
+func TestParse0xA2EmptyAndTruncated(t *testing.T) {
+	d := &JiabaidaBMSDriver{}
+	data, err := d.parse0xA2([]byte{0x00})
+	if err != nil || len(data) != 0 {
+		t.Fatalf("empty SN payload = %+v, err = %v; want success with no SN field", data, err)
+	}
+	if _, err := d.parse0xA2(nil); err == nil {
+		t.Fatal("zero-byte A2 payload must stay an error")
+	}
+	if _, err := d.parse0xA2([]byte{0x0A, 0x31, 0x32}); err == nil {
+		t.Fatal("A2 SN length longer than payload must be rejected, not silently truncated")
+	}
+	data, err = d.parse0xA2(append([]byte{12}, []byte("BMS-2026-001")...))
+	if err != nil || len(data) != 1 || data[0].StringValue != "BMS-2026-001" {
+		t.Fatalf("valid SN parse = %+v, err = %v", data, err)
+	}
+}
+
 // ============================================================================
 // Regression: variable-length response framing (2026-10-02 real-device fix)
 // ============================================================================

@@ -157,10 +157,10 @@ var techfineSettings = []techfineSetting{
 	{
 		ActionID: "set_grid_charge_current", Name: "设置市电充电电流", Description: "从市电给电池充电时允许的最大电流",
 		Group: "battery", Risk: "high", RiskReason: "会改变市电充电电流上限", MaxSteps: 2,
-		Params: []ControlParameter{{Name: "current", Type: "integer", Required: true, Minimum: floatPtr(10), Maximum: floatPtr(60)}},
-		Fields: []SettingField{tfNumberField("current", "市电充电电流", "eeprom_grid_charge_current", "A", 0, "范围 10–60 A")},
+		Params: []ControlParameter{{Name: "current", Type: "integer", Required: true, Minimum: floatPtr(2), Maximum: floatPtr(60)}},
+		Fields: []SettingField{tfNumberField("current", "市电充电电流", "eeprom_grid_charge_current", "A", 0, "范围 2–60 A")},
 		Encode: func(vals map[string]json.RawMessage) ([]string, error) {
-			current, err := tfParamInt(vals, "current", 10, 60)
+			current, err := tfParamInt(vals, "current", 2, 60)
 			if err != nil {
 				return nil, err
 			}
@@ -284,12 +284,12 @@ func (d *TechfineInverterDriver) CompileControlActionPlan(actionID string, param
 	for i, payload := range payloads {
 		steps = append(steps, CompiledControlPlanStep{
 			ID: fmt.Sprintf("write_%d", i+1), Kind: "write", TXData: techfineSettingFrame(payload),
-			ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 100,
+			ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 100,
 		})
 	}
 	steps = append(steps, CompiledControlPlanStep{
 		ID: "readback_eeprom", Kind: "readback", TXData: []byte("HEEP1\r"),
-		ReadSize: 256, RXTimeoutMS: 1000, PostTXDelayMS: 100,
+		ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 100,
 	})
 	return CompiledControlPlan{Steps: steps, AtMostOnce: true}, nil
 }
