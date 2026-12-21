@@ -23,6 +23,8 @@
 size_t heap_caps_get_free_size(unsigned caps);
 size_t heap_caps_get_largest_free_block(unsigned caps);
 size_t heap_caps_get_minimum_free_size(unsigned caps);
+/* ble_ota.c 用内部 RAM 分配 8 KB 环形队列；实现由各测试文件提供。 */
+void *heap_caps_malloc(size_t size, unsigned caps);
 
 /* 这里**故意不声明** esp_get_free_heap_size / esp_get_minimum_free_heap_size。
  *

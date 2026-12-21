@@ -31,6 +31,7 @@
 #include "cert_store.h"
 #include "link_cfg.h"
 #include "ble_mgr.h"
+#include "ble_ota.h"
 #include "handler_cert.h"
 #include "transport.h"
 #include "bus_dma.h"
@@ -1581,6 +1582,96 @@ static esp_err_t ble_ops_factory_reset(void *ctx)
     return ESP_OK;
 }
 
+/* BLE OTA（0x40~0x43）适配：ble_proto 只依赖 ops 类型，不直接依赖 ble_ota。 */
+static esp_err_t ble_ops_ota_begin(void *ctx, uint64_t total_size,
+                                   const uint8_t sha256[32], const char *version,
+                                   ble_ota_begin_info_t *out)
+{
+    (void)ctx;
+    ble_ota_begin_result_t r;
+    memset(&r, 0, sizeof r);
+    esp_err_t err = ble_ota_begin(total_size, sha256, version, &r);
+    if (err == ESP_OK && out != NULL) {
+        out->chunk_max = r.chunk_max;
+        out->window_bytes = r.window_bytes;
+        out->max_image_size = r.max_image_size;
+        out->partition_size = r.partition_size;
+    }
+    return err;
+}
+
+static esp_err_t ble_ops_ota_status(void *ctx, ble_ota_status_info_t *out)
+{
+    (void)ctx;
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    ble_ota_status_t st;
+    memset(&st, 0, sizeof st);
+    ble_ota_status(&st);
+    out->state = st.state;
+    out->bytes_received = st.bytes_received;
+    out->bytes_written = st.bytes_written;
+    out->total_size = st.total_size;
+    out->last_error = st.last_error;
+    return ESP_OK;
+}
+
+static esp_err_t ble_ops_ota_end(void *ctx, const uint8_t *sha256_opt,
+                                 ble_ota_end_info_t *out)
+{
+    (void)ctx;
+    esp_err_t err = ble_ota_finish_checked(sha256_opt);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (out != NULL) {
+        ble_ota_status_t st;
+        memset(&st, 0, sizeof st);
+        ble_ota_status(&st);
+        memset(out, 0, sizeof *out);
+        out->bytes = st.total_size;
+        out->verified = 1;
+        const char *v = ble_ota_version();
+        if (v != NULL) {
+            strlcpy(out->version, v, sizeof out->version);
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_err_t ble_ops_ota_abort(void *ctx, bool *aborted)
+{
+    (void)ctx;
+    ble_ota_abort();
+    ble_ota_status_t st;
+    memset(&st, 0, sizeof st);
+    ble_ota_status(&st);
+    if (aborted != NULL) {
+        *aborted = (st.state == BLE_OTA_STATE_ABORTED);
+    }
+    return ESP_OK;
+}
+
+static bool ble_ops_ota_active(void *ctx)
+{
+    (void)ctx;
+    return ble_ota_active();
+}
+
+/* ble_mgr 的 BULK(0x0005) 写回调：只做非阻塞入队（鉴权/当前连接由 ble_mgr 门控）。 */
+static void ble_bulk_write_bridge(void *ctx, const uint8_t *data, size_t len)
+{
+    (void)ctx;
+    (void)ble_ota_push(data, len);
+}
+
+/* 连接建立/断开/复位回调：中止当前 BLE OTA（非阻塞，由写入任务异步清句柄）。 */
+static void ble_link_state_bridge(void *ctx, bool connected)
+{
+    (void)ctx;
+    (void)connected;
+    ble_ota_abort();
+}
+
 static const ble_proto_ops_t s_ble_ops = {
     .ctx = NULL,
     .wifi_scan = ble_ops_wifi_scan,
@@ -1593,6 +1684,11 @@ static const ble_proto_ops_t s_ble_ops = {
     .cert_write = ble_ops_cert_write,
     .cert_commit = ble_ops_cert_commit,
     .cert_status = ble_ops_cert_status,
+    .ota_begin = ble_ops_ota_begin,
+    .ota_status = ble_ops_ota_status,
+    .ota_end = ble_ops_ota_end,
+    .ota_abort = ble_ops_ota_abort,
+    .ota_active = ble_ops_ota_active,
     .reboot = ble_ops_reboot,
     .factory_reset = ble_ops_factory_reset,
 };
@@ -1671,12 +1767,23 @@ static void ble_local_init(void)
     cfg.ops = s_ble_ops;
     cfg.key_provider = ble_auth_key_provider;
     cfg.key_provider_ctx = NULL;
+    cfg.bulk_write = ble_bulk_write_bridge;
+    cfg.bulk_write_ctx = NULL;
+    cfg.link_state_changed = ble_link_state_bridge;
+    cfg.link_state_ctx = NULL;
 
     esp_err_t err = ble_mgr_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "BLE local management init failed: %s (disabled/unsupported; device continues)",
                  esp_err_to_name(err));
         return;
+    }
+    /* BLE OTA 会话层：分配内部 RAM 8 KB 环形队列 + 4 KB 写入任务栈并创建
+     * 写入任务。失败非致命：BLE 本地管理继续可用，OTA 命令返回 busy/错误。 */
+    esp_err_t ota_err = ble_ota_init();
+    if (ota_err != ESP_OK) {
+        ESP_LOGW(TAG, "BLE OTA init failed: %s (local firmware upgrade unavailable)",
+                 esp_err_to_name(ota_err));
     }
     err = ble_mgr_start();
     if (err != ESP_OK) {

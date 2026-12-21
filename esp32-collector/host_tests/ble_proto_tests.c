@@ -93,12 +93,15 @@ typedef struct {
     int link_get_calls, link_set_calls;
     int cert_begin_calls, cert_write_calls, cert_commit_calls, cert_status_calls;
     int reboot_calls, factory_calls;
+    int ota_begin_calls, ota_status_calls, ota_end_calls, ota_abort_calls;
+    int ota_active_calls;
     int emit_count_at_reboot;
     int calls_at_emit; /* 最近一次 emit 时已发生的 ops 调用数（防先执行后鉴权） */
 
     esp_err_t info_err, status_err, scan_err, wifi_err, link_get_err, link_set_err;
     esp_err_t cert_begin_err, cert_write_err, cert_commit_err, cert_status_err;
     esp_err_t factory_err;
+    esp_err_t ota_begin_err, ota_status_err, ota_end_err, ota_abort_err;
 
     char last_ssid[33];
     char last_password[65];
@@ -117,6 +120,15 @@ typedef struct {
     int status_link;
     int status_rssi;
     bool reboot_should_restart;
+
+    bool     ota_active;
+    uint64_t ota_total;
+    uint8_t  ota_sha[32];
+    bool     ota_version_present;
+    char     ota_version[32];
+    bool     ota_end_sha_present;
+    uint8_t  ota_end_sha[32];
+    char     ota_end_version[32];
 } mock_ops_t;
 
 static mock_ops_t g_mock;
@@ -303,6 +315,96 @@ static esp_err_t mock_factory_reset(void *ctx)
     return m->factory_err;
 }
 
+static esp_err_t mock_ota_begin(void *ctx, uint64_t total_size,
+                                const uint8_t sha256[32], const char *version,
+                                ble_ota_begin_info_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->ota_begin_calls++;
+    m->ota_total = total_size;
+    memcpy(m->ota_sha, sha256, 32);
+    m->ota_version_present = (version != NULL);
+    if (version != NULL) {
+        snprintf(m->ota_version, sizeof m->ota_version, "%s", version);
+    } else {
+        m->ota_version[0] = '\0';
+    }
+    if (m->ota_begin_err != ESP_OK) {
+        return m->ota_begin_err;
+    }
+    if (out != NULL) {
+        out->chunk_max = 249;
+        out->window_bytes = 4096;
+        out->max_image_size = 0x680000;
+        out->partition_size = 0x680000;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t mock_ota_status(void *ctx, ble_ota_status_info_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->ota_status_calls++;
+    if (m->ota_status_err != ESP_OK) {
+        return m->ota_status_err;
+    }
+    if (out != NULL) {
+        out->state = 1;
+        out->bytes_received = 1234;
+        out->bytes_written = 1000;
+        out->total_size = 5000;
+        out->last_error = 4;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t mock_ota_end(void *ctx, const uint8_t *sha256_opt,
+                              ble_ota_end_info_t *out)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->ota_end_calls++;
+    m->ota_end_sha_present = (sha256_opt != NULL);
+    if (sha256_opt != NULL) {
+        memcpy(m->ota_end_sha, sha256_opt, 32);
+    }
+    if (m->ota_end_err != ESP_OK) {
+        return m->ota_end_err;
+    }
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+        out->verified = 1;
+        out->bytes = 5000;
+        snprintf(out->version, sizeof out->version, "%s",
+                 m->ota_end_version[0] ? m->ota_end_version : "2.10.0");
+    }
+    return ESP_OK;
+}
+
+static esp_err_t mock_ota_abort(void *ctx, bool *aborted)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->ota_abort_calls++;
+    if (m->ota_abort_err != ESP_OK) {
+        return m->ota_abort_err;
+    }
+    if (aborted != NULL) {
+        *aborted = true;
+    }
+    return ESP_OK;
+}
+
+static bool mock_ota_active(void *ctx)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->ota_active_calls++;
+    return m->ota_active;
+}
+
 static ble_proto_ops_t make_ops(void)
 {
     ble_proto_ops_t ops;
@@ -320,6 +422,11 @@ static ble_proto_ops_t make_ops(void)
     ops.cert_status = mock_cert_status;
     ops.reboot = mock_reboot;
     ops.factory_reset = mock_factory_reset;
+    ops.ota_begin = mock_ota_begin;
+    ops.ota_status = mock_ota_status;
+    ops.ota_end = mock_ota_end;
+    ops.ota_abort = mock_ota_abort;
+    ops.ota_active = mock_ota_active;
     return ops;
 }
 
@@ -707,7 +814,7 @@ static void test_unauthorized_gate(void)
         BLE_OP_GET_INFO, BLE_OP_GET_STATUS, BLE_OP_WIFI_SCAN, BLE_OP_WIFI_SET,
         BLE_OP_GET_LINK_CFG, BLE_OP_SET_LINK_CFG, BLE_OP_CERT_BEGIN,
         BLE_OP_CERT_DATA, BLE_OP_CERT_COMMIT, BLE_OP_CERT_STATUS, BLE_OP_REBOOT,
-        BLE_OP_FACTORY_RESET, 0x40, 0x41, 0x42, 0x7F,
+        BLE_OP_FACTORY_RESET, 0x40, 0x41, 0x42, 0x43, 0x7F,
     };
     for (size_t i = 0; i < sizeof ops; i++) {
         mock_reset();
@@ -1556,8 +1663,18 @@ static void test_reboot_factory(void)
     expect_err(BLE_OP_FACTORY_RESET, 134, "invalid_state");
     g_mock.factory_err = ESP_OK;
 
-    /* 未实现命令（OTA 0x40~0x42）⇒ unsupported，不调用任何 ops */
-    static const uint8_t ota_ops[] = {0x40, 0x41, 0x42};
+    /* 未实现命令（OTA 0x40~0x43 未接线）⇒ unsupported，不调用任何 ops */
+    ble_proto_ops_t no_ota = make_ops();
+    no_ota.ota_begin = NULL;
+    no_ota.ota_status = NULL;
+    no_ota.ota_end = NULL;
+    no_ota.ota_abort = NULL;
+    no_ota.ota_active = NULL;
+    ble_proto_destroy(g_proto);
+    g_proto = make_proto(g_auth, &no_ota, 0, 0);
+    CHECK(g_proto != NULL, "proto create (no OTA ops) failed");
+    static const uint8_t ota_ops[] = {BLE_OP_OTA_BEGIN, BLE_OP_OTA_STATUS,
+                                       BLE_OP_OTA_END, BLE_OP_OTA_ABORT};
     for (size_t i = 0; i < sizeof ota_ops; i++) {
         mock_reset();
         req_begin(ota_ops[i], 140u + (uint32_t)i);
@@ -1565,6 +1682,303 @@ static void test_reboot_factory(void)
         expect_err(ota_ops[i], 140u + (uint32_t)i, "unsupported");
         CHECK(g_mock.total_calls == 0, "OTA op called ops");
     }
+
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：BLE OTA 命令 0x40~0x43 与 busy 门控                             */
+/* ==================================================================== */
+
+static void sha_to_hex64(const uint8_t sha[32], char out[65])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[(sha[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = hex[sha[i] & 0x0F];
+    }
+    out[64] = '\0';
+}
+
+static void req_ota_begin_full(uint32_t req_id, uint64_t total,
+                               const uint8_t sha[32], const char *version,
+                               bool has_version, int confirm)
+{
+    req_begin(BLE_OP_OTA_BEGIN, req_id);
+    CHECK(frame_encode_varint(&s_enc, 2, total) == FRAME_OK, "encode total_size");
+    char hex[65];
+    sha_to_hex64(sha, hex);
+    req_string(3, hex);
+    if (has_version) {
+        req_string(4, version);
+    }
+    if (confirm >= 0) {
+        req_varint(5, (uint32_t)confirm);
+    }
+}
+
+static void resp_string_is(uint8_t field, const char *expect)
+{
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    CHECK(resp_bytes(field, &data, &len), "response string field %u missing", field);
+    CHECK(len == strlen(expect) && (len == 0 || memcmp(data, expect, len) == 0),
+          "response field %u='%.*s' expected '%s'", field, (int)len,
+          data ? (const char *)data : "", expect);
+}
+
+static void test_ota_commands(void)
+{
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    uint8_t sha[32], sha2[32];
+    for (int i = 0; i < 32; i++) sha[i] = (uint8_t)(0xA0 + i);
+    memcpy(sha2, sha, sizeof sha2);
+    sha2[0] ^= 0xFF;
+    char hex2[65];
+    sha_to_hex64(sha2, hex2);
+
+    /* --- OTA_BEGIN 参数校验 --- */
+    mock_reset();
+    req_ota_begin_full(200, 1024, sha, NULL, false, -1);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 200, "confirm_required");
+    CHECK(g_mock.ota_begin_calls == 0, "begin ops not called without confirm");
+
+    mock_reset();
+    req_ota_begin_full(201, 1024, sha, NULL, false, 0);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 201, "confirm_required");
+    CHECK(g_mock.ota_begin_calls == 0, "begin ops not called when confirm=0");
+
+    mock_reset();
+    req_ota_begin_full(202, 0, sha, NULL, false, 1);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 202, "invalid_param");
+    CHECK(g_mock.ota_begin_calls == 0, "zero total_size rejected before ops");
+
+    mock_reset();
+    req_begin(BLE_OP_OTA_BEGIN, 203);
+    req_varint(2, 1024);
+    req_varint(5, 1);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 203, "invalid_param");
+    CHECK(g_mock.ota_begin_calls == 0, "missing sha rejected");
+
+    mock_reset();
+    req_begin(BLE_OP_OTA_BEGIN, 204);
+    req_varint(2, 1024);
+    req_string(3, "abcd");
+    req_varint(5, 1);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 204, "invalid_param");
+
+    mock_reset();
+    req_begin(BLE_OP_OTA_BEGIN, 205);
+    req_varint(2, 1024);
+    char bad_hex[65];
+    memset(bad_hex, 'z', 64);
+    bad_hex[64] = '\0';
+    req_string(3, bad_hex);
+    req_varint(5, 1);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 205, "invalid_param");
+    CHECK(g_mock.ota_begin_calls == 0, "non-hex sha rejected");
+
+    mock_reset();
+    char longv[33];
+    memset(longv, 'v', 32);
+    longv[32] = '\0';
+    req_ota_begin_full(206, 1024, sha, longv, true, 1);
+    send_req();
+    expect_err(BLE_OP_OTA_BEGIN, 206, "invalid_param");
+    CHECK(g_mock.ota_begin_calls == 0, "oversized version rejected");
+
+    /* --- OTA_BEGIN 成功（无版本 / 带版本 / 64 位 total_size） --- */
+    mock_reset();
+    req_ota_begin_full(210, 1024, sha, NULL, false, 1);
+    send_req();
+    expect_ok(BLE_OP_OTA_BEGIN, 210);
+    CHECK(g_mock.ota_begin_calls == 1 && g_mock.ota_total == 1024 &&
+          memcmp(g_mock.ota_sha, sha, 32) == 0 && !g_mock.ota_version_present,
+          "ota_begin ops args (no version)");
+    uint32_t v = 0;
+    CHECK(resp_varint(10, &v) && v == 249, "begin field10 chunk_max=%u", (unsigned)v);
+    CHECK(resp_varint(11, &v) && v == 4096, "begin field11 window=%u", (unsigned)v);
+    CHECK(resp_varint(12, &v) && v == 0x680000, "begin field12 max_image_size=%u", (unsigned)v);
+    CHECK(resp_varint(13, &v) && v == 0x680000, "begin field13 partition_size=%u", (unsigned)v);
+
+    mock_reset();
+    req_ota_begin_full(211, 2048, sha, "2.10.0", true, 1);
+    send_req();
+    expect_ok(BLE_OP_OTA_BEGIN, 211);
+    CHECK(g_mock.ota_version_present && strcmp(g_mock.ota_version, "2.10.0") == 0,
+          "ota_begin version passed");
+
+    mock_reset();
+    req_ota_begin_full(212, (uint64_t)1 << 32, sha, NULL, false, 1);
+    send_req();
+    expect_ok(BLE_OP_OTA_BEGIN, 212);
+    CHECK(g_mock.ota_total == ((uint64_t)1 << 32), "64-bit total_size decoded");
+
+    /* --- OTA_BEGIN 错误映射 --- */
+    struct { esp_err_t err; const char *code; } begin_errs[] = {
+        { ESP_ERR_INVALID_STATE, "busy" },
+        { ESP_ERR_INVALID_SIZE,  "too_large" },
+        { ESP_ERR_INVALID_ARG,   "invalid_param" },
+        { ESP_ERR_NO_MEM,        "no_mem" },
+        { ESP_FAIL,              "flash_error" },
+    };
+    for (size_t i = 0; i < sizeof begin_errs / sizeof begin_errs[0]; i++) {
+        mock_reset();
+        g_mock.ota_begin_err = begin_errs[i].err;
+        req_ota_begin_full(220u + (uint32_t)i, 1024, sha, NULL, false, 1);
+        send_req();
+        expect_err(BLE_OP_OTA_BEGIN, 220u + (uint32_t)i, begin_errs[i].code);
+        CHECK(g_mock.ota_begin_calls == 1, "begin ops called for error case %u",
+              (unsigned)i);
+    }
+
+    /* --- OTA_STATUS --- */
+    mock_reset();
+    req_begin(BLE_OP_OTA_STATUS, 230);
+    send_req();
+    expect_ok(BLE_OP_OTA_STATUS, 230);
+    CHECK(g_mock.ota_status_calls == 1, "ota_status ops called");
+    CHECK(resp_varint(10, &v) && v == 1, "status field10 state=%u", (unsigned)v);
+    CHECK(resp_varint(11, &v) && v == 1234, "status field11 received=%u", (unsigned)v);
+    CHECK(resp_varint(12, &v) && v == 1000, "status field12 written=%u", (unsigned)v);
+    CHECK(resp_varint(13, &v) && v == 5000, "status field13 total=%u", (unsigned)v);
+    CHECK(resp_varint(14, &v) && v == 4, "status field14 last_error=%u", (unsigned)v);
+
+    mock_reset();
+    g_mock.ota_status_err = ESP_ERR_INVALID_ARG;
+    req_begin(BLE_OP_OTA_STATUS, 231);
+    send_req();
+    expect_err(BLE_OP_OTA_STATUS, 231, "invalid_param");
+
+    /* --- OTA_END（可选 sha 字段 + 错误映射） --- */
+    mock_reset();
+    req_begin(BLE_OP_OTA_END, 240);
+    send_req();
+    expect_ok(BLE_OP_OTA_END, 240);
+    CHECK(g_mock.ota_end_calls == 1 && !g_mock.ota_end_sha_present,
+          "END without sha passes NULL");
+    CHECK(resp_varint(10, &v) && v == 1, "end field10 verified=%u", (unsigned)v);
+    CHECK(resp_varint(11, &v) && v == 5000, "end field11 bytes=%u", (unsigned)v);
+    resp_string_is(12, "2.10.0");
+
+    mock_reset();
+    snprintf(g_mock.ota_end_version, sizeof g_mock.ota_end_version, "%s", "9.9.9");
+    req_begin(BLE_OP_OTA_END, 241);
+    req_string(2, hex2);
+    send_req();
+    expect_ok(BLE_OP_OTA_END, 241);
+    CHECK(g_mock.ota_end_sha_present && memcmp(g_mock.ota_end_sha, sha2, 32) == 0,
+          "END sha parsed to 32 raw bytes");
+    resp_string_is(12, "9.9.9");
+
+    mock_reset();
+    req_begin(BLE_OP_OTA_END, 242);
+    req_string(2, "abcd");
+    send_req();
+    expect_err(BLE_OP_OTA_END, 242, "invalid_param");
+    CHECK(g_mock.ota_end_calls == 0, "END bad sha rejected before ops");
+
+    struct { esp_err_t err; const char *code; } end_errs[] = {
+        { ESP_ERR_INVALID_STATE,  "not_running" },
+        { ESP_ERR_INVALID_CRC,    "sha_mismatch" },
+        { ESP_ERR_INVALID_RESPONSE, "image_invalid" },
+        { ESP_ERR_INVALID_SIZE,   "incomplete" },
+        { ESP_FAIL,               "flash_error" },
+    };
+    for (size_t i = 0; i < sizeof end_errs / sizeof end_errs[0]; i++) {
+        mock_reset();
+        g_mock.ota_end_err = end_errs[i].err;
+        req_begin(BLE_OP_OTA_END, 250u + (uint32_t)i);
+        send_req();
+        expect_err(BLE_OP_OTA_END, 250u + (uint32_t)i, end_errs[i].code);
+        CHECK(g_mock.ota_end_calls == 1, "end ops called for error case %u",
+              (unsigned)i);
+    }
+
+    /* --- OTA_ABORT --- */
+    mock_reset();
+    req_begin(BLE_OP_OTA_ABORT, 260);
+    send_req();
+    expect_ok(BLE_OP_OTA_ABORT, 260);
+    CHECK(g_mock.ota_abort_calls == 1, "ota_abort ops called");
+    CHECK(resp_varint(10, &v) && v == 1, "abort field10 aborted=%u", (unsigned)v);
+
+    mock_reset();
+    g_mock.ota_abort_err = ESP_ERR_INVALID_STATE;
+    req_begin(BLE_OP_OTA_ABORT, 261);
+    send_req();
+    expect_err(BLE_OP_OTA_ABORT, 261, "invalid_state");
+
+    /* --- OTA 期间其它管理命令 busy --- */
+    mock_reset();
+    g_mock.ota_active = true;
+    static const uint8_t blocked_ops[] = {
+        BLE_OP_WIFI_SCAN, BLE_OP_WIFI_SET, BLE_OP_SET_LINK_CFG,
+        BLE_OP_CERT_BEGIN, BLE_OP_CERT_DATA, BLE_OP_CERT_COMMIT,
+        BLE_OP_REBOOT, BLE_OP_FACTORY_RESET,
+    };
+    for (size_t i = 0; i < sizeof blocked_ops / sizeof blocked_ops[0]; i++) {
+        req_begin(blocked_ops[i], 300u + (uint32_t)i);
+        send_req();
+        expect_err(blocked_ops[i], 300u + (uint32_t)i, "busy");
+    }
+    CHECK(g_mock.scan_calls == 0 && g_mock.wifi_set_calls == 0 &&
+          g_mock.link_set_calls == 0 && g_mock.cert_begin_calls == 0 &&
+          g_mock.cert_write_calls == 0 && g_mock.cert_commit_calls == 0 &&
+          g_mock.reboot_calls == 0 && g_mock.factory_calls == 0,
+          "blocked management ops must not execute while OTA active");
+    CHECK(g_mock.ota_active_calls == (int)(sizeof blocked_ops / sizeof blocked_ops[0]),
+          "ota_active checked for each blocked command");
+
+    /* 只读查询在 OTA 期间仍允许 */
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_GET_INFO, 320); send_req();
+    expect_ok(BLE_OP_GET_INFO, 320);
+    CHECK(g_mock.info_calls == 1, "GET_INFO allowed during OTA");
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_GET_STATUS, 321); send_req();
+    expect_ok(BLE_OP_GET_STATUS, 321);
+    CHECK(g_mock.status_calls == 1, "GET_STATUS allowed during OTA");
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_GET_LINK_CFG, 322); send_req();
+    expect_ok(BLE_OP_GET_LINK_CFG, 322);
+    CHECK(g_mock.link_get_calls == 1, "GET_LINK_CFG allowed during OTA");
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_CERT_STATUS, 323); send_req();
+    expect_ok(BLE_OP_CERT_STATUS, 323);
+    CHECK(g_mock.cert_status_calls == 1, "CERT_STATUS allowed during OTA");
+
+    /* OTA_STATUS/OTA_ABORT/OTA_END/OTA_BEGIN 不被 busy 门控拦截 */
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_OTA_STATUS, 330); send_req();
+    expect_ok(BLE_OP_OTA_STATUS, 330);
+    CHECK(g_mock.ota_status_calls == 1, "OTA_STATUS during OTA");
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_OTA_ABORT, 331); send_req();
+    expect_ok(BLE_OP_OTA_ABORT, 331);
+    CHECK(g_mock.ota_abort_calls == 1, "OTA_ABORT during OTA");
+    mock_reset(); g_mock.ota_active = true;
+    req_begin(BLE_OP_OTA_END, 332); send_req();
+    expect_ok(BLE_OP_OTA_END, 332);
+    CHECK(g_mock.ota_end_calls == 1, "OTA_END during OTA (ops decides)");
+    mock_reset(); g_mock.ota_active = true;
+    req_ota_begin_full(333, 1024, sha, NULL, false, 1); send_req();
+    expect_ok(BLE_OP_OTA_BEGIN, 333);
+    CHECK(g_mock.ota_begin_calls == 1, "OTA_BEGIN during OTA (ops returns busy)");
+
+    /* 非 OTA 态恢复管理命令 */
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SCAN, 340); send_req();
+    expect_ok(BLE_OP_WIFI_SCAN, 340);
+    CHECK(g_mock.scan_calls == 1, "WIFI_SCAN allowed when OTA inactive");
 
     teardown_default();
 }
@@ -1705,6 +2119,7 @@ int main(void)
     test_link_cfg_commands();
     test_cert_commands();
     test_reboot_factory();
+    test_ota_commands();
     test_small_mtu_reassembly();
     test_frag_iter();
 

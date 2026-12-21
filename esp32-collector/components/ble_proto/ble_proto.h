@@ -29,7 +29,7 @@
  *   AUTH 响应把 error 放在 field 4（field 3 留给 nonce/proof）。
  * 其余 payload 字段号见下（10 起，与既有 message 表不冲突）。
  *
- * ## 命令表（首期，不含 OTA）
+ * ## 命令表（含 BLE OTA 0x40~0x43）
  * | op | 请求字段 | 响应 payload |
  * |----|----------|--------------|
  * | 0x01 AUTH_HELLO | 2:client_nonce(16B) | 3:device_nonce(16B) |
@@ -48,6 +48,14 @@
  * | 0x23 CERT_STATUS| — | 10 slot_a_state,11 slot_b_state,12 active_slot,13 epoch,14 legacy_nvs |
  * | 0x30 REBOOT     | — | — （先回响应再重启） |
  * | 0x31 FACTORY_RESET | 2:confirm(必须=1) | — |
+ * | 0x40 OTA_BEGIN  | 2:total_size(varint), 3:sha256(hex64), 4:version(可选), 5:confirm(必须=1) | 10:chunk_max, 11:window_bytes, 12:max_image_size, 13:partition_size |
+ * | 0x41 OTA_STATUS | — | 10:state, 11:bytes_received, 12:bytes_written, 13:total_size, 14:last_error |
+ * | 0x42 OTA_END    | 2:sha256(hex64, 可选；与 BEGIN 一致) | 10:verified(1), 11:bytes, 12:version |
+ * | 0x43 OTA_ABORT  | — | 10:aborted(1/0) |
+ *
+ * OTA 期间（ops.ota_active()==true，即接收/校验态）除只读查询、OTA_STATUS、
+ * OTA_ABORT、AUTH 外，其它管理命令（WIFI_SCAN/WIFI_SET/SET_LINK_CFG/
+ * CERT_BEGIN/CERT_DATA/CERT_COMMIT/FACTORY_RESET/REBOOT）一律返回 `busy`。
  *
  * 除 0x01/0x02 外，任何命令在鉴权成功前一律回 `status=1, error="unauthorized"`，
  * 且**不会调用任何 ops**（宿主测试用「ops 调用计数必须为 0」锁定这一点）。
@@ -108,6 +116,10 @@ extern "C" {
 #define BLE_OP_CERT_STATUS     0x23u
 #define BLE_OP_REBOOT          0x30u
 #define BLE_OP_FACTORY_RESET   0x31u
+#define BLE_OP_OTA_BEGIN       0x40u
+#define BLE_OP_OTA_STATUS      0x41u
+#define BLE_OP_OTA_END         0x42u
+#define BLE_OP_OTA_ABORT       0x43u
 /** 响应 opcode = 请求 | 0x80。 */
 #define BLE_RSP_OP(op)         ((uint8_t)((op) | 0x80u))
 
@@ -171,6 +183,30 @@ typedef struct {
     uint8_t  legacy_nvs;    /* 1 = 旧 NVS eh_tls 兼容读取 */
 } ble_cert_status_t;
 
+/** OTA_BEGIN(0x40) 成功响应 payload（10~13）。 */
+typedef struct {
+    uint32_t chunk_max;      /* 10: BULK data 上限（不含 4B offset） */
+    uint32_t window_bytes;   /* 11: 流控窗口 */
+    uint32_t max_image_size; /* 12: 可接受镜像上限 */
+    uint32_t partition_size; /* 13: 升级分区容量 */
+} ble_ota_begin_info_t;
+
+/** OTA_STATUS(0x41) 响应 payload（10~14）。state 取值 0~5，last_error 数值短码。 */
+typedef struct {
+    uint8_t  state;
+    uint32_t bytes_received;
+    uint32_t bytes_written;
+    uint32_t total_size;
+    uint32_t last_error;
+} ble_ota_status_info_t;
+
+/** OTA_END(0x42) 成功响应 payload（10~12）。 */
+typedef struct {
+    uint32_t bytes;
+    char     version[32];
+    uint8_t  verified;   /* 1 = 校验通过 */
+} ble_ota_end_info_t;
+
 /* === 集成交付注入的操作表 === */
 /**
  * @brief 设备能力回调（全部可为 NULL：未接线时对应命令回 `unsupported`）。
@@ -212,6 +248,22 @@ typedef struct {
     esp_err_t (*cert_commit)(void *ctx, uint8_t *active_slot, uint32_t *epoch);
     /** 两个槽的状态（CERT_STATUS）。 */
     esp_err_t (*cert_status)(void *ctx, ble_cert_status_t *out);
+
+    /**
+     * BLE OTA（0x40~0x43）。由集成交付绑定 ble_ota_*；未接线时相关命令回
+     * unsupported。错误语义见各命令映射（busy/too_large/not_running/
+     * sha_mismatch/image_invalid/incomplete/flash_error…）。
+     */
+    esp_err_t (*ota_begin)(void *ctx, uint64_t total_size,
+                           const uint8_t sha256[32], const char *version,
+                           ble_ota_begin_info_t *out);
+    esp_err_t (*ota_status)(void *ctx, ble_ota_status_info_t *out);
+    /** sha256_opt = NULL 表示 OTA_END 未带 field 2；非 NULL 时必须与 BEGIN 一致。 */
+    esp_err_t (*ota_end)(void *ctx, const uint8_t *sha256_opt,
+                         ble_ota_end_info_t *out);
+    esp_err_t (*ota_abort)(void *ctx, bool *aborted);
+    /** true = 接收/校验中；用于它管理命令返回 busy 与 REBOOT 门控。 */
+    bool (*ota_active)(void *ctx);
 
     /**
      * 重启。**不得同步阻塞/立即 esp_restart**：响应在回调返回后才真正发出，

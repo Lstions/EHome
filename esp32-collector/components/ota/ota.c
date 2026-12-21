@@ -4,6 +4,7 @@
  */
 
 #include "ota.h"
+#include "ota_local.h"
 #include "ota_internal.h"
 #include "ota_replay.h"
 #include "ota_cmd_mailbox.h"
@@ -18,6 +19,7 @@
 #endif
 #include <string.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_system.h"
@@ -142,7 +144,7 @@ typedef enum {
     OTA_STATE_VERIFYING  = 2,
 } ota_nvs_state_t;
 
-static bool s_upgrading = false;
+static bool s_upgrading = false;   /* HTTP OTA 占用（原子访问，见 ota_http_is_upgrading） */
 static char s_download_ota_id[64] = {0};  /* set before download for progress reporting */
 
 /* --- Progress callback injection (decouples from msg_handler) --- */
@@ -246,7 +248,7 @@ ota_cmd_class_t ota_classify_cmd(const ota_cmd_t *cmd,
 {
     uint8_t digest[OTA_NVS_META_DIGEST_LEN] = {0};
     if (cmd) ota_identity_digest(cmd, digest);
-    return ota_replay_classify(cmd, digest, s_upgrading, reason_out);
+    return ota_replay_classify(cmd, digest, ota_is_upgrading(), reason_out);
 }
 
 void ota_forget_duplicate(const char *ota_id)
@@ -824,12 +826,20 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (s_upgrading) {
+    /* 与 BLE 本地 OTA 互斥（方案 §6.6）：先原子置 HTTP 占用位，再读
+     * 本地 active；ota_local_begin() 反向先置 reserved 再读 ota_http_is_upgrading()，
+     * 双向检查避免两边同时开始。 */
+    if (__atomic_exchange_n(&s_upgrading, true, __ATOMIC_SEQ_CST)) {
         ESP_LOGW(TAG, "OTA already in progress");
         free((void *)cmd);
         return ESP_ERR_INVALID_STATE;
     }
-    s_upgrading = true;
+    if (ota_local_active()) {
+        __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
+        ESP_LOGW(TAG, "OTA busy: BLE local OTA in progress");
+        free((void *)cmd);
+        return ESP_ERR_INVALID_STATE;
+    }
     ESP_LOGI(TAG, "Starting OTA: %s from %s (expect %llu bytes)",
              cmd->ota_id, cmd->firmware_url, (unsigned long long)cmd->size_bytes);
 
@@ -842,7 +852,7 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
          * ota_classify_cmd() already set. */
         ota_report_progress(cmd->ota_id, 3, 0, "Insufficient heap to start OTA task");
         free((void *)cmd);
-        s_upgrading = false;
+        __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
         return ESP_ERR_NO_MEM;
     }
     ota_cmd_mailbox_put(&s_pending_cmd, (ota_cmd_t *)cmd);
@@ -898,7 +908,7 @@ static void ota_task_func(void *pvParameters)
             ota_report_progress(cmd->ota_id, 3, 0, "Download failed after retries");
             free(cmd);
             /* 最后释放占用：新 ota_start 看到空闲时邮箱已空、旧命令已释放。 */
-            s_upgrading = false;
+            __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
             continue;
         }
 
@@ -909,7 +919,7 @@ static void ota_task_func(void *pvParameters)
             ota_nvs_set_state(OTA_STATE_NONE);
             ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
             free(cmd);
-            s_upgrading = false;
+            __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
             continue;
         }
 
@@ -919,7 +929,7 @@ static void ota_task_func(void *pvParameters)
             ota_nvs_set_state(OTA_STATE_NONE);
             ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
             free(cmd);
-            s_upgrading = false;
+            __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
             continue;
         }
 
@@ -953,5 +963,10 @@ static void ota_task_func(void *pvParameters)
 
 bool ota_is_upgrading(void)
 {
-    return s_upgrading;
+    return __atomic_load_n(&s_upgrading, __ATOMIC_SEQ_CST) || ota_local_active();
+}
+
+bool ota_http_is_upgrading(void)
+{
+    return __atomic_load_n(&s_upgrading, __ATOMIC_SEQ_CST);
 }

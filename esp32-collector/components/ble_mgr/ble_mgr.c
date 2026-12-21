@@ -141,6 +141,19 @@ static uint16_t s_rx_val_handle;
 static uint16_t s_notify_val_handle;
 static uint16_t s_bulk_val_handle;
 
+/* 注入回调（不依赖 ble_ota / main）：BULK 数据流与连接生命周期。 */
+static void (*s_bulk_write)(void *, const uint8_t *, size_t);
+static void *s_bulk_write_ctx;
+static void (*s_link_state_cb)(void *, bool);
+static void *s_link_state_ctx;
+
+static void ble_mgr_notify_link(bool connected)
+{
+    if (s_link_state_cb != NULL) {
+        s_link_state_cb(s_link_state_ctx, connected);
+    }
+}
+
 /* ==================================================================== */
 /* 响应 TX：worker 入队 → host 事件队列 → host 任务按 MTU 分片 Notify     */
 /* ==================================================================== */
@@ -424,7 +437,7 @@ static bool uuid_is(const ble_uuid_t *a, const ble_uuid128_t *b)
     return a != NULL && ble_uuid_cmp(a, &b->u) == 0;
 }
 
-/* RX/Bulk 写入：只入队并立即返回（GATT 回调不再执行 ble_proto_*）。 */
+/* RX 写入（分片协议）：只入队并立即返回（GATT 回调不执行 ble_proto_*）。 */
 static int ble_mgr_handle_write(uint16_t conn_handle, struct ble_gatt_access_ctxt *ctxt)
 {
     uint16_t pkt_len = OS_MBUF_PKTLEN(ctxt->om);
@@ -455,6 +468,38 @@ static int ble_mgr_handle_write(uint16_t conn_handle, struct ble_gatt_access_ctx
     return 0;
 }
 
+/* BULK(0x0005) 写入（Write Without Response）：只允许已鉴权当前连接；
+ * 只拷入注入回调（ble_ota_push）非阻塞入队，不经过 ble_proto 分片。 */
+static int ble_mgr_handle_bulk_write(uint16_t conn_handle,
+                                     struct ble_gatt_access_ctxt *ctxt)
+{
+    const uint16_t pkt_len = OS_MBUF_PKTLEN(ctxt->om);
+    if (pkt_len == 0 || pkt_len > BLE_MGR_MAX_WRITE) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (conn_handle != s_conn_handle) {
+        ESP_LOGW(BLE_MGR_TAG, "bulk write on stale handle=%u (active=%u)",
+                 (unsigned)conn_handle, (unsigned)s_conn_handle);
+        return 0;
+    }
+    if (s_bulk_write == NULL) {
+        return 0;
+    }
+    /* 只允许已鉴权当前连接：未鉴权时静默丢弃（写无响应，不改会话状态）。 */
+    if (s_proto == NULL || !ble_proto_is_authenticated(s_proto)) {
+        ESP_LOGD(BLE_MGR_TAG, "bulk write ignored: not authenticated (len=%u)",
+                 (unsigned)pkt_len);
+        return 0;
+    }
+    uint8_t buf[BLE_MGR_MAX_WRITE];
+    uint16_t len = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof buf, &len) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    s_bulk_write(s_bulk_write_ctx, buf, len);
+    return 0;
+}
+
 static int ble_mgr_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -476,9 +521,11 @@ static int ble_mgr_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_UNLIKELY;
 
     case BLE_GATT_ACCESS_OP_WRITE_CHR:
-        if (uuid_is(ctxt->chr->uuid, &s_uuid_rx) ||
-            uuid_is(ctxt->chr->uuid, &s_uuid_bulk)) {
+        if (uuid_is(ctxt->chr->uuid, &s_uuid_rx)) {
             return ble_mgr_handle_write(conn_handle, ctxt);
+        }
+        if (uuid_is(ctxt->chr->uuid, &s_uuid_bulk)) {
+            return ble_mgr_handle_bulk_write(conn_handle, ctxt);
         }
         return BLE_ATT_ERR_UNLIKELY;
 
@@ -656,6 +703,7 @@ static int ble_mgr_gap_event(struct ble_gap_event *event, void *arg)
             }
             s_conn_generation = s_generation_seq;
             ble_mgr_tx_drop_all("new connection");
+            ble_mgr_notify_link(true);  /* 新连接：中止任何遗留 BLE OTA 会话 */
             ble_worker_set_connection(s_conn_generation, s_conn_handle);
             ble_worker_post_event(BLE_WORKER_EVT_CONNECT, s_conn_handle);
             ESP_LOGI(BLE_MGR_TAG,
@@ -705,6 +753,7 @@ static int ble_mgr_gap_event(struct ble_gap_event *event, void *arg)
             s_notify_subscribed = false;
             ble_worker_set_connection(0, BLE_HS_CONN_HANDLE_NONE);
             ble_mgr_tx_drop_all("disconnected");
+            ble_mgr_notify_link(false);  /* 断开：中止 BLE OTA 会话 */
         }
         ble_mgr_advertise();  /* 断开后立即恢复广播（方案 §4.4） */
         return 0;
@@ -765,6 +814,7 @@ static void ble_mgr_on_reset(int reason)
     s_mtu = BLE_MGR_MIN_MTU;
     ble_worker_set_connection(0, BLE_HS_CONN_HANDLE_NONE);
     ble_mgr_tx_drop_all("host reset");
+    ble_mgr_notify_link(false);
 }
 
 static void ble_mgr_on_sync(void)
@@ -844,6 +894,10 @@ esp_err_t ble_mgr_init(const ble_mgr_config_t *cfg)
         /* 无鉴权来源 ⇒ 拒绝启动，绝不退化成免鉴权。 */
         return ESP_ERR_INVALID_ARG;
     }
+    s_bulk_write = cfg->bulk_write;
+    s_bulk_write_ctx = cfg->bulk_write_ctx;
+    s_link_state_cb = cfg->link_state_changed;
+    s_link_state_ctx = cfg->link_state_ctx;
 
     /* 设备名：GAP 用完整名；广播名缓冲同源。 */
     int n = snprintf(s_gap_name, sizeof s_gap_name, "%s%s",

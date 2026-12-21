@@ -195,6 +195,87 @@ static bool find_varint(const uint8_t *frame, size_t len, uint8_t field, uint32_
     return false;
 }
 
+/** 读取 64 位 varint 字段（OTA_BEGIN total_size 用）。 */
+static bool find_varint_u64(const uint8_t *frame, size_t len, uint8_t field,
+                            uint64_t *out)
+{
+    frame_decoder_t dec;
+    if (frame_decoder_init(&dec, frame, len) != FRAME_OK) {
+        return false;
+    }
+    frame_field_t f;
+    while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+        if (f.field_num == field) {
+            if (f.wire_type != WIRE_VARINT) {
+                return false;
+            }
+            *out = (uint64_t)f.value.varint;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 可选字符串字段：不存在时 out=""、*present=false 返回 true；
+ * 存在但类型错误/超长返回 false（调用方回 invalid_param）。
+ */
+static bool find_optional_string(const uint8_t *frame, size_t len, uint8_t field,
+                                 char *out, size_t out_size, bool *present)
+{
+    *present = false;
+    if (out_size > 0) {
+        out[0] = '\0';
+    }
+    frame_decoder_t dec;
+    if (frame_decoder_init(&dec, frame, len) != FRAME_OK) {
+        return false;
+    }
+    frame_field_t f;
+    while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+        if (f.field_num != field) {
+            continue;
+        }
+        if (f.wire_type != WIRE_LENGTH_DELIMITED || f.value.bytes.len >= out_size) {
+            return false;
+        }
+        if (f.value.bytes.len > 0 && f.value.bytes.ptr != NULL) {
+            memcpy(out, f.value.bytes.ptr, f.value.bytes.len);
+        }
+        out[f.value.bytes.len] = '\0';
+        *present = true;
+        return true;
+    }
+    return true;
+}
+
+/** 可选 bytes 字段：语义同 find_optional_string。 */
+static bool find_optional_bytes(const uint8_t *frame, size_t len, uint8_t field,
+                                const uint8_t **data, size_t *data_len, bool *present)
+{
+    *present = false;
+    *data = NULL;
+    *data_len = 0;
+    frame_decoder_t dec;
+    if (frame_decoder_init(&dec, frame, len) != FRAME_OK) {
+        return false;
+    }
+    frame_field_t f;
+    while (frame_decoder_next(&dec, &f) == FRAME_OK) {
+        if (f.field_num != field) {
+            continue;
+        }
+        if (f.wire_type != WIRE_LENGTH_DELIMITED) {
+            return false;
+        }
+        *data = f.value.bytes.ptr;
+        *data_len = f.value.bytes.len;
+        *present = true;
+        return true;
+    }
+    return true;
+}
+
 static bool find_bytes(const uint8_t *frame, size_t len, uint8_t field,
                        const uint8_t **data, size_t *data_len)
 {
@@ -718,6 +799,200 @@ static void cmd_cert_status(ble_proto_t *p, uint32_t req_id, const uint8_t *fram
 }
 
 /* --- 0x30 REBOOT --- */
+/* ==================================================================== */
+/* BLE OTA（0x40~0x43）                                                   */
+/* ==================================================================== */
+
+/* OTA 控制命令错误短码映射（与前端/协议契约一致）。 */
+static const char *ota_begin_err_code(esp_err_t err)
+{
+    switch (err) {
+    case ESP_ERR_INVALID_STATE: return "busy";
+    case ESP_ERR_INVALID_SIZE:  return "too_large";
+    case ESP_ERR_INVALID_ARG:   return "invalid_param";
+    case ESP_ERR_NO_MEM:        return "no_mem";
+    case ESP_ERR_NOT_SUPPORTED: return "unsupported";
+    case ESP_ERR_TIMEOUT:       return "timeout";
+    default:                    return "flash_error";
+    }
+}
+
+static const char *ota_end_err_code(esp_err_t err)
+{
+    switch (err) {
+    case ESP_ERR_INVALID_STATE:  return "not_running";
+    case ESP_ERR_INVALID_CRC:    return "sha_mismatch";
+    case ESP_ERR_INVALID_RESPONSE: return "image_invalid";
+    case ESP_ERR_INVALID_SIZE:   return "incomplete";
+    case ESP_ERR_INVALID_ARG:    return "invalid_param";
+    case ESP_ERR_NO_MEM:         return "no_mem";
+    case ESP_ERR_NOT_SUPPORTED:  return "unsupported";
+    case ESP_ERR_TIMEOUT:        return "timeout";
+    default:                     return "flash_error";
+    }
+}
+
+/* --- 0x40 OTA_BEGIN --- */
+static void cmd_ota_begin(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
+                          size_t len)
+{
+    if (p->cfg.ops.ota_begin == NULL) {
+        reply_error(p, BLE_OP_OTA_BEGIN, req_id, "unsupported");
+        return;
+    }
+    uint64_t total_size = 0;
+    if (!find_varint_u64(frame, len, 2, &total_size) || total_size == 0) {
+        reply_error(p, BLE_OP_OTA_BEGIN, req_id, "invalid_param");
+        return;
+    }
+    const uint8_t *sha_hex = NULL;
+    size_t sha_hex_len = 0;
+    if (!find_bytes(frame, len, 3, &sha_hex, &sha_hex_len)) {
+        reply_error(p, BLE_OP_OTA_BEGIN, req_id, "invalid_param");
+        return;
+    }
+    uint8_t sha256[32];
+    if (!parse_sha256_hex(sha_hex, sha_hex_len, sha256)) {
+        reply_error(p, BLE_OP_OTA_BEGIN, req_id, "invalid_param");
+        return;
+    }
+    char version[32];
+    bool has_version = false;
+    if (!find_optional_string(frame, len, 4, version, sizeof version, &has_version)) {
+        memset(sha256, 0, sizeof sha256);
+        reply_error(p, BLE_OP_OTA_BEGIN, req_id, "invalid_param");
+        return;
+    }
+    uint32_t confirm = 0;
+    if (!find_varint(frame, len, 5, &confirm) || confirm != 1u) {
+        memset(sha256, 0, sizeof sha256);
+        reply_error(p, BLE_OP_OTA_BEGIN, req_id, "confirm_required");
+        return;
+    }
+    ble_ota_begin_info_t info;
+    memset(&info, 0, sizeof info);
+    esp_err_t err = p->cfg.ops.ota_begin(p->cfg.ops.ctx, total_size, sha256,
+                                         has_version ? version : NULL, &info);
+    memset(sha256, 0, sizeof sha256);
+
+    ble_resp_t r;
+    resp_begin(&r, p, BLE_OP_OTA_BEGIN, req_id, err == ESP_OK, BLE_F_ERROR);
+    if (err != ESP_OK) {
+        resp_error(&r, ota_begin_err_code(err));
+        resp_send(&r);
+        return;
+    }
+    if (frame_encode_varint(&r.enc, 10, info.chunk_max) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 11, info.window_bytes) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 12, info.max_image_size) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 13, info.partition_size) != FRAME_OK) {
+        r.overflow = true;
+    }
+    resp_send(&r);
+}
+
+/* --- 0x41 OTA_STATUS --- */
+static void cmd_ota_status(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
+                           size_t len)
+{
+    (void)frame;
+    (void)len;
+    if (p->cfg.ops.ota_status == NULL) {
+        reply_error(p, BLE_OP_OTA_STATUS, req_id, "unsupported");
+        return;
+    }
+    ble_ota_status_info_t st;
+    memset(&st, 0, sizeof st);
+    esp_err_t err = p->cfg.ops.ota_status(p->cfg.ops.ctx, &st);
+
+    ble_resp_t r;
+    resp_begin(&r, p, BLE_OP_OTA_STATUS, req_id, err == ESP_OK, BLE_F_ERROR);
+    if (err != ESP_OK) {
+        resp_error(&r, err_code(err));
+        resp_send(&r);
+        return;
+    }
+    if (frame_encode_varint(&r.enc, 10, st.state) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 11, st.bytes_received) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 12, st.bytes_written) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 13, st.total_size) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 14, st.last_error) != FRAME_OK) {
+        r.overflow = true;
+    }
+    resp_send(&r);
+}
+
+/* --- 0x42 OTA_END --- */
+static void cmd_ota_end(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
+                        size_t len)
+{
+    if (p->cfg.ops.ota_end == NULL) {
+        reply_error(p, BLE_OP_OTA_END, req_id, "unsupported");
+        return;
+    }
+    const uint8_t *sha_hex = NULL;
+    size_t sha_hex_len = 0;
+    bool has_sha = false;
+    if (!find_optional_bytes(frame, len, 2, &sha_hex, &sha_hex_len, &has_sha)) {
+        reply_error(p, BLE_OP_OTA_END, req_id, "invalid_param");
+        return;
+    }
+    uint8_t sha_opt[32];
+    const uint8_t *sha_ptr = NULL;
+    if (has_sha) {
+        if (!parse_sha256_hex(sha_hex, sha_hex_len, sha_opt)) {
+            reply_error(p, BLE_OP_OTA_END, req_id, "invalid_param");
+            return;
+        }
+        sha_ptr = sha_opt;
+    }
+    ble_ota_end_info_t info;
+    memset(&info, 0, sizeof info);
+    esp_err_t err = p->cfg.ops.ota_end(p->cfg.ops.ctx, sha_ptr, &info);
+    memset(sha_opt, 0, sizeof sha_opt);
+
+    ble_resp_t r;
+    resp_begin(&r, p, BLE_OP_OTA_END, req_id, err == ESP_OK, BLE_F_ERROR);
+    if (err != ESP_OK) {
+        resp_error(&r, ota_end_err_code(err));
+        resp_send(&r);
+        return;
+    }
+    info.version[sizeof info.version - 1] = '\0';
+    if (frame_encode_varint(&r.enc, 10, info.verified ? 1u : 0u) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 11, info.bytes) != FRAME_OK ||
+        frame_encode_string(&r.enc, 12, info.version) != FRAME_OK) {
+        r.overflow = true;
+    }
+    resp_send(&r);
+}
+
+/* --- 0x43 OTA_ABORT --- */
+static void cmd_ota_abort(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
+                          size_t len)
+{
+    (void)frame;
+    (void)len;
+    if (p->cfg.ops.ota_abort == NULL) {
+        reply_error(p, BLE_OP_OTA_ABORT, req_id, "unsupported");
+        return;
+    }
+    bool aborted = false;
+    esp_err_t err = p->cfg.ops.ota_abort(p->cfg.ops.ctx, &aborted);
+    ble_resp_t r;
+    resp_begin(&r, p, BLE_OP_OTA_ABORT, req_id, err == ESP_OK, BLE_F_ERROR);
+    if (err != ESP_OK) {
+        resp_error(&r, err_code(err));
+        resp_send(&r);
+        return;
+    }
+    if (frame_encode_varint(&r.enc, 10, aborted ? 1u : 0u) != FRAME_OK) {
+        r.overflow = true;
+    }
+    resp_send(&r);
+}
+
+/* --- 0x30 REBOOT --- */
 static void cmd_reboot(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
                        size_t len)
 {
@@ -776,6 +1051,27 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
         return;
     }
 
+    /* OTA 接收/收尾期间：除只读查询、OTA 命令与握手外，其它管理命令返回 busy。 */
+    if (op != BLE_OP_OTA_BEGIN && op != BLE_OP_OTA_STATUS &&
+        op != BLE_OP_OTA_END && op != BLE_OP_OTA_ABORT &&
+        p->cfg.ops.ota_active != NULL &&
+        p->cfg.ops.ota_active(p->cfg.ops.ctx)) {
+        switch (op) {
+        case BLE_OP_WIFI_SCAN:
+        case BLE_OP_WIFI_SET:
+        case BLE_OP_SET_LINK_CFG:
+        case BLE_OP_CERT_BEGIN:
+        case BLE_OP_CERT_DATA:
+        case BLE_OP_CERT_COMMIT:
+        case BLE_OP_REBOOT:
+        case BLE_OP_FACTORY_RESET:
+            reply_error(p, op, req_id, "busy");
+            return;
+        default:
+            break;
+        }
+    }
+
     switch (op) {
     case BLE_OP_AUTH_HELLO:    cmd_auth_hello(p, req_id, frame, len); break;
     case BLE_OP_AUTH_PROOF:    cmd_auth_proof(p, req_id, frame, len); break;
@@ -791,6 +1087,10 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
     case BLE_OP_CERT_STATUS:   cmd_cert_status(p, req_id, frame, len); break;
     case BLE_OP_REBOOT:        cmd_reboot(p, req_id, frame, len); break;
     case BLE_OP_FACTORY_RESET: cmd_factory_reset(p, req_id, frame, len); break;
+    case BLE_OP_OTA_BEGIN:     cmd_ota_begin(p, req_id, frame, len); break;
+    case BLE_OP_OTA_STATUS:    cmd_ota_status(p, req_id, frame, len); break;
+    case BLE_OP_OTA_END:       cmd_ota_end(p, req_id, frame, len); break;
+    case BLE_OP_OTA_ABORT:     cmd_ota_abort(p, req_id, frame, len); break;
     default:
         /* 首期不含 OTA（0x40~0x42）：明确回 unsupported，而不是静默丢弃。 */
         reply_error(p, op, req_id, "unsupported");

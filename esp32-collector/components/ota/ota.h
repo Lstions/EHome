@@ -37,6 +37,14 @@ void ota_init(void);
 esp_err_t ota_start(const ota_cmd_t *cmd);
 bool ota_is_upgrading(void);
 
+/**
+ * @brief HTTP OTA 是否正在升级（不含 BLE 本地 OTA）。
+ *
+ * 供 ota_local_begin() 与 ota_start() 做双向互斥判定：ota_is_upgrading()
+ * 同时包含本地 OTA，直接在本组件内部使用会和本地抢占逻辑自我冲突。
+ */
+bool ota_http_is_upgrading(void);
+
 typedef enum {
     OTA_CMD_NEW = 0,
     OTA_CMD_EXACT_REPLAY,

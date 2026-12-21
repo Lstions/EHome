@@ -64,6 +64,7 @@
 #define EHOME_BLE_MGR_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -101,6 +102,22 @@ typedef struct {
     uint32_t auth_timeout_ms;
     /** 分片重组超时（ms）；0 = 协议默认 15000。 */
     uint32_t reassembly_timeout_ms;
+
+    /**
+     * 可选 BULK(0x0005) 写回调：由集成交付注入 ble_ota_push 适配函数，本组件
+     * 不直接依赖 ble_ota。只在已鉴权且当前连接时调用，回调在 NimBLE host 任务
+     * 执行，必须只做校验 + 非阻塞入队并立即返回。payload = 4B LE offset + data。
+     * NULL = 忽略 BULK 写入（不报错）。
+     */
+    void (*bulk_write)(void *ctx, const uint8_t *data, size_t len);
+    void *bulk_write_ctx;
+
+    /**
+     * 可选连接状态回调：connected=true 新连接建立；false 断开/主机复位。
+     * 在 NimBLE host 任务调用，必须非阻塞；集成方用于中止 BLE OTA 会话。
+     */
+    void (*link_state_changed)(void *ctx, bool connected);
+    void *link_state_ctx;
 } ble_mgr_config_t;
 
 /**

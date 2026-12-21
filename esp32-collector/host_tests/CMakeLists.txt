@@ -1817,3 +1817,35 @@ target_compile_options(ota_cmd_mailbox_tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(ota_cmd_mailbox_tests PRIVATE pthread)
 add_test(NAME ota_cmd_mailbox_tests COMMAND ota_cmd_mailbox_tests)
 
+# ---- BLE OTA（蓝牙本地固件升级 方案 2026-12-17）----
+# ota_local：本地镜像写入状态机/大小/SHA/中止/互斥（RAM 假 esp_ota 后端）。
+add_executable(ota_local_tests
+    ota_local_tests.c
+    ../components/ota/ota_local.c
+    stubs/freertos_sem_stub.c
+)
+target_include_directories(ota_local_tests PRIVATE
+    stubs
+    ../components/ota
+)
+target_compile_definitions(ota_local_tests PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(ota_local_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ota_local_tests PRIVATE pthread)
+add_test(NAME ota_local_tests COMMAND ota_local_tests)
+
+# ble_ota：环形队列/offset 校验/窗口/错误/超时/中止（ota_local 用可控假实现，
+# 真实 FreRTOS 信号量桩；写入任务由 ble_ota_process_pending() 直接驱动）。
+add_executable(ble_ota_tests
+    ble_ota_tests.c
+    ../components/ble_ota/ble_ota.c
+    stubs/freertos_sem_stub.c
+)
+target_include_directories(ble_ota_tests PRIVATE
+    stubs
+    ../components/ble_ota
+    ../components/ota
+)
+target_compile_definitions(ble_ota_tests PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(ble_ota_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ble_ota_tests PRIVATE pthread)
+add_test(NAME ble_ota_tests COMMAND ble_ota_tests)

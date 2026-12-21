@@ -12,7 +12,8 @@ typedef int esp_err_t;
 #define ESP_ERR_NOT_FOUND      0x105
 #define ESP_ERR_NOT_SUPPORTED  0x106
 #define ESP_ERR_TIMEOUT        0x107
-/* ESP-IDF 6.1 esp_err.h: 0x109 (0x108 是 ESP_ERR_INVALID_STATE 之后保留的空位)。 */
+#define ESP_ERR_INVALID_RESPONSE 0x108
+/* ESP-IDF 6.1 esp_err.h: 0x109。 */
 #define ESP_ERR_INVALID_CRC    0x109
 #define ESP_ERR_PIN_CONFLICT   0x7101
 /* ESP-IDF: ESP_ERR_NVS_BASE(0x1100) + 0x0A。桩里必须给出**真实数值**，
