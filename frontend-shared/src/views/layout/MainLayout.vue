@@ -1020,6 +1020,9 @@ onUnmounted(() => {
   align-items: center;
   white-space: nowrap;
   font-size: 14px;
+  /* Element Plus 默认 line-height:14px；祖先 .breadcrumb 又开了 overflow:hidden，
+     中文字形上下超出 14px 行盒会被裁掉半截。与 14px 字号匹配的行高由这里统一抬高。 */
+  line-height: 22px;
   /* 放不下时省略而不是换行（实测数据见 .header-left 注释） */
   min-width: 0;
   overflow: hidden;
@@ -1045,6 +1048,11 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 240px;
+  line-height: 22px;
+}
+
+.breadcrumb :deep(.el-breadcrumb__separator) {
+  line-height: 22px;
 }
 
 :deep(.el-breadcrumb__item) {
