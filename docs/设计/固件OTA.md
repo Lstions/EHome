@@ -168,5 +168,5 @@ C6-n8 真机回归（2.10.0）：HTTP OTA 下载失败经 3 次失败耗尽（2 
   bootloader 仍是旧固件的设备**不具备**自动回滚，须现场重烧（方案 D-1 / M3b）。
 - **回滚触发条件对已确认镜像是“无回滚”**：镜像已被标 `VALID` 后，后续复位不会再退回旧分区；
   此时“能跑但确定不可用”只能靠主动 invalid（且要求另一分区有可用镜像，否则退化为普通复位）。
-- **修复后未复测范围**：S3P-n16 仅完成构建、静态门禁与 host tests，真机未复测（C6-n8 已真机回归）。
+- **修复后真机回归**：C6-n8 与 S3P-n16 均已真机验证；S3P 于 2026-12-21 完成 BLE OTA 全流程（上传修复后 1,452,528 B、`OTA_END` 校验通过、切至 `ota_1`、30 s 本地确认通过，NVS/certs 保留）。
 - **HTTP OTA 成功确认日志采集空窗**：2026-12-18 C6 回归中未采集到 `boot validation PASSED`/`App marked valid` 串口行；以重启复核从 `ota_0` 启动、无 `PENDING_VERIFY`、certs epoch1、`pending_crashes` 保持 4 作为镜像已标记 valid 的证据。
