@@ -123,30 +123,20 @@ CONFIG_ESP_WIFI_WPA3_COMPATIBLE_SUPPORT=y
 # (esp_wifi_types_generic.h:375/377).
 
 # ===========================================================================
-# BLE budget reservation (WS-H/task-8; BLE not implemented in this phase)
+# BLE configuration
 # ===========================================================================
-# CONFIG_COLLECTOR_BLE=y is reserved for future BLE provisioning / status /
-# BLE OTA and must only be enabled after the memory gate passes.
-# Intended Kconfig combination (NimBLE, peripheral only, 1 connection):
-#   CONFIG_BT_ENABLED=y
-#   CONFIG_BT_NIMBLE_ENABLED=y
-#   CONFIG_BT_CONTROLLER_ENABLED=y
-#   CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
-#   CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
-#   CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y   # advertising while peripheral
-#   CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
-#   CONFIG_BT_NIMBLE_GATT_SERVER=y
-#   CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
-#   CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
-#   CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL=y
-#   CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096   # internal RAM
-# Budget: 48-64 KiB internal RAM (NimBLE host + controller + GATT server +
-# one connection; no Bluedroid, no mesh, no classic BT).
-# Acceptance criterion: with CONFIG_COLLECTOR_BLE=n, in the worst-case running
-# state (500 txn/s + configuration transaction + log stream), internal free
-# must be >= BLE budget + 8 KiB.  For the minimum budget that is
-# >= 48 + 8 = 56 KiB internal free, with a largest free block large enough
-# to create the BLE task stack from internal RAM.
+# BLE is a real compile-time feature (NimBLE + ble_mgr local management +
+# ble_ota), gated by CONFIG_EHOME_BLE_ENABLED in main/Kconfig.projbuild.
+#
+# The BLE Kconfig values do NOT live in this shared file (nor in the target
+# defaults).  Each supported target/model has a defaults fragment under
+# config/ble/<target>.defaults -- esp32c6 for c6-*, esp32s3psram for s3p-* --
+# appended to SDKCONFIG_DEFAULTS by build_firmware.sh when EHOME_BLE is on
+# (profile default: on for c6-*, s3p-*; off for s3-*).  The fragment sets
+# CONFIG_EHOME_BLE_ENABLED=y plus the NimBLE and EHOME_BLE_* values, and is
+# placed before EXTRA_SDKCONFIG_DEFAULTS so a user file can still override a
+# single value.  EHOME_BLE=0 on c6-*/s3p-* leaves the fragment out and
+# compiles BLE out; s3-* has no BLE fragment (no PSRAM, untested).
 
 # Memory reclaim: keep the Wi-Fi driver code in flash instead of IRAM.
 #

@@ -1,5 +1,6 @@
 # main/linker.lf keeps the Wi-Fi blob's logger in IRAM so the raw-registered
 # Wi-Fi ISR stays flash-cache-safe during OTA writes (see the file's header).
+
 idf_component_register(SRCS "main.c"
                               "mem_guard.c"
                               "app_state.c"
@@ -37,9 +38,18 @@ idf_component_register(SRCS "main.c"
                        bus_worker bus_manager log_stream gpio_ctrl pwm_ctrl periph_owner
                        esp_driver_dma netpolicy report_stats
                        # task-7 集成：设备身份材料（certs 分区双槽）、服务器连接信息
-                       # 运行期配置、BLE 本地管理传输层（main.c 直接 include 其头）。
-                       cert_store link_cfg ble_mgr ble_ota esp_wifi
+                       # 运行期配置。BLE 本地管理组件在注册后按开关显式链接（见下）。
+                       cert_store link_cfg esp_wifi
                        LDFRAGMENTS "linker.lf")
+
+# ESP-IDF 6 在生成 sdkconfig 之前会先用脚本模式做组件依赖早展开，那时
+# CONFIG_EHOME_BLE_ENABLED 不可见，所以 BLE 依赖不能写在 idf_component_register
+# 的 REQUIRES 参数里（会静默丢掉）。真正生效的是这里：真实处理阶段已加载
+# sdkconfig，按 CONFIG_EHOME_BLE_ENABLED 显式补上 PUBLIC 链接依赖，开启时 main
+# 才能拿到 ble_mgr/ble_ota 的头文件与目标文件；关闭时不调用，不引入任何 BLE 目标。
+if(CONFIG_EHOME_BLE_ENABLED)
+    idf_component_optional_requires(PUBLIC ble_mgr ble_ota)
+endif()
 
 # Inject version from top-level CMakeLists.txt PROJECT_VER as a compile definition.
 # This is the single source of truth — app_state.c reads EHOME_PROJECT_VER instead

@@ -272,31 +272,14 @@ UART `[tx,rx,baud_be32]`、SPI `[cs,mode,freq_be32,mosi,miso,sclk]`、I2C `[sda,
 
 ---
 
-## 5. BLE 预算预留（本期不实现）
+## 5. BLE 本地管理（已实现）
 
-`sdkconfig.defaults` 中已写：`CONFIG_COLLECTOR_BLE=y` 时的 Kconfig 组合、
-预算 48–64 KiB、以及验收标准。组合要点（NimBLE，peripheral only，1 连接）：
-
-```
-CONFIG_BT_ENABLED=y
-CONFIG_BT_NIMBLE_ENABLED=y            # 不用 Bluedroid（更省 heap/flash）
-CONFIG_BT_CONTROLLER_ENABLED=y
-CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
-CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
-CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y   # 广播：配网时需要
-CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
-CONFIG_BT_NIMBLE_GATT_SERVER=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
-CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
-CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL=y
-CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096    # 必须在内部 RAM
-```
-
-**验收标准（写入 defaults 注释）**：
-在 `CONFIG_COLLECTOR_BLE=n` 的最坏运行态（500 txn/s + 配置事务 + 日志流）下，
-internal free 必须 ≥ **BLE 预算 + 8 KiB**；按最小预算即 **≥ 56 KiB**，
-且 largest free block 足够创建 BLE 任务栈（内部 RAM）。
-task-8 只在门禁通过后才实现；s3p 优先。
+BLE 本地管理已按 BLE 方案实现，编译期总开关为 `CONFIG_EHOME_BLE_ENABLED`
+（`main/Kconfig.projbuild`）。c6-* / s3p-* profile 由 `build_firmware.sh` 追加
+`config/ble/esp32c6.defaults`（c6-*）/ `config/ble/esp32s3psram.defaults`（s3p-*）
+片段启用（`EHOME_BLE=1` 显式开启；默认开）；构建时传 `EHOME_BLE=0` 可关闭 BLE，
+不编入 NimBLE 与 BLE 本地管理/`ble_ota` 代码（`ota_local` 仍保留给 HTTP OTA 互斥）；
+s3-* profile 不启用 BLE（无 BLE 片段，`EHOME_BLE=1` 报错）。
 
 ---
 

@@ -826,9 +826,9 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
         return ESP_ERR_INVALID_ARG;
     }
 
-    /* 与 BLE 本地 OTA 互斥（方案 §6.6）：先原子置 HTTP 占用位，再读
-     * 本地 active；ota_local_begin() 反向先置 reserved 再读 ota_http_is_upgrading()，
-     * 双向检查避免两边同时开始。 */
+    /* 与本地 OTA 互斥（方案 §6.6；BLE 开启时即 BLE 本地 OTA）：先原子置 HTTP
+     * 占用位，再读本地 active；ota_local_begin() 反向先置 reserved 再读
+     * ota_http_is_upgrading()，双向检查避免两边同时开始。 */
     if (__atomic_exchange_n(&s_upgrading, true, __ATOMIC_SEQ_CST)) {
         ESP_LOGW(TAG, "OTA already in progress");
         free((void *)cmd);
@@ -836,7 +836,11 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
     }
     if (ota_local_active()) {
         __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
+#if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
         ESP_LOGW(TAG, "OTA busy: BLE local OTA in progress");
+#else
+        ESP_LOGW(TAG, "OTA busy: local OTA in progress");
+#endif
         free((void *)cmd);
         return ESP_ERR_INVALID_STATE;
     }

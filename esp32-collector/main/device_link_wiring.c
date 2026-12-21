@@ -51,6 +51,13 @@
 #define CONFIG_EHOME_NTP_SERVER ""
 #endif
 
+/* 证书铺开提示的写入通道：关闭 BLE 时不宣称不存在的 BLE 证书推送入口。 */
+#if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
+#define DEVLINK_CERT_PROVISION_CHANNELS "CERT_PUSH / BLE 证书推送"
+#else
+#define DEVLINK_CERT_PROVISION_CHANNELS "CERT_PUSH"
+#endif
+
 /* ══════════════════════════ 纯判定（宿主与固件都编）══════════════════════════ */
 
 const char *devlink_cert_name(devlink_cert_t v)
@@ -1501,9 +1508,10 @@ static void devlink_task(void *arg)
         }
 
         /* ── 安全点：应用挂起的连接配置 / 证书重载（task-2）──
-         * 由 BLE 任务（SET_LINK_CFG / CERT_COMMIT）或 CERT_PUSH 处理路径登记；
-         * 在这里拆旧会话再重建，避免在调用方上下文里销毁正在被 session_poll
-         * 使用的会话。配置/证书变化后重置握手代际，让 Hello 在新会话重发。 */
+         * 由 CERT_PUSH 处理路径登记（BLE 开关打开时，BLE 任务还会登记
+         * SET_LINK_CFG / CERT_COMMIT）；在这里拆旧会话再重建，避免在调用方
+         * 上下文里销毁正在被 session_poll 使用的会话。配置/证书变化后重置握手
+         * 代际，让 Hello 在新会话重发。 */
         {
             bool do_reload = false;
             bool do_cfg = false;
@@ -1851,9 +1859,9 @@ void device_link_wiring_init(void)
         ESP_LOGW(TAG, "未取到完整证书材料（%s）：照常构造 ⇒ 由 tls_guard 判为 "
                       "hard_fatal ⇒ SESSION_FATAL（不重试，避免把'没铺开'掩盖成'网络抖动'）",
                  esp_err_to_name(cerr));
-        ESP_LOGW(TAG, "铺开步骤：通过 CERT_PUSH / BLE 证书推送写入 certs 分区；"
+        ESP_LOGW(TAG, "铺开步骤：通过 %s写入 certs 分区；"
                       "旧布局设备可继续把 ca/cert/key 写进 NVS 命名空间 '%s'",
-                 CONFIG_EHOME_DEVICE_LINK_NVS_NS);
+                 DEVLINK_CERT_PROVISION_CHANNELS, CONFIG_EHOME_DEVICE_LINK_NVS_NS);
     }
 
     /* ── 3.5) SNTP：mTLS 的时间前置条件 ──

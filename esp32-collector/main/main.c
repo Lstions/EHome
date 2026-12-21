@@ -30,8 +30,12 @@
 #include "esp_wifi.h"
 #include "cert_store.h"
 #include "link_cfg.h"
+/* BLE 本地管理仅在 CONFIG_EHOME_BLE_ENABLED 打开时编入；关闭时连头文件也不
+ * 引入，与 main/CMakeLists.txt 不链接 ble_mgr/ble_ota 的开关保持一致。 */
+#if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
 #include "ble_mgr.h"
 #include "ble_ota.h"
+#endif
 #include "handler_cert.h"
 #include "transport.h"
 #include "bus_dma.h"
@@ -348,7 +352,8 @@ static void status_task(void *pv)
          * 与周期无关，所以收紧周期不会让 uptime 失真。 */
         s->uptime_sec = app_state_uptime_sec_now();
         /* 2026-12-17（task-10）：开机 10 s 后一次性打印内部 RAM 水位（此时 WiFi +
-         * mTLS 链路 + BLE 均已常驻），供内存基线/故障取证；不再周期性刷日志。 */
+         * mTLS 链路已常驻；开启 BLE 时 BLE 本地管理也已常驻），供内存基线/
+         * 故障取证；不再周期性刷日志。 */
         {
             static bool s_steady_heap_logged = false;
             if (!s_steady_heap_logged && s->uptime_sec >= 10) {
@@ -832,8 +837,8 @@ void on_modbus_scan_req_received(const char *request_id,
  *
  * 现在的策略：**永不自动擦**。记录精确错误码后按降级模式继续启动 —— 各子系统
  * 读 NVS 失败会各自记录并用编译期默认值运行（WiFi 有编译期默认凭据，链路地址
- * 有 Kconfig 默认值），设备仍可上线/可被串口或 BLE 访问。整片擦除只能是明确的
- * 运维动作（恢复出厂），见 factory_reset.c。
+ * 有 Kconfig 默认值），设备仍可上线/可被串口访问（开启 BLE 时还包括 BLE 本地
+ * 管理入口）。整片擦除只能是明确的运维动作（恢复出厂），见 factory_reset.c。
  *
  * 启动成功后统计 NVS 用量；空闲 entry 低于保留水位时只**告警**，不再自动擦除
  * 任何命名空间（评审 P2 #8）。
@@ -853,6 +858,13 @@ void on_modbus_scan_req_received(const char *request_id,
 
 /* NVS 是否可用。不可用时设备进入降级模式（仍然启动、仍然可被发现）。 */
 static bool s_nvs_ready;
+
+/* NVS 不可用时降级启动的本地恢复入口说明：BLE 关闭时不能暗示 BLE 入口存在。 */
+#if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
+#define EHOME_NVS_RECOVERY_HINT "serial/BLE recovery"
+#else
+#define EHOME_NVS_RECOVERY_HINT "serial recovery"
+#endif
 
 static void nvs_log_usage(const char *stage, const nvs_stats_t *stats)
 {
@@ -906,7 +918,7 @@ static void nvs_boot_init(void)
                       "eh_tls / wifi_cfg / phy / config are preserved. "
                       "Continuing in DEGRADED mode: subsystems fall back to "
                       "compiled-in defaults and the device stays reachable for "
-                      "serial/BLE recovery.",
+                      EHOME_NVS_RECOVERY_HINT ".",
                  esp_err_to_name(err), (unsigned)err);
         if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
             ESP_LOGE(TAG, "NVS partition has no free pages: needs an explicit "
@@ -925,7 +937,7 @@ static void nvs_boot_init(void)
 }
 
 /* ================================================================== */
-/*  BLE 本地管理 / CERT_PUSH / 连接配置接线（task-7，方案 v0.2）          */
+/*  本地管理接线：CERT_PUSH (mTLS) 与 BLE 本地管理（编译期开关隔离）      */
 /* ================================================================== */
 
 /* — CERT_PUSH (0x24) 的三个注入原语（试连 / ACK / 重载）— */
@@ -962,8 +974,10 @@ static const handler_cert_hooks_t s_cert_push_hooks = {
 /* — cert_store 事务锁（评审 P1-4）—
  *
  * 一次证书轮换（stage → verify → 试连 → activate/discard）是跨多次调用的
- * 读-改-写事务：mTLS CERT_PUSH（handler_cert，内部持锁）与 BLE CERT_COMMIT
- * 必须共用同一把锁，否则两个交换证并发会互相踩 PROVISIONAL/STAGE 状态。
+ * 读-改-写事务：mTLS CERT_PUSH（handler_cert，内部持锁）与（开关打开时的）
+ * BLE CERT_COMMIT 必须共用同一把锁，否则两个换证事务并发会互相踩
+ * PROVISIONAL/STAGE 状态。锁由 main 无条件创建并注入：关闭 BLE 后
+ * CERT_PUSH 自身仍需串行化，不能退化成 no-op。
  * 这里创建 FreeRTOS 互斥量并通过 cert_store_set_lock_ops 注入（早于
  * cert_store_init）；cert_store_lock()/unlock() 本身不可重入，调用方在事务
  * 边界成对调用，持有期间可任意调用 cert_store_* 普通接口。 */
@@ -1004,6 +1018,32 @@ static void cert_store_install_tx_lock(void)
     ESP_LOGI(TAG, "cert_store tx lock installed (FreeRTOS mutex)");
 }
 
+/* task-13：3.0 session transport 跟随 device_link_wiring 的当前 session。
+ * main 保存唯一 transport 句柄；device_link_wiring 在会话重建安全点（销毁旧
+ * 会话之前/新会话创建之后）回调这里，由 session_transport_rebind 串行更新。
+ * 这属于 mTLS 3.0 上行，不是 BLE 本地管理，因此放在 BLE 开关之外。 */
+static transport_t *s_sess_transport;
+static SemaphoreHandle_t s_sess_bind_lock;
+
+static void on_devlink_session_change(struct session *new_session, void *ctx)
+{
+    (void)ctx;
+    if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
+    if (s_sess_transport != NULL) {
+        session_transport_rebind(s_sess_transport, (session_t *)new_session);
+    }
+    if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
+}
+
+/* ── BLE 本地管理（仅 CONFIG_EHOME_BLE_ENABLED=y）──────────────────────
+ *
+ * 下面整段（ops、证书上传缓冲/回收定时器、OTA 桥接、启动函数）只在 BLE
+ * 本地管理编入固件时存在。开关关闭时 main/CMakeLists.txt 也不再链接
+ * ble_mgr/ble_ota（开启时经 idf_component_optional_requires 补上），两侧必须
+ * 同步，否则会链接到未编译的符号。
+ * 注意：mTLS CERT_PUSH 的原语与共用事务锁在上面，不属于 BLE，不能包进来。 */
+#if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
+
 /* — BLE 本地管理 ops（ble_proto_ops_t）— */
 
 static SemaphoreHandle_t s_ble_cert_mutex;
@@ -1029,22 +1069,6 @@ static uint8_t s_ble_commit_slot;
 static uint32_t s_ble_commit_epoch;
 
 static bool s_ble_inited;
-
-/* task-13：3.0 session transport 跟随 device_link_wiring 的当前 session。
- * main 保存唯一 transport 句柄；device_link_wiring 在会话重建安全点（销毁旧
- * 会话之前/新会话创建之后）回调这里，由 session_transport_rebind 串行更新。 */
-static transport_t *s_sess_transport;
-static SemaphoreHandle_t s_sess_bind_lock;
-
-static void on_devlink_session_change(struct session *new_session, void *ctx)
-{
-    (void)ctx;
-    if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
-    if (s_sess_transport != NULL) {
-        session_transport_rebind(s_sess_transport, (session_t *)new_session);
-    }
-    if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
-}
 
 /* WIFI_SCAN：直接调 esp_wifi（wifi_mgr 无扫描 API）。记录数组走堆，避免
  * NimBLE host task（栈 4096 B）的栈帧超限。 */
@@ -1797,6 +1821,8 @@ static void ble_local_init(void)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
+#endif /* defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1) */
+
 /* ================================================================== */
 /*  app_main                                                          */
 /* ================================================================== */
@@ -1938,11 +1964,13 @@ void app_main(void)
     /* ---- Device identity / server link cfg / CERT_PUSH hooks (task-7) ----
      * cert_store 绑定 certs 分区双槽（旧 NVS eh_tls 兼容由 device_link_wiring_init
      * 注入 legacy loader 后生效）；link_cfg 读取 NVS 覆盖值（无/坏则编译期默认）。
-     * 这里预先初始化并登记 cert_store/link_cfg，是为了让随后的 BLE 本地管理
-     * 启动时（早于 wifi_mgr_start）即可读取证书槽状态与 ble_auth_key。 */
+     * 这里是 mTLS/CERT_PUSH 的通用初始化，必须无条件执行；BLE 开关打开时，
+     * 随后（早于 wifi_mgr_start）启动的 BLE 本地管理也会复用已初始化的
+     * cert_store（读取证书槽状态与 ble_auth_key）和 link_cfg。 */
     {
-        /* 评审 P1-4：先注入事务锁，再 init/load。handler_cert（mTLS）与
-         * BLE CERT_COMMIT 共用该锁；不注入时 cert_store_lock 为 no-op。 */
+        /* 评审 P1-4：先注入事务锁，再 init/load。handler_cert（mTLS）的
+         * CERT_PUSH 事务无条件依赖这把锁；BLE CERT_COMMIT 仅在开关打开时共用。
+         * 不注入时 cert_store_lock 为 no-op，两个换证路径都会失去串行化保护。 */
         cert_store_install_tx_lock();
         esp_err_t cs_err = cert_store_init();
         if (cs_err == ESP_OK) {
@@ -1988,12 +2016,14 @@ void app_main(void)
 
     log_boot_heap("before wifi");
     wifi_mgr_init();
+#if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
     /* BLE 本地管理：在 wifi_mgr_start() 之前启动（wifi_mgr_start 会阻塞等待连接
      * 最长 30 s；若放在其后，WiFi 不可用时本地恢复通道会被一起拖延）。
      * 依赖：NVS 已初始化、cert_store 已初始化、wifi 驱动初始化（scan 需要）。
      * 失败非致命：仅记录日志，设备继续正常运行。 */
     ble_local_init();
     log_boot_heap("after ble_init");
+#endif
     wifi_mgr_start();
     log_boot_heap("after wifi_start");
 

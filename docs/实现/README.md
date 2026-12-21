@@ -56,7 +56,9 @@ make lint        # 静态检查
 
 cd backend && go test ./...
 cd frontend-shared && pnpm build && pnpm test:run && pnpm typecheck
-cd esp32-collector && idf.py set-target esp32s3|esp32c6 && idf.py build && idf.py flash
+cd esp32-collector && ./build_firmware.sh c6-n8    # 唯一构建入口；profile 可换 s3p-n16 / s3p-n8 / s3-n8 / s3-n16 / c6-n16 / all
+# 产物在 dist/<version>/<profile>/；烧录见 docs/操作/ESP32刷机指南.md
+# 不要直接 idf.py build：会绕过 config/ble 片段、EHOME_BLE 默认开关与构建门禁
 ```
 
 ### 质量门禁

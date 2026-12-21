@@ -1,5 +1,9 @@
 menu "EHome BLE OTA"
 
+    # Hidden together with the BLE master switch so a BLE-disabled build does
+    # not expose tuning knobs that have no effect.
+    depends on EHOME_BLE_ENABLED
+
     config EHOME_BLE_OTA_QUEUE_BYTES
         int "BLE OTA data ring queue size (bytes, internal RAM)"
         range 2048 65536

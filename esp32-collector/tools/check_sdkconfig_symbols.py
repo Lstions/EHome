@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""门禁：sdkconfig.defaults 里的每个 CONFIG_ 符号都必须是**真实存在的 Kconfig 符号**。
+"""门禁：sdkconfig.defaults* 与 config/**/*.defaults 里的每个 CONFIG_ 符号
+都必须是**真实存在的 Kconfig 符号**。
 
 ## 为什么需要
 Kconfig 对 sdkconfig.defaults 里**不存在的符号**是**静默忽略**的：
@@ -43,9 +44,48 @@ BUILD_INJECTED = {
 }
 
 
-def defaults_files():
+def root_defaults_files():
+    """根 sdkconfig.defaults*（含 sdkconfig.defaults.<target/model> 等根级 defaults）。"""
     return [os.path.join(ROOT, fn) for fn in sorted(os.listdir(ROOT))
-            if fn.startswith("sdkconfig.defaults")]
+            if fn.startswith("sdkconfig.defaults")
+            and os.path.isfile(os.path.join(ROOT, fn))]
+
+
+def shared_defaults_files():
+    """仅根 sdkconfig.defaults（所有 profile 共享，不含 sdkconfig.defaults.<target/model>）。
+
+    --generated 没有显式 --defaults 链时无法知道当前 target/model/profile；
+    此时把所有根 defaults* 或 config/**/*.defaults 混入落地核查，会把
+    c6/s3p（或 n8/n16）的互斥配置误报为「写了没生效」。安全做法是只
+    核查公共文件；构建期调用方（build_firmware.sh）始终显式传本 profile
+    真正生效的 --defaults 链。
+    """
+    f = os.path.join(ROOT, "sdkconfig.defaults")
+    return [f] if os.path.isfile(f) else []
+
+
+def config_defaults_files():
+    """config/**/*.defaults 片段（BLE/Flash 等）：静态声明扫描必须覆盖。
+
+    这些片段是按 target/profile 选择的（如 config/ble/esp32c6.defaults 与
+    config/ble/esp32s3psram.defaults），不能把全部片段混进同一个 profile 的
+    落地核查——那会把另一个 profile 的符号误报为「写了没生效」。
+    """
+    out = []
+    cfg_dir = os.path.join(ROOT, "config")
+    if not os.path.isdir(cfg_dir):
+        return out
+    for dirpath, dirnames, filenames in os.walk(cfg_dir):
+        dirnames[:] = [d for d in dirnames if d not in ("build", "test_apps")]
+        for fn in sorted(filenames):
+            if fn.endswith(".defaults"):
+                out.append(os.path.join(dirpath, fn))
+    return sorted(out)
+
+
+def defaults_files():
+    """静态声明检查的完整集合：根 sdkconfig.defaults* + config/**/*.defaults。"""
+    return root_defaults_files() + config_defaults_files()
 
 
 def find_idf():
@@ -220,9 +260,9 @@ def main(argv):
         if defs_arg:
             files0 = [f for f in defs_arg.split(";") if f]
         else:
-            files0 = defaults_files()
+            files0 = shared_defaults_files()
         if not files0:
-            print("FAIL 找不到 sdkconfig.defaults*")
+            print("FAIL 找不到 sdkconfig.defaults* 或 config/**/*.defaults")
             return 1
         problems, allowed = check_landed(files0, gen_path, profile or "?")
         if problems is None:
@@ -248,7 +288,7 @@ def main(argv):
 
     files = defaults_files()
     if not files:
-        print("FAIL 找不到 sdkconfig.defaults*")
+        print("FAIL 找不到 sdkconfig.defaults* 或 config/**/*.defaults")
         return 1
 
     declared = []
@@ -256,7 +296,8 @@ def main(argv):
         for i, line in enumerate(open(f, encoding="utf-8", errors="replace"), 1):
             m = SYM_RE.match(line)
             if m:
-                declared.append((m.group(1), os.path.basename(f), i))
+                declared.append((m.group(1),
+                                 os.path.relpath(f, ROOT).replace(os.sep, "/"), i))
 
     idf = find_idf()
     if idf is None:

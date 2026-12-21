@@ -1,5 +1,9 @@
 menu "EHome BLE local management"
 
+    # Hidden together with the BLE master switch so a BLE-disabled build does
+    # not expose tuning knobs that have no effect.
+    depends on EHOME_BLE_ENABLED
+
     config EHOME_BLE_MGR_ADV_INTERVAL_MIN_MS
         int "Minimum advertising interval (ms)"
         range 100 10000

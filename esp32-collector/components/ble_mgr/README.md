@@ -41,29 +41,15 @@ esp_timer/esp_log）；其可判定逻辑（分片、鉴权门控、命令分发
 - 日志标签：`ble_mgr`（连接/广播/MTU/TX/丢弃原因）、`ble_worker`（命令开始/结束与耗时、
   队列满、陈旧事件丢弃）。
 
-## 所需 Kconfig（IDF；由集成方写入 sdkconfig.defaults）
+## 总开关与 Kconfig 来源
 
-```text
-CONFIG_BT_ENABLED=y
-CONFIG_BT_NIMBLE_ENABLED=y
-CONFIG_BT_CONTROLLER_ENABLED=y
-CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
-CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
-CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
-CONFIG_BT_NIMBLE_GATT_SERVER=y
-# 连接后 MTU exchange：GATT_CLIENT 在 IDF Kconfig 中依赖 ROLE_CENTRAL；
-# 只调用 ble_gattc_exchange_mtu（不发起 Central 连接/扫描）。
-CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
-CONFIG_BT_NIMBLE_GATT_CLIENT=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
-CONFIG_BT_NIMBLE_MAX_BONDS=1
-CONFIG_BT_NIMBLE_MAX_CCCDS=1
-CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
-CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL=y
-CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
-# 可选（EXPERIMENTAL，实测吞吐/共存后再决定）：
-# CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
-```
+BLE 本地管理由 `CONFIG_EHOME_BLE_ENABLED`（`main/Kconfig.projbuild`，依赖 `BT_NIMBLE_ENABLED`）控制；c6-*/s3p-* profile 由 `build_firmware.sh` 追加 `config/ble/esp32c6.defaults`（c6-*）或 `config/ble/esp32s3psram.defaults`（s3p-*），`EHOME_BLE=0` 关闭时本组件注册为空组件、不编译/不链接；`EHOME_BLE=1` 显式开启；s3-* 无 BLE 片段（`EHOME_BLE=1` 报错）。
+
+BLE/NimBLE Kconfig 的单一来源是上述片段，不在本 README 重复维护：
+- c6-*：`BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL`、NimBLE MSYS/ACL/EVT/GATT_MAX_PROCS 收缩、关闭 SMP/BLE5/DTM；
+- s3p-*：`BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL`（NimBLE host 放 PSRAM）、`BT_CTRL_BLE_MAX_ACT=2`、关闭 scan/DTM/SMP/BLE5；
+- 公共：`BT_ENABLED=y`、`BT_NIMBLE_ENABLED=y`、`BT_CONTROLLER_ENABLED=y`、Peripheral + Broadcaster + GATT server、连接后 MTU exchange 所需的 `ROLE_CENTRAL` + `GATT_CLIENT`、`MAX_CONNECTIONS=1`、`MAX_CCCDS=1`、`ATT_PREFERRED_MTU=256`、`HOST_TASK_STACK_SIZE=4096`；鉴权不使用 SMP，故不设 `MAX_BONDS`；
+- 未启用实验性 `BT_CTRL_RUN_IN_FLASH_ONLY`，使用标准 controller。
 
 本组件自己的 Kconfig（默认值即可，无需手改）：
 
@@ -76,8 +62,7 @@ CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
 - `CONFIG_EHOME_BLE_MGR_WORKER_PRIORITY` = 5
 - `CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH` = 4
 
-未开启 NimBLE 外设/广播/GATT server 时本组件仍可编译，但 `ble_mgr_init()`
-返回 `ESP_ERR_NOT_SUPPORTED`（stub 分支），不会静默假装可用。
+未开启 `CONFIG_EHOME_BLE_ENABLED` 时本组件是空组件，不编译/不链接；总开关打开但 NimBLE 外设/广播/GATT server 角色未启用时仍可编译，但 `ble_mgr_init()` 返回 `ESP_ERR_NOT_SUPPORTED`（stub 分支），不会静默假装可用。
 
 ## 集成顺序（main.c）
 
@@ -89,10 +74,7 @@ CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
 5. 构造 `ble_mgr_config_t`，调用 `ble_mgr_init(&cfg)`（不启动 host 任务）；
 6. `ble_mgr_start()`（启动 NimBLE host 任务；sync 后自动开始广播）。
 
-`main/CMakeLists.txt` 需把 `ble_mgr`（以及实现 ops 用到的 `cert_store`、
-`link_cfg`、`wifi_mgr` 等）加入 `REQUIRES`。注意当前 `main/device_link_wiring.c`
-已 include `cert_store.h`，但 `main/CMakeLists.txt` 尚未加入 `cert_store` 依赖
-（整机构建会报 `cert_store.h: No such file or directory`），集成时一并补齐。
+`main/CMakeLists.txt` 在 `CONFIG_EHOME_BLE_ENABLED=y` 时接入 `ble_mgr`/`ble_ota`（以及 ops 用到的 `cert_store`、`link_cfg`、`wifi_mgr` 等）依赖，当前仓库已完成接线；关闭时 `main.c` 的 BLE 段与对应组件都不编译。
 
 ### 鉴权密钥 provider
 

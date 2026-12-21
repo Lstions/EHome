@@ -15,6 +15,44 @@ menu "EHome Collector Configuration"
             ⚠ 仅在 MAC 读取失败时作为回退使用（app_state.c 的 generate_node_id）。
             正常路径下 node_id 由 MAC 派生（12 位十六进制），不是这个值。
 
+    menu "BLE Configuration"
+
+        config EHOME_BLE_ENABLED
+            bool "Enable BLE local management and BLE OTA"
+            default n
+            depends on BT_NIMBLE_ENABLED
+            help
+                Compile-time switch for the EHome BLE application components
+                (ble_mgr local management and ble_ota) and their configuration
+                menus. It does not, by itself, enable or disable the NimBLE
+                stack; the stack is governed by BT_ENABLED and
+                BT_NIMBLE_ENABLED.
+
+                Supported build entry point: build_firmware.sh with EHOME_BLE=0
+                or EHOME_BLE=1. The script manages the feature consistently: it
+                switches BT_ENABLED and BT_NIMBLE_ENABLED on or off together,
+                sets this switch, and appends or omits the target/model
+                defaults fragment (config/ble/esp32c6.defaults for c6-*,
+                config/ble/esp32s3psram.defaults for s3p-*) that carries the
+                BLE stack and board tuning values. Removing BLE completely
+                therefore requires this switch off together with
+                BT_ENABLED/BT_NIMBLE_ENABLED off and no BLE fragment appended;
+                leaving NimBLE enabled still builds the BLE stack and consumes
+                its buffers even when this switch is off.
+
+                Direct menuconfig builds must configure BT_ENABLED,
+                BT_NIMBLE_ENABLED and the fragment's tuning values manually.
+                Because this option depends on BT_NIMBLE_ENABLED, it is hidden
+                while BT/NimBLE is disabled. s3-* profiles have no BLE fragment
+                (no PSRAM, untested) and build with EHOME_BLE=0.
+
+                Enabled: ble_mgr (advertising, GATT commands, status) and
+                ble_ota (BLE OTA) are built together with their configuration
+                menus. Disabled: these EHome BLE application components are
+                compiled out (no ble_mgr/ble_ota sources or objects).
+
+    endmenu
+
     menu "Model Configuration"
 
         # WS-A: model dimension = same SoC, with or without PSRAM.  The build
@@ -56,15 +94,6 @@ menu "EHome Collector Configuration"
                 off does NOT turn the lwIP IPv6 stack off -- a future profile
                 that ships with IPv6 disabled MUST explicitly pin
                 CONFIG_LWIP_IPV6=n in its defaults file.
-
-        config COLLECTOR_BLE
-            bool "Enable BLE (reserved for future provisioning)"
-            default n
-            help
-                Reserved budget switch for future BLE provisioning / status /
-                OTA.  Not implemented in this phase: enabling it only records
-                the intent and reserves 48-64 KiB of internal RAM in the
-                capacity plan.
 
     endmenu
 

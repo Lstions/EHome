@@ -258,6 +258,28 @@ Profiles:
   s3p-n16  ESP32-S3 with PSRAM + 16MB flash
   all      Build all profiles
 
+BLE switch:
+  EHOME_BLE=0|1  compile-time BLE master switch (CONFIG_EHOME_BLE_ENABLED).
+    Unset: keep the profile default -- BLE on for c6-n8/c6-n16/s3p-n8/s3p-n16,
+           off for s3-n8/s3-n16.
+    1:     append the target BLE defaults fragment to SDKCONFIG_DEFAULTS:
+           config/ble/esp32c6.defaults for c6-*, config/ble/esp32s3psram.defaults
+           for s3p-*.  The fragment is placed before EXTRA_SDKCONFIG_DEFAULTS so
+           that file can still override individual BLE values.  Not supported
+           for s3-* (no PSRAM, untested, no fragment) -- that is an error; `all`
+           includes s3-* and is rejected with EHOME_BLE=1 as well.
+    0:     do not append the BLE fragment (BLE compiled out).
+    Any other value is an error, but --help/--version are read-only queries and
+    still answer even with a bad value.  A missing BLE fragment is an error,
+    never skipped silently.
+    A reused build tree's sdkconfig counts as BLE on when it contains any of
+    CONFIG_EHOME_BLE_ENABLED=y, CONFIG_BT_ENABLED=y or
+    CONFIG_BT_NIMBLE_ENABLED=y (including older trees without the first
+    marker).  If that state disagrees with the requested BLE value -- or BLE=1
+    is requested without all three markers -- only that sdkconfig is deleted
+    and regenerated from the defaults chain; the rest of the build directory
+    is kept.
+
 Backend device link (required):
   ⭐ 2026-10-08（§194）：**MQTT 已彻底移除** —— 3.0 TCP+TLS 是**唯一**上行通道。
   ⇒ 构建前必须给 3.0 的 host/端口；地址编译进固件、无运行期覆盖。
@@ -382,10 +404,46 @@ profile_settings() {
     esac
 }
 
+# BLE is enabled by default only for profiles with a verified BLE defaults
+# fragment (c6-* and s3p-*).  s3-* has no BLE fragment: the board has no PSRAM
+# and BLE was not tested there, so it stays off.
+profile_ble_default() {
+    case "$1" in
+        c6-n8|c6-n16|s3p-n8|s3p-n16) printf '1\n' ;;
+        s3-n8|s3-n16) printf '0\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Defaults fragment for a profile's BLE configuration.  Empty output means
+# the profile has no BLE fragment (s3-*).
+profile_ble_fragment() {
+    case "$1" in
+        c6-*)  printf '%s\n' "$PROJECT_DIR/config/ble/esp32c6.defaults" ;;
+        s3p-*) printf '%s\n' "$PROJECT_DIR/config/ble/esp32s3psram.defaults" ;;
+        s3-*)  printf '' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Resolve EHOME_BLE (unset = profile default, 0/1 = explicit) to 0/1.
+resolve_ble_state() {
+    local profile="$1" default_state
+    default_state="$(profile_ble_default "$profile")" || return 1
+    case "${EHOME_BLE:-}" in
+        "")  printf '%s\n' "$default_state" ;;
+        0|1) printf '%s\n' "$EHOME_BLE" ;;
+        *)
+            echo "ERROR: EHOME_BLE must be 0 or 1 (got '${EHOME_BLE}')" >&2
+            return 2
+            ;;
+    esac
+}
+
 build_profile() {
     local profile="$1"
     local settings target flash_profile model_defaults model_psram build_dir sdkconfig defaults lock_file
-    local _model_defaults _model_switch_defaults
+    local _model_defaults _model_switch_defaults _ble_state _ble_fragment _ble_reason
 
     settings="$(profile_settings "$profile")" || {
         echo "Unknown firmware profile: $profile" >&2
@@ -393,6 +451,27 @@ build_profile() {
         return 2
     }
     read -r target flash_profile model_defaults model_psram <<<"$settings"
+
+    # Resolve the BLE switch early: it decides whether the BLE defaults
+    # fragment joins the SDKCONFIG_DEFAULTS chain below.
+    _ble_state="$(resolve_ble_state "$profile")" || return $?
+
+    # s3-* has no BLE fragment (no PSRAM, untested).  Rejecting EHOME_BLE=1
+    # explicitly is safer than building a "BLE" image that silently lacks BLE
+    # because there was no fragment to append.
+    _ble_fragment=""
+    if [[ "$_ble_state" == "1" ]]; then
+        _ble_fragment="$(profile_ble_fragment "$profile")"
+        if [[ -z "$_ble_fragment" ]]; then
+            echo "ERROR: $profile: EHOME_BLE=1 is not supported: s3-* has no BLE defaults fragment (no PSRAM, BLE untested)." >&2
+            return 2
+        fi
+        if [[ ! -f "$_ble_fragment" ]]; then
+            echo "ERROR: $profile: BLE defaults fragment not found: $_ble_fragment" >&2
+            echo "       EHOME_BLE=1 requires the target's BLE fragment; refusing to skip it silently." >&2
+            return 1
+        fi
+    fi
 
     build_dir="$BUILD_ROOT/$profile"
     sdkconfig="$build_dir/sdkconfig"
@@ -442,6 +521,41 @@ build_profile() {
     #   ⚠ 教训：删一个块时，要检查块里是否夹带了**与本块主题无关**的副作用语句。
     mkdir -p "$build_dir"
 
+    # Reusing a build tree must not silently pin the old BLE state: kconfgen
+    # treats values already recorded in sdkconfig as user-set, and those win
+    # over sdkconfig.defaults.
+    #
+    # A sdkconfig counts as BLE on when it has any of
+    #   CONFIG_EHOME_BLE_ENABLED=y, CONFIG_BT_ENABLED=y, CONFIG_BT_NIMBLE_ENABLED=y.
+    # Older trees predate CONFIG_EHOME_BLE_ENABLED and only carry the BT/NimBLE
+    # markers, so they are still BLE on (not "BLE off").  When BLE=0 is requested
+    # and any marker is present, remove sdkconfig.
+    #
+    # For BLE=1 all three markers must already be present: an old BLE-on tree
+    # lacks CONFIG_EHOME_BLE_ENABLED=y and a BLE-off tree lacks the BT/NimBLE
+    # markers; in both cases the fragment's values would not be applied, so
+    # sdkconfig must be regenerated from the defaults chain.
+    #
+    # Only sdkconfig is removed; the rest of the build directory is kept.
+    if [[ -f "$sdkconfig" ]]; then
+        _ble_reason=""
+        if [[ "$_ble_state" == "0" ]]; then
+            if grep -qE '^CONFIG_EHOME_BLE_ENABLED=y|^CONFIG_BT_ENABLED=y|^CONFIG_BT_NIMBLE_ENABLED=y' "$sdkconfig"; then
+                _ble_reason="existing sdkconfig still has a BLE-on marker (EHOME_BLE_ENABLED/BT_ENABLED/BT_NIMBLE_ENABLED)"
+            fi
+        else
+            if ! grep -qE '^CONFIG_EHOME_BLE_ENABLED=y' "$sdkconfig" \
+                    || ! grep -qE '^CONFIG_BT_ENABLED=y' "$sdkconfig" \
+                    || ! grep -qE '^CONFIG_BT_NIMBLE_ENABLED=y' "$sdkconfig"; then
+                _ble_reason="existing sdkconfig is missing a BLE-on marker (need EHOME_BLE_ENABLED=y, BT_ENABLED=y, BT_NIMBLE_ENABLED=y)"
+            fi
+        fi
+        if [[ -n "$_ble_reason" ]]; then
+            echo "==> $profile: $_ble_reason; removing $sdkconfig so defaults regenerate it" >&2
+            rm -f "$sdkconfig"
+        fi
+    fi
+
     # 型号开关是 profile 的显式语义（s3p = 带 PSRAM 的型号）注入链尾，
     # 防止"profile 叫 s3p、Kconfig 却报非 PSRAM 型号"的静默漂移。
     # 板上是否真有 PSRAM 仍由 app_state.c 运行时 heap_caps 探测决定，二者缺一不可。
@@ -454,6 +568,14 @@ build_profile() {
     # ⭐ 2026-10-08（§194）：原先这里链尾还拼了 $_broker_defaults（MQTT broker）。
     #   MQTT 已移除 ⇒ 该变量不存在，拼接也必须删（否则 set -u 下直接爆 unbound）。
     defaults="$defaults;$PROJECT_DIR/config/flash/$flash_profile.defaults"
+
+    # Append the BLE fragment only when BLE is on, and before
+    # EXTRA_SDKCONFIG_DEFAULTS so a user override file can still change an
+    # individual BLE value.  Missing fragments were rejected above.
+    if [[ "$_ble_state" == "1" ]]; then
+        defaults="$defaults;$_ble_fragment"
+    fi
+
     if [[ -n "${EXTRA_SDKCONFIG_DEFAULTS:-}" ]]; then
         defaults="$defaults;$EXTRA_SDKCONFIG_DEFAULTS"
         # sdkconfig takes precedence over sdkconfig.defaults.  An explicit
@@ -710,15 +832,44 @@ main() {
         return 2
     fi
 
-    if [[ "$profile" != "-h" && "$profile" != "--help" && -n "$profile" ]]; then
-        init_idf_py || return $?
-        local _idf_ver
-        _idf_ver="$(idf_version_string)"
-        echo "==> ESP-IDF: ${_idf_ver:-unknown}  (IDF_PATH=$IDF_PATH, build root=$BUILD_ROOT)"
-        # 版本是构建的**输入**：解析失败就别开始编（30 分钟后才发现不值得）。
-        resolve_fw_version || return $?
-        print_fw_version 1
+    # --help / no args are read-only queries: answer them before validating
+    # EHOME_BLE so a bad environment value cannot block --help or --version.
+    if [[ "$profile" == "-h" || "$profile" == "--help" || -z "$profile" ]]; then
+        usage
+        return 0
     fi
+
+    # EHOME_BLE selects whether the target BLE defaults fragment is appended.
+    # Validate after the read-only paths above; a build still rejects anything
+    # other than unset/0/1 instead of silently treating a typo as "unset".
+    case "${EHOME_BLE:-}" in
+        ""|0|1) ;;
+        *)
+            echo "ERROR: EHOME_BLE must be 0 or 1 (got '${EHOME_BLE:-}')" >&2
+            usage >&2
+            return 2
+            ;;
+    esac
+
+    # s3-* has no BLE defaults fragment (no PSRAM, untested), so EHOME_BLE=1
+    # is a configuration error there rather than a fragment-less build.  `all`
+    # includes s3-*, so it is rejected with EHOME_BLE=1 as well.
+    if [[ "${EHOME_BLE:-}" == "1" ]]; then
+        case "$profile" in
+            s3-n8|s3-n16|all)
+                echo "ERROR: EHOME_BLE=1 is not supported for '$profile': s3-* profiles have no BLE defaults fragment (no PSRAM, BLE untested)." >&2
+                return 2
+                ;;
+        esac
+    fi
+
+    init_idf_py || return $?
+    local _idf_ver
+    _idf_ver="$(idf_version_string)"
+    echo "==> ESP-IDF: ${_idf_ver:-unknown}  (IDF_PATH=$IDF_PATH, build root=$BUILD_ROOT)"
+    # 版本是构建的**输入**：解析失败就别开始编（30 分钟后才发现不值得）。
+    resolve_fw_version || return $?
+    print_fw_version 1
 
     case "$profile" in
         all)
@@ -731,9 +882,6 @@ main() {
             ;;
         c6-n8|c6-n16|s3-n8|s3-n16|s3p-n8|s3p-n16)
             build_profile "$profile"
-            ;;
-        -h|--help|'')
-            usage
             ;;
         *)
             echo "Unknown firmware profile: $profile" >&2

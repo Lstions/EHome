@@ -34,6 +34,7 @@ node_modules/
 # （软链指向绝对路径 /mnt/storage/... ，换机器即失效）。
 node_modules
 dist/
+dist-dev/
 .env
 .env.local
 
