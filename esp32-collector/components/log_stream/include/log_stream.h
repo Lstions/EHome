@@ -5,8 +5,9 @@
  * Native ESP-IDF v6 esp_log calls are captured before UART formatting through a
  * link wrapper, while preserving the original ESP-IDF backend. Explicit
  * log_stream_emit() diagnostics and native logs share one bounded, non-blocking
- * capture ring. Disabled mode runs no TX task, emits no stream traffic, and
- * captures no entries; fixed ring/TX/control storage remains statically resident.
+ * capture ring. Disabled mode emits no stream traffic and captures no entries;
+ * the TX task is created once on first start and stays resident/parked while
+ * disabled, and fixed ring/TX/control storage remains statically resident.
  */
 #ifndef LOG_STREAM_H
 #define LOG_STREAM_H

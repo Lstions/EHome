@@ -1,12 +1,12 @@
 # 固件OTA
 
 > **状态**: 已实现（v2.2 交付 99.9% 可靠性闭环：HTTPS + SHA256 + A/B 分区 + mark-valid 自动回滚 + Hello 自动完成；36 故障点全闭环）
-> **版本**: v3.7
-> **日期**: 2026-11-18
+> **版本**: v3.8
+> **日期**: 2026-12-18
 > **回滚能力边界（v3.7）**: 应用侧“确认”逻辑已就位，且判据**全部本地可达成**；自动回滚本身由
 > `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` 编进 **bootloader.bin**，只有整片烧录 / 现场重烧过的
 > 设备才具备。**未重烧设备没有自动回滚**（见 §8）。
-> **关联**: [总体设计.md](总体设计.md) | [节点.md](节点.md) | [../协议/二进制帧协议.md](../协议/二进制帧协议.md)
+> **关联**: [总体设计.md](总体设计.md) | [节点.md](节点.md) | [../协议/二进制帧协议.md](../协议/二进制帧协议.md) | [配置事务确定性设计-2026-10-05.md](配置事务确定性设计-2026-10-05.md)
 
 ## 1. 功能概述
 
@@ -126,15 +126,28 @@ API 层：`handler_ota_vendor_user_test.go` 的 `TestOTA_CancelTask_InvalidID`(1
 |--------|------|
 | 后端 | internal/ota/ota.go（状态机/取消闸门）、internal/api/handler_ota.go（取消路由 + 409 映射）、firmware_download_ticket.go |
 | 前端 | views/firmware/FirmwareManage.vue、views/node/NodeDetail.vue、views/node/NodeOverview.vue、stores/ |
-| 固件 | components/ota/（下载/校验/回滚）、components/frame/frame_codec.h（MSG 表：**无取消消息**）、A/B 分区表 partitions_*.csv |
+| 固件 | components/ota/（下载/校验/回滚、常驻任务与单槽命令邮箱）、components/frame/frame_codec.h（MSG 表：**无取消消息**）、A/B 分区表 partitions_*.csv |
 
 Kconfig 三组合：生产 HTTPS + CRT bundle / 内网自签 cert / 开发降级（生产模式检测到降级必须拒绝）。
+
+### 6.1 固件侧任务生命周期与命令邮箱（2026-12-18）
+
+HTTP OTA 的下载/写入任务（`ota_task`）使用静态 TCB/栈，首次 `ota_start()` 创建后常驻，不再自删除或按次重建；BLE 本地 OTA 仍由 `ota_local` 与 `ble_ota` 的独立写入任务承担，不涉及 `ota_task`。与 scheduler/log_stream 的统一生命周期约束见 [配置事务确定性设计-2026-10-05.md](配置事务确定性设计-2026-10-05.md) §12。
+
+- **启动与互斥**：`ota_start()` 先原子占用 `s_upgrading`，再检查 `ota_local_active()`（保持与 BLE 本地 OTA 的双向互斥顺序），确保常驻任务已创建后把命令写入单槽邮箱并通知任务。`ota_start()` 接管 `cmd` 所有权，所有拒绝路径都会释放 `cmd`。
+- **单槽邮箱**：邮箱只保留一个待处理命令（`s_pending_cmd`，原子指针 + 任务通知，临界区保证双核可见性）；任务被通知唤醒后原子取走命令并先清空邮箱槽，再用局部命令执行既有的 3 次重试、下载、校验与写分区流程。任务通知采用计数锁存，不丢唤醒。
+- **失败/重试耗尽**：完成 NVS 状态复位（`NONE`）、进度上报并释放命令后，**最后**清 `s_upgrading` 再回到等待；因此新 `ota_start()` 看到空闲时旧命令已完全释放、邮箱已空。失败后快速（<1 s）重试只复用已存在的常驻任务，不涉及任务删除或 TCB 复用。
+- **成功路径**：设置下次启动分区 → 记录栈水位 → 上报进度 → 释放命令 → 延时 1 s → `esp_restart()`；不回到循环、不清 `s_upgrading`（重启后由启动确认流程接管）。
+- **状态与观测**：`ota_is_upgrading()` / `ota_http_is_upgrading()` 语义不变；`uxTaskGetStackHighWaterMark` 变为跨多次 OTA 的历史最小剩余（保守最坏值），栈水位日志据此解读。
+
+C6-n8 真机回归（2.10.0）：HTTP OTA 下载失败经 3 次失败耗尽（2 s/4 s 重试）后任务置为 failed；恢复固件文件后 0.01 s 内快速重试成功（下载约 1.8 MB、SHA-256 校验、切换启动分区、重启从 `ota_0` 启动并由 Hello 自动标记成功）；BLE OTA 全流程回归通过（1,819,744 B/94.9 s、`OTA_END` verified=1、重启 `ota_1`、30 s 本地确认 PASSED、certs 与 NVS 保留）；全程无 panic/WDT/assert。
 
 ## 7. 验收标准
 
 - [x] 上传 → 建任务 → 下载进度 → 校验 → 重启 → Hello 自动完成（实机 E2E）
 - [x] 确认 → otadata `VALID` → 复位不回退（2026-11-19 真机全链路：2.8.0 → 2.9.0，证据见 [沙箱验证报告](../验证/固件与平台更新机制-沙箱验证-2026-11-18.md) §16）
 - [x] 失败注入：checksum 错 → 失败 + 不切换分区
+- [x] 节点侧常驻任务与单槽命令邮箱（2026-12-18，C6-n8 2.10.0 真机）：HTTP OTA 失败重试/耗尽与 0.01 s 快速重试成功；BLE OTA 全流程回归通过（1,819,744 B/94.9 s，`OTA_END` verified=1，重启 `ota_1`，30 s 本地确认 PASSED，certs/NVS 保留）；无 panic/WDT
 - [x] 并发 OTA → supersede 语义
 - [x] 帧丢失恢复：progress 丢帧不影响终态
 - [x] 下载票据鉴权（非登录访问 401/403）
@@ -155,3 +168,5 @@ Kconfig 三组合：生产 HTTPS + CRT bundle / 内网自签 cert / 开发降级
   bootloader 仍是旧固件的设备**不具备**自动回滚，须现场重烧（方案 D-1 / M3b）。
 - **回滚触发条件对已确认镜像是“无回滚”**：镜像已被标 `VALID` 后，后续复位不会再退回旧分区；
   此时“能跑但确定不可用”只能靠主动 invalid（且要求另一分区有可用镜像，否则退化为普通复位）。
+- **修复后未复测范围**：S3P-n16 仅完成构建、静态门禁与 host tests，真机未复测（C6-n8 已真机回归）。
+- **HTTP OTA 成功确认日志采集空窗**：2026-12-18 C6 回归中未采集到 `boot validation PASSED`/`App marked valid` 串口行；以重启复核从 `ota_0` 启动、无 `PENDING_VERIFY`、certs epoch1、`pending_crashes` 保持 4 作为镜像已标记 valid 的证据。

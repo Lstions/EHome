@@ -48,10 +48,8 @@ _Static_assert(SCHED_MAX_CHANNELS >= 4,
 #define SCHED_TASK_PRIORITY 5
 #define SCHED_TASK_CORE     0
 
-/* ESP-IDF's task creation API has no "create suspended" primitive. The task
- * therefore waits in a dormant prepared state until scheduler_activate().
- * A finite timeout prevents a failed/cancelled transaction from leaking it. */
-#define SCHED_PREPARE_TIMEOUT_MS 5000
+/* The scheduler task is created once by scheduler_init() and stays resident:
+ * it parks on a task notification while stopped and never deletes itself. */
 
 /* === Error codes === */
 typedef enum {
@@ -126,21 +124,36 @@ typedef struct {
 } scheduler_queues_t;
 
 /* === Public API === */
+/* Idempotent: creates the static event group and the resident parked task on
+ * the first call; later calls park it and clear channel/preparation state
+ * without ever reusing the static TCB. */
 void scheduler_init(void);
 sched_err_t scheduler_start(const scheduler_queues_t *queues);
 sched_err_t scheduler_start_manifest(const scheduler_queues_t *queues,
                                      const config_manifest_t *manifest);
-/* Prepare channels and create a dormant task. scheduler_activate() is a
- * no-fail publication step used only after the manifest commit succeeds. */
+/* Prepare channels on a stopped, confirmed-parked task (no task creation).
+ * Returns SCHED_ERR_BUS while running or before stop is confirmed,
+ * SCHED_ERR_DUPLICATE when already prepared, SCHED_ERR_INVALID for bad
+ * arguments/channels. scheduler_activate() is the no-fail publication step
+ * used only after the manifest commit succeeds. */
 sched_err_t scheduler_prepare(const scheduler_queues_t *queues,
                               const config_manifest_t *manifest);
+/* Publishes RUNNING only when prepared and not already running; wakes task. */
 void scheduler_activate(void);
+/* Stops via request-ack handshake. Once the task is confirmed parked (or was
+ * already parked), clears channel active flags and s_prepared. A timeout
+ * returns SCHED_ERR_BUS without deleting the task; a later stop may retry. */
 sched_err_t scheduler_stop(void);
 sched_err_t scheduler_add_channel(const config_channel_t *channel);
 sched_err_t scheduler_remove_channel(uint32_t channel_id);
 sched_err_t scheduler_update_channel(const config_channel_t *channel);  /* v2.4: in-place update */
-sched_err_t scheduler_pause(void);   /* v2.4: pause task loop, preserve channel state */
-sched_err_t scheduler_resume(const scheduler_queues_t *queues);  /* v2.4: resume after pause */
+/* Pause only when running: stops the loop while preserving channels, queues and
+ * s_prepared. Returns SCHED_ERR_INVALID if not running, SCHED_ERR_BUS on
+ * handshake timeout. */
+sched_err_t scheduler_pause(void);
+/* Resume only when prepared and not running: validates/updates queues and wakes
+ * the resident task without recreating it. */
+sched_err_t scheduler_resume(const scheduler_queues_t *queues);
 bool scheduler_is_running(void);
 uint8_t scheduler_get_channel_count(void);
 

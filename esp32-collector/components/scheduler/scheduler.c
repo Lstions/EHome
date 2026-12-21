@@ -4,8 +4,9 @@
  *
  * Every channel (UART / I2C / SPI) is sampled by posting a CMD_SAMPLE
  * descriptor to the injected command queue.  A single bus-worker task drains the queue
- * and performs the actual bus transactions, eliminating per-bus special
- * cases and the race-prone vTaskDelete in scheduler_stop.
+ * and performs the actual bus transactions, eliminating per-bus special cases.
+ * The scheduler task itself is created once by scheduler_init() and stays
+ * resident, parking on a notification while stopped.
  *
  * v2.3: channels with edge_devices use a three-level loop
  *       (channel → edge_device → command) with independent per-command timing.
@@ -24,6 +25,7 @@
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "driver/uart.h"
@@ -60,14 +62,20 @@ static inline bool sched_channels_ready(void)
 static TaskHandle_t    s_task_handle;
 static volatile bool   s_running;
 static volatile bool   s_prepared;
+static volatile bool   s_stopped_confirmed = true;
 static scheduler_queues_t s_queues;
 static volatile uint32_t s_min_queue_spaces;
 static scheduler_queue_metrics_t s_queue_metrics;
 
+#define SCHED_TASK_STOPPED_BIT BIT0
+#define SCHED_STOP_TIMEOUT_MS  1000
+static StaticEventGroup_t s_sched_events_storage;
+static EventGroupHandle_t s_sched_events;
+
 /* 调度任务的**静态**栈与 TCB（2026-10-05）。
  *
- * 为什么必须静态：配置事务的流程是 prepare(停调度任务) -> apply_scheduler(重建任务)，
- * 也就是**每次配置同步都会销毁再创建一个 4096 字节栈的任务**。
+ * 为什么必须静态：配置事务的流程是 prepare(停调度任务) -> apply_scheduler(重新准备)，
+ * 早期实现**每次配置同步都会销毁再创建一个 4096 字节栈的任务**。
  * 反复 alloc/free 同尺寸块正是制造堆碎片的经典手法；一旦堆里没有 4096 的
  * **连续**块，xTaskCreatePinnedToCore 就失败 -> apply_scheduler 返回 ESP_FAIL
  * -> 整个配置事务回滚 -> 设备永久上报 success=false。
@@ -208,6 +216,62 @@ static uart_port_t route_uart_port(const config_channel_t *ch)
 static void sched_free_channel_commands(sched_channel_t *c);
 static void sched_free_all_commands(void);
 
+/* Stop request-ack handshake: running=false -> clear stopped bit -> notify ->
+ * wait for the resident task to confirm it is parked. */
+static bool scheduler_wait_stopped(void)
+{
+    s_running = false;
+    if (s_stopped_confirmed) return true;
+    if (!s_task_handle || !s_sched_events) return false;
+
+    xEventGroupClearBits(s_sched_events, SCHED_TASK_STOPPED_BIT);
+    xTaskNotifyGive(s_task_handle);
+    EventBits_t bits = xEventGroupWaitBits(
+        s_sched_events, SCHED_TASK_STOPPED_BIT, pdFALSE, pdTRUE,
+        pdMS_TO_TICKS(SCHED_STOP_TIMEOUT_MS));
+    if ((bits & SCHED_TASK_STOPPED_BIT) == 0) {
+        ESP_LOGE(TAG, "scheduler task did not stop");
+        return false;
+    }
+    s_stopped_confirmed = true;
+    return true;
+}
+
+/* First call creates the static event group and the resident task; later calls
+ * reuse the same TCB/stack and never recreate it. */
+static bool scheduler_task_ensure_started(void)
+{
+    if (s_sched_events == NULL) {
+        s_sched_events = xEventGroupCreateStatic(&s_sched_events_storage);
+    }
+    if (s_sched_events == NULL) {
+        ESP_LOGE(TAG, "scheduler event group create FAILED (static)");
+        return false;
+    }
+    if (s_task_handle != NULL) return true;
+
+    s_running = false;
+    s_prepared = false;
+    s_stopped_confirmed = true;
+    s_task_handle = xTaskCreateStaticPinnedToCore(
+        scheduler_task, "scheduler", SCHED_TASK_STACK_WORDS, NULL,
+        SCHED_TASK_PRIORITY, s_sched_stack, &s_sched_tcb, SCHED_TASK_CORE);
+    if (s_task_handle == NULL) {
+        /* 静态分配后这一路径理论上不可达（栈与 TCB 都在 .bss 中）。
+         * 保留它作为兜底，并把内存实况打出来 —— 若真的触发，说明问题不在堆。 */
+        ESP_LOGE(TAG, "scheduler task create FAILED (static): need %d bytes; "
+                      "free=%u largest=%u min_ever=%u (internal) | free=%u largest=%u (total)",
+                 SCHED_TASK_STACK,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        return false;
+    }
+    return true;
+}
+
 void scheduler_init(void)
 {
 #if COLLECTOR_MEM_PSRAM_ENABLED
@@ -225,13 +289,18 @@ void scheduler_init(void)
         }
     }
 #endif
+    /* Idempotent: park/confirm the existing resident task instead of reusing
+     * the static TCB. A repeated init must not call xTaskCreateStaticPinnedToCore. */
+    if (scheduler_task_ensure_started() && !scheduler_wait_stopped()) {
+        ESP_LOGE(TAG, "scheduler task did not park during init");
+        return;
+    }
+    s_running     = false;
+    s_prepared    = false;
     if (sched_channels_ready()) {
         sched_free_all_commands();   /* 先释放动态指令数组，再清零（顺序不可颠倒） */
         memset(s_channels, 0, SCHED_CHANNELS_BYTES);
     }
-    s_running     = false;
-    s_prepared    = false;
-    s_task_handle = NULL;
     s_min_queue_spaces = CMD_QUEUE_DEPTH;
     memset(&s_queue_metrics, 0, sizeof(s_queue_metrics));
 }
@@ -246,7 +315,12 @@ static bool queues_valid(const scheduler_queues_t *queues)
 sched_err_t scheduler_prepare(const scheduler_queues_t *queues,
                               const config_manifest_t *manifest)
 {
-    if (s_task_handle || s_prepared) return SCHED_ERR_DUPLICATE;
+    if (!s_task_handle || !s_sched_events) {
+        ESP_LOGE(TAG, "scheduler not initialized, cannot prepare");
+        return SCHED_ERR_NOT_INIT;
+    }
+    if (s_running || !s_stopped_confirmed) return SCHED_ERR_BUS;
+    if (s_prepared) return SCHED_ERR_DUPLICATE;
     if (!queues_valid(queues) || !manifest || !sched_channels_ready()) {
         ESP_LOGE(TAG, "invalid queues or manifest, cannot prepare");
         return SCHED_ERR_INVALID;
@@ -265,33 +339,16 @@ sched_err_t scheduler_prepare(const scheduler_queues_t *queues,
         }
     }
 
-    s_running = false;
     s_prepared = true;
-    s_task_handle = xTaskCreateStaticPinnedToCore(
-        scheduler_task, "scheduler", SCHED_TASK_STACK_WORDS, NULL,
-        SCHED_TASK_PRIORITY, s_sched_stack, &s_sched_tcb, SCHED_TASK_CORE);
-    if (s_task_handle == NULL) {
-        /* 静态分配后这一路径理论上不可达（栈与 TCB 都在 .bss 中）。
-         * 保留它作为兜底，并把内存实况打出来 —— 若真的触发，说明问题不在堆。 */
-        ESP_LOGE(TAG, "scheduler task create FAILED (static): need %d bytes; "
-                      "free=%u largest=%u min_ever=%u (internal) | free=%u largest=%u (total)",
-                 SCHED_TASK_STACK,
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-        s_prepared = false;
-        sched_free_all_commands();
-        memset(s_channels, 0, SCHED_CHANNELS_BYTES);
-        return SCHED_ERR_NOT_INIT;
-    }
     return SCHED_OK;
 }
 
 void scheduler_activate(void)
 {
-    if (s_prepared && s_task_handle) s_running = true;
+    if (!s_prepared || s_running || !s_task_handle) return;
+    s_running = true;
+    s_stopped_confirmed = false;
+    xTaskNotifyGive(s_task_handle);
 }
 
 sched_err_t scheduler_start_manifest(const scheduler_queues_t *queues,
@@ -310,22 +367,10 @@ sched_err_t scheduler_start(const scheduler_queues_t *queues)
 
 sched_err_t scheduler_stop(void)
 {
-    s_running = false;
+    if (!scheduler_wait_stopped()) return SCHED_ERR_BUS;
     s_prepared = false;
 
-    if (s_task_handle) {
-        /* Wait for the task to notice s_running==false and exit its loop. */
-        for (int i = 0; i < 100 && eTaskGetState(s_task_handle) != eDeleted; i++) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        if (eTaskGetState(s_task_handle) != eDeleted) {
-            ESP_LOGE(TAG, "scheduler task did not stop");
-            return SCHED_ERR_BUS;
-        }
-        s_task_handle = NULL;
-    }
-
-    /* Now safe to clear channel state — no task is reading it. */
+    /* 已确认任务停在 PARKED：此刻清通道状态不会被调度任务并发读取。 */
     if (!sched_channels_ready()) return SCHED_OK;
     for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
         s_channels[i].active = false;
@@ -338,44 +383,33 @@ sched_err_t scheduler_stop(void)
  * Caller must call scheduler_resume() to restart the task. */
 sched_err_t scheduler_pause(void)
 {
-    s_running = false;
-    s_prepared = false;
-    if (s_task_handle) {
-        for (int i = 0; i < 100 && eTaskGetState(s_task_handle) != eDeleted; i++) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        if (eTaskGetState(s_task_handle) != eDeleted) return SCHED_ERR_BUS;
-        s_task_handle = NULL;
-    }
-    /* Channel state preserved — s_channels[].active untouched */
+    if (!s_running) return SCHED_ERR_INVALID;
+    if (!scheduler_wait_stopped()) return SCHED_ERR_BUS;
+    /* Channel state, queues and s_prepared preserved for scheduler_resume(). */
     return SCHED_OK;
 }
 
-/* v2.4: Resume after pause — recreates the task without reloading channels. */
+/* Resume after pause — wakes the resident task without reloading channels. */
 sched_err_t scheduler_resume(const scheduler_queues_t *queues)
 {
-    if (s_task_handle) return SCHED_ERR_DUPLICATE;
+    if (s_running) return SCHED_ERR_DUPLICATE;
+    if (!s_prepared) return SCHED_ERR_INVALID;
+    if (!s_stopped_confirmed) return SCHED_ERR_BUS;
+    if (!s_task_handle) return SCHED_ERR_NOT_INIT;
     if (queues) {
+        if (!queues_valid(queues)) {
+            ESP_LOGE(TAG, "invalid queues, cannot resume");
+            return SCHED_ERR_INVALID;
+        }
         s_queues = *queues;
     }
-    if (s_queues.uart0_cmd_queue == NULL && s_queues.uart1_cmd_queue == NULL &&
-        s_queues.uart2_cmd_queue == NULL &&
-        s_queues.spi_cmd_queue == NULL && s_queues.i2c_cmd_queue == NULL) {
+    if (!queues_valid(&s_queues)) {
         ESP_LOGE(TAG, "all queues are NULL, cannot resume");
         return SCHED_ERR_INVALID;
     }
     s_running = true;
-    /* 同样用静态分配（见文件内 SCHED_TASK_STACK_WORDS 处的说明）。 */
-    s_task_handle = xTaskCreateStaticPinnedToCore(
-        scheduler_task, "scheduler", SCHED_TASK_STACK_WORDS, NULL,
-        SCHED_TASK_PRIORITY, s_sched_stack, &s_sched_tcb, SCHED_TASK_CORE);
-    if (s_task_handle == NULL) {
-        ESP_LOGE(TAG, "scheduler task resume FAILED (static); free=%u largest=%u (internal)",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        s_running = false;
-        return SCHED_ERR_NOT_INIT;
-    }
+    s_stopped_confirmed = false;
+    xTaskNotifyGive(s_task_handle);
     return SCHED_OK;
 }
 
@@ -899,92 +933,92 @@ static void schedule_v1_channel(sched_channel_t *ch, TickType_t now,
 static void scheduler_task(void *p)
 {
     (void)p;
-    TickType_t wake = xTaskGetTickCount();
-    uint32_t queue_full_count = 0;
-    uint32_t total_samples = 0;
-
-    TickType_t prepared_at = xTaskGetTickCount();
-    while (s_prepared && !s_running &&
-           xTaskGetTickCount() - prepared_at < pdMS_TO_TICKS(SCHED_PREPARE_TIMEOUT_MS)) {
-        vTaskDelay(pdMS_TO_TICKS(1));
-    }
-    if (!s_running) s_prepared = false;
-    while (s_running) {
-        /* P3-1: Dynamic tick — use 1ms when any channel needs <100ms interval,
-         * otherwise use 10ms to save CPU.  Checked every iteration because
-         * channel configuration may change at runtime. */
-        bool has_fast_channel = false;
-        for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-            if (!s_channels[i].active) continue;
-            if (s_channels[i].config.interval_ms < 100) {
-                has_fast_channel = true;
-                break;
-            }
-            /* Also check per-command intervals in v2 edge_device channels */
-            for (int ed = 0; ed < s_channels[i].edge_device_count; ed++) {
-                for (int ci = 0; ci < s_channels[i].edge_devices[ed].command_count; ci++) {
-                    if (s_channels[i].edge_devices[ed].commands[ci].interval_ms < 100) {
-                        has_fast_channel = true;
-                        break;
+    for (;;) {
+        if (!s_running) {
+            /* 确认已进入 PARKED：不触碰通道/队列，等待下一次 activate/resume。 */
+            xEventGroupSetBits(s_sched_events, SCHED_TASK_STOPPED_BIT);
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        /* 每次进入 RUNNING 重置 wake：长时间 PARKED 后不追赶空转。 */
+        TickType_t wake = xTaskGetTickCount();
+        uint32_t queue_full_count = 0;
+        uint32_t total_samples = 0;
+        while (s_running) {
+            /* P3-1: Dynamic tick — use 1ms when any channel needs <100ms interval,
+             * otherwise use 10ms to save CPU.  Checked every iteration because
+             * channel configuration may change at runtime. */
+            bool has_fast_channel = false;
+            for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+                if (!s_channels[i].active) continue;
+                if (s_channels[i].config.interval_ms < 100) {
+                    has_fast_channel = true;
+                    break;
+                }
+                /* Also check per-command intervals in v2 edge_device channels */
+                for (int ed = 0; ed < s_channels[i].edge_device_count; ed++) {
+                    for (int ci = 0; ci < s_channels[i].edge_devices[ed].command_count; ci++) {
+                        if (s_channels[i].edge_devices[ed].commands[ci].interval_ms < 100) {
+                            has_fast_channel = true;
+                            break;
+                        }
                     }
+                    if (has_fast_channel) break;
                 }
                 if (has_fast_channel) break;
             }
-            if (has_fast_channel) break;
-        }
-        TickType_t tick_ms = has_fast_channel ? 1 : 10;
-        vTaskDelayUntil(&wake, pdMS_TO_TICKS(tick_ms));
-        TickType_t now = xTaskGetTickCount();
+            TickType_t tick_ms = has_fast_channel ? 1 : 10;
+            vTaskDelayUntil(&wake, pdMS_TO_TICKS(tick_ms));
+            TickType_t now = xTaskGetTickCount();
 
-        /* Check queue depth for backpressure — use the busiest queue */
-        UBaseType_t min_spaces = CMD_QUEUE_DEPTH;
-        min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart0_cmd_queue));
-        min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart1_cmd_queue));
-        min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart2_cmd_queue));
-        min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.spi_cmd_queue));
-        min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.i2c_cmd_queue));
-        observe_queue_metrics();
-        if (min_spaces < s_min_queue_spaces) s_min_queue_spaces = min_spaces;
-        /* Pressure is evaluated at the destination queue at enqueue time;
-         * global min pressure is retained only for diagnostics. */
-        bool queue_pressure = false;
+            /* Check queue depth for backpressure — use the busiest queue */
+            UBaseType_t min_spaces = CMD_QUEUE_DEPTH;
+            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart0_cmd_queue));
+            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart1_cmd_queue));
+            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart2_cmd_queue));
+            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.spi_cmd_queue));
+            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.i2c_cmd_queue));
+            observe_queue_metrics();
+            if (min_spaces < s_min_queue_spaces) s_min_queue_spaces = min_spaces;
+            /* Pressure is evaluated at the destination queue at enqueue time;
+             * global min pressure is retained only for diagnostics. */
+            bool queue_pressure = false;
 
-        /* Iterate through all active channels */
-        for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-            if (!s_channels[i].active || !s_channels[i].config.enabled)
-                continue;
-            sched_channel_t *ch = &s_channels[i];
+            /* Iterate through all active channels */
+            for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+                if (!s_channels[i].active || !s_channels[i].config.enabled)
+                    continue;
+                sched_channel_t *ch = &s_channels[i];
 
-            /* Dispatch to appropriate scheduling strategy */
-            {
-                static TickType_t s_path_log_time[SCHED_MAX_CHANNELS] = {0};
-                TickType_t now2 = xTaskGetTickCount();
-                if (s_path_log_time[i] == 0 || now2 - s_path_log_time[i] > pdMS_TO_TICKS(60000)) {
-                    ESP_LOGI(TAG, "sched: ch=%lu edge_device_count=%d, choosing %s path",
-                             (unsigned long)ch->config.id, ch->edge_device_count,
-                             ch->edge_device_count > 0 ? "v2" : "v1");
-                    s_path_log_time[i] = now2;
+                /* Dispatch to appropriate scheduling strategy */
+                {
+                    static TickType_t s_path_log_time[SCHED_MAX_CHANNELS] = {0};
+                    TickType_t now2 = xTaskGetTickCount();
+                    if (s_path_log_time[i] == 0 || now2 - s_path_log_time[i] > pdMS_TO_TICKS(60000)) {
+                        ESP_LOGI(TAG, "sched: ch=%lu edge_device_count=%d, choosing %s path",
+                                 (unsigned long)ch->config.id, ch->edge_device_count,
+                                 ch->edge_device_count > 0 ? "v2" : "v1");
+                        s_path_log_time[i] = now2;
+                    }
+                }
+                if (ch->edge_device_count > 0) {
+                    schedule_v2_channel(ch, now, queue_pressure, &total_samples, &queue_full_count);
+                } else {
+                    schedule_v1_channel(ch, now, queue_pressure, &total_samples, &queue_full_count);
                 }
             }
-            if (ch->edge_device_count > 0) {
-                schedule_v2_channel(ch, now, queue_pressure, &total_samples, &queue_full_count);
-            } else {
-                schedule_v1_channel(ch, now, queue_pressure, &total_samples, &queue_full_count);
-            }
-        }
 
-        /* Periodic performance logging (every 10 seconds) */
-        static uint32_t last_log = 0;
-        if (now - last_log > pdMS_TO_TICKS(10000)) {
-            if (total_samples > 0 || queue_full_count > 0) {
-                ESP_LOGI(TAG, "Stats: samples=%" PRIu32 " full=%" PRIu32 " min_free=%d",
-                         total_samples, queue_full_count, (int)min_spaces);
+            /* Periodic performance logging (every 10 seconds) */
+            static uint32_t last_log = 0;
+            if (now - last_log > pdMS_TO_TICKS(10000)) {
+                if (total_samples > 0 || queue_full_count > 0) {
+                    ESP_LOGI(TAG, "Stats: samples=%" PRIu32 " full=%" PRIu32 " min_free=%d",
+                             total_samples, queue_full_count, (int)min_spaces);
+                }
+                last_log = now;
+                total_samples = 0;
+                queue_full_count = 0;
             }
-            last_log = now;
-            total_samples = 0;
-            queue_full_count = 0;
         }
     }
-
-    vTaskDelete(NULL);
 }

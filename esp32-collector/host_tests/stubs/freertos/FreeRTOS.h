@@ -6,6 +6,7 @@
 typedef uint32_t TickType_t;
 typedef int BaseType_t;
 typedef uint32_t UBaseType_t;
+typedef struct { uint32_t dummy; } StaticEventGroup_t;
 
 #define portMAX_DELAY 0xffffffffu
 #define pdTRUE 1

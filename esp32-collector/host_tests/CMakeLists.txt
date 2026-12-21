@@ -1801,3 +1801,17 @@ target_include_directories(ble_proto_tests PRIVATE
 )
 target_compile_options(ble_proto_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ble_proto_tests COMMAND ble_proto_tests)
+
+# ---- OTA 常驻任务单槽命令邮箱（任务生命周期修复）----
+add_executable(ota_cmd_mailbox_tests
+    ota_cmd_mailbox_tests.c
+)
+target_include_directories(ota_cmd_mailbox_tests PRIVATE
+    stubs
+    ../components/ota
+)
+target_compile_definitions(ota_cmd_mailbox_tests PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(ota_cmd_mailbox_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ota_cmd_mailbox_tests PRIVATE pthread)
+add_test(NAME ota_cmd_mailbox_tests COMMAND ota_cmd_mailbox_tests)
+

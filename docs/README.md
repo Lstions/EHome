@@ -27,6 +27,13 @@
 
 ## 变更清单
 
+### 2026-12-18（**固件任务生命周期与 UART 悬空输入修复** —— 已实现并验收）
+
+- **文档**：[设计/配置事务确定性设计-2026-10-05.md](设计/配置事务确定性设计-2026-10-05.md) 并入静态 TCB 任务常驻生命周期、事务顺序与 `tx_prepare` 规则；[设计/固件OTA.md](设计/固件OTA.md) 并入 OTA 常驻任务/单槽邮箱/重启流程；[设计/多总线事件驱动架构.md](设计/多总线事件驱动架构.md) 并入 UART RX 内部上拉、全局登记表、所有权清理与 BOOT 保护；[验证/内存与吞吐基线-2026-10-05.md](验证/内存与吞吐基线-2026-10-05.md) 更新静态内存与 C6 运行期基线；原计划稿已并入上述主文档并删除。
+- **最终能力**：scheduler/log_stream/ota 三处静态 TCB 任务改为常驻，停止以请求—确认握手收敛，配置事务不再销毁/重建任务；scheduler `stop` 即使已 parked 也清除 prepared/通道，`tx_prepare` 始终 stop，每次进入 RUNNING 重置 wake；log_stream 以 `LOG_TASK_IDLE_BIT` + `s_capture_users==0` 收敛，stop 先清 IDLE 再通知；OTA 单槽邮箱取件清槽、失败先释放命令最后清 `s_upgrading`、成功保持重启；UART RX 启用内部上拉（先关下拉再开上拉，关闭只关上拉），preinstall 不启用，首次安装/同 pin-baud 热路径/preferred 复用/reconfigure 均启用；全局 RX 上拉登记表按 staged manifest 在 apply_peripherals 前清旧非目标上拉、apply_buses 后/回滚后 reconcile、安全状态为空集合 reconcile，BOOT 保护脚（C6 GPIO9/S3 GPIO0）不关闭；新 UART RX 会关闭内部下拉；保留 DataReport/日志限流未改。
+- **验收**：C6 修复后固件（2.10.0）启动/BLE/证书 epoch1 正常；32.48 min 配置事务压测 27 阶段/308 客户端事务/336 次提交/337 次 ConfigResult 全成功/27 次 BLE WIFI_SCAN/108 条 SCHEDULER tick，无 panic/WDT/assert/重启，pending_crashes 保持 4；UART1 RX=GPIO21 悬空（UART1-only 与满配）`events=0`、`event=1 size=0` 0 条、`report_drop=0`（修复前 events≈700–820/10s、每 5 s 4 条、扫描后 report_drop→70）；满配 6m35s 1 s 采样 free 基态 78,580/largest 61,440/min_ever 65,080、report_drops=0；失败回滚（LEDC 资源失败、并发 DELETE+POST 合并失败）恢复旧配置无 panic；log_stream 11 次启停全收敛；HTTP OTA 失败重试/成功任务与 BLE OTA 全流程回归通过；host tests 111/111（gate_selftest skipped）；C6 DIRAM 218,699≤224,500、S3P-n16 DIRAM 153,376≤157,000、IRAM remain 271,104≥4,096；S3P 真机未验证（仅构建/静态/宿主测试）。
+- **已知限制**：同通道 PUT 原地更换自定义 UART 引脚会因 preinstall 与 apply 控制器选择不一致失败并回滚/后端重发（既有缺陷，需单独立项）；同通道改 baud、删除+新建新脚通道、旧 RX 重分配通过；C6 GPIO21 直流电平/波形未实测（无仪器）；无 loopback 线/外设，未做正常 TX/RX 回环；S3P 真机未验证；log_stream publish 阻塞超时未强制注入；HTTP OTA 成功路径的 30 s 本地确认日志因采集空窗未捕获，已用重启后从 `ota_0` 启动且无 `PENDING_VERIFY` 复核。
+
 ### 2026-12-17（**节点存储可靠性与蓝牙本地管理** —— 已实现）
 
 - **文档**：[计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md](计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md)（v1.1，已实现，含连接可靠性优化设计与验证）；[设计/证书轮换方案-2026-10-18.md](设计/证书轮换方案-2026-10-18.md) 对齐 0x24/0x25 实现与 `certs` 分区双槽；[验证/内存与吞吐基线-2026-10-05.md](验证/内存与吞吐基线-2026-10-05.md) 更新 BLE 集成与连接可靠性优化后的门禁基线与 S3P 真机数据。

@@ -112,7 +112,11 @@ static esp_err_t tx_snapshot(void *opaque)
 static esp_err_t tx_prepare(void *opaque)
 {
     (void)opaque;
-    return !scheduler_is_running() || scheduler_stop() == SCHED_OK ? ESP_OK : ESP_FAIL;
+    /* Always go through scheduler_stop(): even when the task is parked
+     * (paused, or a prepared manifest that was never activated) it clears
+     * s_prepared and the channel active flags. scheduler_stop() itself skips
+     * the handshake only when the task is already confirmed parked. */
+    return scheduler_stop() == SCHED_OK ? ESP_OK : ESP_FAIL;
 }
 
 static esp_err_t tx_apply_dma(void *opaque, const config_manifest_t *manifest)

@@ -54,7 +54,7 @@
  * actionable cause in node_logs. 24 entries retain one transaction's burst
  * while keeping the static RAM increase bounded. */
 #define RING_CAPACITY       24
-#define LOG_TASK_EXITED_BIT BIT0
+#define LOG_TASK_IDLE_BIT BIT0
 #define LOG_TASK_STOP_TIMEOUT_MS 1000
 #define LOG_CAPTURE_USER_TIMEOUT_MS 100
 
@@ -82,8 +82,9 @@ static atomic_uint s_level;
 /* s_seq is NOT atomic: it is only accessed by the single log_tx_task FreeRTOS
  * task during RUNNING. The STOPPED→STARTING→RUNNING state machine barrier ensures
  * s_seq is quiescent (no concurrent reader/writer) when it is reset to 0 in
- * log_stream_start_impl(), because stop waits for the TX task to fully exit
- * before start can proceed. This is a lifecycle barrier, not atomic access. */
+ * log_stream_start(), because STOPPED requires the resident task to be IDLE and
+ * all capture users to have left before start can proceed. This is a lifecycle
+ * barrier, not atomic access. */
 static uint16_t s_seq;
 static _Atomic(log_stream_publish_fn_t) s_publish;
 static StaticEventGroup_t s_task_events_storage;
@@ -110,9 +111,8 @@ static EventGroupHandle_t s_task_events;
  *     本来就把 LOG_TX_STACK 计入"固件自有 RAM"，即代码早已假设它是静态的，
  *     只是实现用了动态创建，两者不一致。
  *
- * 注意：静态任务的栈/TCB 由调用方提供，任务结束必须用 vTaskDelete(NULL)
- * 归还 TCB（本文件已是如此），且不能重复创建 —— 上层 start/stop 状态机
- * 已保证同一时刻只有一个实例。
+ * 注意：静态任务的栈/TCB 由调用方提供；首次 start 创建后任务常驻（停止时
+ * 阻塞在通知上等待，不调用 vTaskDelete），因此不能重复创建。
  */
 static StaticTask_t s_log_tx_tcb;
 static StackType_t s_log_tx_stack[LOG_TX_STACK / sizeof(StackType_t)];
@@ -144,7 +144,13 @@ static uint8_t bounded_level(uint8_t level)
 
 static void maybe_finish_stop(void)
 {
-    if (atomic_load_explicit(&s_task, memory_order_seq_cst) == NULL &&
+    if (atomic_load_explicit(&s_state, memory_order_seq_cst) != LOG_STREAM_STOPPING ||
+        s_task_events == NULL) {
+        return;
+    }
+    EventBits_t bits = xEventGroupWaitBits(s_task_events, LOG_TASK_IDLE_BIT,
+                                           pdFALSE, pdTRUE, 0);
+    if ((bits & LOG_TASK_IDLE_BIT) != 0 &&
         atomic_load_explicit(&s_capture_users, memory_order_seq_cst) == 0) {
         unsigned expected = LOG_STREAM_STOPPING;
         (void)atomic_compare_exchange_strong_explicit(
@@ -173,55 +179,65 @@ static void capture_user_leave(void)
 static void log_tx_task(void *pv)
 {
     (void)pv;
-    /* Creation can schedule this task on the other S3 core before start has
-     * published its handle/state. The creator releases this one-shot gate only
-     * after both are visible. */
-    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    while (atomic_load_explicit(&s_state, memory_order_acquire) == LOG_STREAM_RUNNING) {
-        const TickType_t cycle_start = xTaskGetTickCount();
-        size_t count = log_capture_drain(&s_capture, s_tx_batch, LOG_BATCH_MAX);
-        if (count > 0) {
-            log_stream_entry_t entries[LOG_BATCH_MAX];
-            for (size_t i = 0; i < count; ++i) {
-                entries[i] = (log_stream_entry_t){
-                    .level = s_tx_batch[i].level,
-                    .timestamp_us = s_tx_batch[i].timestamp_us,
-                    .tag = s_tx_batch[i].tag,
-                    .message = s_tx_batch[i].message,
-                };
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        unsigned state = atomic_load_explicit(&s_state, memory_order_acquire);
+        if (state == LOG_STREAM_STOPPING || state == LOG_STREAM_STOPPED) {
+            /* Non-RUNNING wake (including stop before the task ever ran):
+             * confirm idle and converge. */
+            xEventGroupSetBits(s_task_events, LOG_TASK_IDLE_BIT);
+            maybe_finish_stop();
+            continue;
+        }
+        if (state != LOG_STREAM_RUNNING) {
+            /* STARTING: must not touch ring or IDLE while start is in flight. */
+            continue;
+        }
+        while (atomic_load_explicit(&s_state, memory_order_acquire) == LOG_STREAM_RUNNING) {
+            const TickType_t cycle_start = xTaskGetTickCount();
+            size_t count = log_capture_drain(&s_capture, s_tx_batch, LOG_BATCH_MAX);
+            if (count > 0) {
+                log_stream_entry_t entries[LOG_BATCH_MAX];
+                for (size_t i = 0; i < count; ++i) {
+                    entries[i] = (log_stream_entry_t){
+                        .level = s_tx_batch[i].level,
+                        .timestamp_us = s_tx_batch[i].timestamp_us,
+                        .tag = s_tx_batch[i].tag,
+                        .message = s_tx_batch[i].message,
+                    };
+                }
+
+                size_t encoded_len = 0;
+                log_stream_publish_fn_t publish =
+                    atomic_load_explicit(&s_publish, memory_order_acquire);
+                if (log_stream_encode(s_tx_buf, sizeof(s_tx_buf), &encoded_len,
+                                      s_seq++, entries, count) == FRAME_OK &&
+                    publish != NULL) {
+                    /* MQTT publish paths log internally. Keep those diagnostics out
+                     * of this same ring to prevent a publish -> log -> publish loop. */
+                    log_capture_suppress(&s_capture);
+                    publish(s_tx_buf, encoded_len);
+                    log_capture_resume(&s_capture);
+                }
             }
 
-            size_t encoded_len = 0;
-            log_stream_publish_fn_t publish =
-                atomic_load_explicit(&s_publish, memory_order_acquire);
-            if (log_stream_encode(s_tx_buf, sizeof(s_tx_buf), &encoded_len,
-                                  s_seq++, entries, count) == FRAME_OK &&
-                publish != NULL) {
-                /* MQTT publish paths log internally. Keep those diagnostics out
-                 * of this same ring to prevent a publish -> log -> publish loop. */
-                log_capture_suppress(&s_capture);
-                publish(s_tx_buf, encoded_len);
-                log_capture_resume(&s_capture);
+            /* Enforce a minimum cycle from the start of the previous drain/publish.
+             * This bounds log traffic even when publish itself returns quickly and
+             * preserves MQTT task time for inbound control frames. */
+            TickType_t wait_ticks = pdMS_TO_TICKS(LOG_STREAM_TX_CYCLE_MS);
+            TickType_t elapsed = xTaskGetTickCount() - cycle_start;
+            if (elapsed < wait_ticks) {
+                wait_ticks -= elapsed;
+            } else {
+                wait_ticks = 1;
             }
+            (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
         }
 
-        /* Enforce a minimum cycle from the start of the previous drain/publish.
-         * This bounds log traffic even when publish itself returns quickly and
-         * preserves MQTT task time for inbound control frames. */
-        TickType_t wait_ticks = pdMS_TO_TICKS(LOG_STREAM_TX_CYCLE_MS);
-        TickType_t elapsed = xTaskGetTickCount() - cycle_start;
-        if (elapsed < wait_ticks) {
-            wait_ticks -= elapsed;
-        } else {
-            wait_ticks = 1;
-        }
-        (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
+        /* Left the work loop: no longer touching ring/capture. */
+        xEventGroupSetBits(s_task_events, LOG_TASK_IDLE_BIT);
+        maybe_finish_stop();
     }
-
-    atomic_store_explicit(&s_task, NULL, memory_order_seq_cst);
-    xEventGroupSetBits(s_task_events, LOG_TASK_EXITED_BIT);
-    maybe_finish_stop();
-    vTaskDelete(NULL);
 }
 
 void log_stream_set_publish_callback(log_stream_publish_fn_t publish)
@@ -246,11 +262,10 @@ esp_err_t log_stream_start(uint8_t level)
 
     if (s_task_events == NULL) {
         s_task_events = xEventGroupCreateStatic(&s_task_events_storage);
-    }
-    if (s_task_events == NULL ||
-        atomic_load_explicit(&s_task, memory_order_acquire) != NULL) {
-        atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
-        return ESP_FAIL;
+        if (s_task_events == NULL) {
+            atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
+            return ESP_FAIL;
+        }
     }
 
     /* Complete a previous bounded detach before reinitializing static storage. */
@@ -259,26 +274,30 @@ esp_err_t log_stream_start(uint8_t level)
         return ESP_FAIL;
     }
 
-    xEventGroupClearBits(s_task_events, LOG_TASK_EXITED_BIT);
     log_capture_init(&s_capture, s_ring, RING_CAPACITY, level);
     atomic_store_explicit(&s_level, level, memory_order_release);
     s_seq = 0;
     log_capture_esp_attach(&s_capture);
 
     /* 静态创建：满负载下堆只有约 13.7KB 时 xTaskCreate 会失败，
-     * 详见 s_log_tx_tcb 处的说明。xTaskCreateStatic 不分配堆。 */
-    TaskHandle_t task = xTaskCreateStatic(log_tx_task, "log_tx",
-                                          LOG_TX_STACK / sizeof(StackType_t),
-                                          NULL, LOG_TX_PRIO,
-                                          s_log_tx_stack, &s_log_tx_tcb);
+     * 详见 s_log_tx_tcb 处的说明。xTaskCreateStatic 不分配堆。
+     * 任务只在首次 start 创建一次，之后常驻（s_task 永久非空）。 */
+    TaskHandle_t task = atomic_load_explicit(&s_task, memory_order_acquire);
     if (task == NULL) {
-        (void)log_capture_esp_detach();
-        atomic_store_explicit(&s_task, NULL, memory_order_release);
-        atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
-        ESP_LOGE(TAG, "Failed to create log_tx_task");
-        return ESP_FAIL;
+        task = xTaskCreateStatic(log_tx_task, "log_tx",
+                                 LOG_TX_STACK / sizeof(StackType_t),
+                                 NULL, LOG_TX_PRIO,
+                                 s_log_tx_stack, &s_log_tx_tcb);
+        if (task == NULL) {
+            (void)log_capture_esp_detach();
+            atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
+            ESP_LOGE(TAG, "Failed to create log_tx_task");
+            return ESP_FAIL;
+        }
+        atomic_store_explicit(&s_task, task, memory_order_release);
     }
-    atomic_store_explicit(&s_task, task, memory_order_release);
+    /* 所有易失败的初始化已成功：先清 IDLE，再发布 RUNNING，最后通知任务。 */
+    xEventGroupClearBits(s_task_events, LOG_TASK_IDLE_BIT);
     atomic_store_explicit(&s_state, LOG_STREAM_RUNNING, memory_order_release);
     xTaskNotifyGive(task);
 
@@ -316,27 +335,38 @@ esp_err_t log_stream_stop(void)
     }
 
     TaskHandle_t task = atomic_load_explicit(&s_task, memory_order_acquire);
+    xEventGroupClearBits(s_task_events, LOG_TASK_IDLE_BIT);
     if (task != NULL) {
         xTaskNotifyGive(task);
-        EventBits_t bits = xEventGroupWaitBits(
-            s_task_events, LOG_TASK_EXITED_BIT, pdFALSE, pdTRUE,
-            pdMS_TO_TICKS(LOG_TASK_STOP_TIMEOUT_MS));
-        if ((bits & LOG_TASK_EXITED_BIT) == 0) {
-            /* Never force-delete: the worker may be inside publish. It owns its
-             * exit and will move STOPPING -> STOPPED after publish returns. */
-            ESP_LOGW(TAG, "log_tx_task stop timed out; awaiting cooperative exit");
-            return ESP_FAIL;
-        }
-        /* The exit bit is set after s_task becomes NULL. Complete the state
-         * transition here as well so stop never returns while still STOPPING. */
-        maybe_finish_stop();
-    } else {
-        maybe_finish_stop();
+    }
+    EventBits_t bits = xEventGroupWaitBits(
+        s_task_events, LOG_TASK_IDLE_BIT, pdFALSE, pdTRUE,
+        pdMS_TO_TICKS(LOG_TASK_STOP_TIMEOUT_MS));
+    if ((bits & LOG_TASK_IDLE_BIT) == 0) {
+        /* Never force-delete: the worker may be inside publish. It owns its
+         * exit and will move STOPPING -> STOPPED after publish returns. */
+        ESP_LOGW(TAG, "log_tx_task stop timed out; awaiting cooperative exit");
+        return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Stopped");
-    return atomic_load_explicit(&s_state, memory_order_acquire) == LOG_STREAM_STOPPED
-        ? ESP_OK : ESP_FAIL;
+    /* IDLE is set; explicit producers must also have left before STOPPED. */
+    const TickType_t leave_start = xTaskGetTickCount();
+    while (atomic_load_explicit(&s_capture_users, memory_order_seq_cst) != 0) {
+        if ((TickType_t)(xTaskGetTickCount() - leave_start) >=
+            pdMS_TO_TICKS(LOG_TASK_STOP_TIMEOUT_MS)) {
+            ESP_LOGW(TAG, "explicit log producers did not quiesce before timeout");
+            return ESP_FAIL;
+        }
+        taskYIELD();
+        vTaskDelay(1);
+    }
+    maybe_finish_stop();
+    if (atomic_load_explicit(&s_state, memory_order_acquire) == LOG_STREAM_STOPPED) {
+        ESP_LOGI(TAG, "Stopped");
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "log_tx_task stop timed out; awaiting cooperative exit");
+    return ESP_FAIL;
 }
 
 esp_err_t log_stream_set_level(uint8_t level)

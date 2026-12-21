@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -15,6 +16,15 @@
 #include "log_stream.h"
 #include "log_stream_codec.h"
 
+#define TEST_IDLE_BIT BIT0
+
+enum {
+    EV_ATTACH = 1,
+    EV_IDLE_CLEAR = 2,
+    EV_IDLE_SET = 3,
+    EV_NOTIFY = 4,
+};
+
 static int s_failures;
 static bool s_create_succeeds;
 static bool s_detach_succeeds;
@@ -22,6 +32,7 @@ static bool s_run_task_on_notify;
 static bool s_run_task_on_next_notify;
 static bool s_wait_times_out;
 static unsigned s_create_calls;
+static unsigned s_create_success_calls;
 static unsigned s_notify_calls;
 static unsigned s_delete_calls;
 static unsigned s_attach_calls;
@@ -38,6 +49,27 @@ static pthread_barrier_t s_level_entered;
 static pthread_barrier_t s_allow_level_update;
 static pthread_barrier_t s_stop_waiting_for_user;
 static pthread_barrier_t s_allow_stop_delay;
+
+/* 常驻任务模拟：任务阻塞在等待通知处时用 longjmp 返回调用方；
+ * 每次 notify 重新从任务入口执行并消费挂起的通知。 */
+static bool s_task_invoking;
+static jmp_buf s_task_jmp;
+static unsigned s_pending_notifies;
+
+/* 顺序/位观测。 */
+static unsigned s_event_log[64];
+static unsigned s_event_log_len;
+static bool s_idle_clear_while_active;
+static bool s_last_notify_active;
+static bool s_last_notify_idle_bit;
+static bool s_notify_in_attach;
+static bool s_starting_wake_idle_preserved;
+
+static void log_test_event(unsigned ev)
+{
+    if (s_event_log_len < sizeof(s_event_log) / sizeof(s_event_log[0]))
+        s_event_log[s_event_log_len++] = ev;
+}
 
 void __real_log_capture_set_level(log_capture_t *capture, uint8_t level);
 
@@ -58,18 +90,27 @@ void __wrap_log_capture_set_level(log_capture_t *capture, uint8_t level)
     } \
 } while (0)
 
+static void task_invoke(void);
+
 static void reset_stubs(void)
 {
+    /* 先用同步任务把上一次用例的流收敛到 STOPPED。 */
+    s_run_task_on_notify = true;
+    s_wait_times_out = false;
     if (log_stream_is_active()) {
-        s_run_task_on_notify = true;
-        s_wait_times_out = false;
-        log_stream_stop();
+        (void)log_stream_stop();
     }
+    if (s_created_task_fn != NULL && s_pending_notifies > 0) {
+        task_invoke();
+    }
+    s_pending_notifies = 0;
+
     s_create_succeeds = true;
     s_detach_succeeds = true;
     s_run_task_on_notify = false;
     s_run_task_on_next_notify = false;
     s_wait_times_out = false;
+    s_notify_in_attach = false;
     s_create_calls = 0;
     s_notify_calls = 0;
     s_delete_calls = 0;
@@ -77,10 +118,12 @@ static void reset_stubs(void)
     s_detach_calls = 0;
     s_esp_log_count = 0;
     s_ticks = 0;
-    s_event_bits = 0;
-    s_created_task_fn = NULL;
-    s_created_task_arg = NULL;
     s_attached_capture = NULL;
+    s_event_log_len = 0;
+    s_idle_clear_while_active = false;
+    s_last_notify_active = false;
+    s_last_notify_idle_bit = false;
+    s_starting_wake_idle_preserved = false;
 }
 
 void host_log_record(char level, const char *tag, const char *format, ...)
@@ -113,6 +156,10 @@ EventGroupHandle_t xEventGroupCreateStatic(StaticEventGroup_t *storage)
 EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_t bits)
 {
     (void)group;
+    if (bits & TEST_IDLE_BIT) {
+        log_test_event(EV_IDLE_CLEAR);
+        if (log_stream_is_active()) s_idle_clear_while_active = true;
+    }
     EventBits_t before = s_event_bits;
     s_event_bits &= ~bits;
     return before;
@@ -121,6 +168,7 @@ EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_t bits)
 EventBits_t xEventGroupSetBits(EventGroupHandle_t group, EventBits_t bits)
 {
     (void)group;
+    if (bits & TEST_IDLE_BIT) log_test_event(EV_IDLE_SET);
     s_event_bits |= bits;
     return s_event_bits;
 }
@@ -131,8 +179,12 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t group, EventBits_t bits,
 {
     (void)group;
     (void)wait_for_all;
-    (void)wait_ticks;
-    EventBits_t result = s_wait_times_out ? 0 : (s_event_bits & bits);
+    EventBits_t result;
+    if (wait_ticks == 0) {
+        result = s_event_bits & bits;
+    } else {
+        result = s_wait_times_out ? 0 : (s_event_bits & bits);
+    }
     if (clear_on_exit) {
         s_event_bits &= ~bits;
     }
@@ -179,8 +231,8 @@ BaseType_t xTaskCreate(TaskFunction_t task, const char *name, uint32_t stack_dep
  * （全开 DMA）+ 6 路 PWM + 全部模板就绪时，空闲堆只剩约 13.7KB，而 xTaskCreate
  * 需要 4096 字节栈 + TCB，于是串口出现
  *
- *	I CONFIG: LogStream config: enabled=1 level=3
- *	E LOG_STREAM: Failed to create log_tx_task
+ *\tI CONFIG: LogStream config: enabled=1 level=3
+ *\tE LOG_STREAM: Failed to create log_tx_task
  *
  * 表现为"日志开关返回 200、配置 applied，但设备一帧日志都不推"。
  * 改用 xTaskCreateStatic 后不再依赖运行时堆。
@@ -212,18 +264,36 @@ TaskHandle_t xTaskCreateStatic(TaskFunction_t task, const char *name,
         return NULL;
     }
     s_create_calls++;
-    s_created_task_fn = task;
-    s_created_task_arg = arg;
     if (!s_create_succeeds) {
         return NULL;
     }
+    s_created_task_fn = task;
+    s_created_task_arg = arg;
+    s_create_success_calls++;
     return &s_task_token;
+}
+
+static void task_invoke(void)
+{
+    if (s_created_task_fn == NULL || s_task_invoking) return;
+    s_task_invoking = true;
+    if (setjmp(s_task_jmp) == 0) {
+        s_created_task_fn(s_created_task_arg);
+    }
+    s_task_invoking = false;
 }
 
 uint32_t ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t wait_ticks)
 {
     (void)clear_on_exit;
     (void)wait_ticks;
+    if (s_task_invoking) {
+        if (s_pending_notifies > 0) {
+            s_pending_notifies--;
+            return 1;
+        }
+        longjmp(s_task_jmp, 1);
+    }
     return 1;
 }
 
@@ -231,14 +301,16 @@ void xTaskNotifyGive(TaskHandle_t task)
 {
     (void)task;
     s_notify_calls++;
+    s_pending_notifies++;
+    log_test_event(EV_NOTIFY);
+    s_last_notify_active = log_stream_is_active();
+    s_last_notify_idle_bit = (s_event_bits & TEST_IDLE_BIT) != 0;
     if (s_run_task_on_next_notify) {
         s_run_task_on_notify = true;
         s_run_task_on_next_notify = false;
     }
-    if (s_run_task_on_notify && s_created_task_fn != NULL) {
-        TaskFunction_t fn = s_created_task_fn;
-        s_created_task_fn = NULL;
-        fn(s_created_task_arg);
+    if (s_run_task_on_notify) {
+        task_invoke();
     }
 }
 
@@ -258,6 +330,12 @@ void log_capture_esp_attach(log_capture_t *capture)
 {
     s_attach_calls++;
     s_attached_capture = capture;
+    log_test_event(EV_ATTACH);
+    if (s_notify_in_attach) {
+        s_notify_in_attach = false;
+        xTaskNotifyGive(&s_task_token);
+        s_starting_wake_idle_preserved = (s_event_bits & TEST_IDLE_BIT) != 0;
+    }
 }
 
 bool log_capture_esp_detach(void)
@@ -287,32 +365,6 @@ static void publish_probe(const uint8_t *data, size_t len)
     (void)len;
 }
 
-static void test_start_success_and_running_start_updates_without_second_task(void)
-{
-    reset_stubs();
-    log_stream_set_publish_callback(publish_probe);
-    log_stream_start(LOG_LEVEL_INFO);
-
-    CHECK(log_stream_is_active(), "successful start must publish RUNNING state");
-    CHECK(s_create_calls == 1 && s_attach_calls == 1,
-          "successful start must create one worker and attach one capture");
-    CHECK(s_notify_calls == 1, "worker start gate must be released once");
-
-    log_stream_start(LOG_LEVEL_VERBOSE);
-    CHECK(s_create_calls == 1, "start while RUNNING must not create another task");
-
-    log_stream_emit(LOG_LEVEL_VERBOSE, "TEST", "probe");
-    log_capture_entry_t entry;
-    CHECK(s_attached_capture != NULL &&
-          log_capture_drain(s_attached_capture, &entry, 1) >= 1,
-          "RUNNING start must update the existing capture level");
-
-    s_run_task_on_next_notify = true;
-    log_stream_stop();
-    CHECK(!log_stream_is_active(), "cooperative worker completion must reach STOPPED");
-    CHECK(s_delete_calls == 1, "only worker self-delete should be invoked");
-}
-
 static void test_start_failure_detaches_and_returns_stopped(void)
 {
     reset_stubs();
@@ -327,6 +379,56 @@ static void test_start_failure_detaches_and_returns_stopped(void)
     CHECK(s_notify_calls == 0, "failed task must not be notified");
 }
 
+static void test_start_success_and_running_start_updates_without_second_task(void)
+{
+    reset_stubs();
+    log_stream_set_publish_callback(publish_probe);
+    log_stream_start(LOG_LEVEL_INFO);
+
+    CHECK(log_stream_is_active(), "successful start must publish RUNNING state");
+    CHECK(s_create_calls == 1 && s_attach_calls == 1,
+          "successful start must create one worker and attach one capture");
+    CHECK(s_create_success_calls == 1, "worker must be created exactly once");
+    CHECK(s_notify_calls == 1, "worker start gate must be released once");
+
+    log_stream_start(LOG_LEVEL_VERBOSE);
+    CHECK(s_create_calls == 1, "start while RUNNING must not create another task");
+
+    log_stream_emit(LOG_LEVEL_VERBOSE, "TEST", "probe");
+    log_capture_entry_t entry;
+    CHECK(s_attached_capture != NULL &&
+          log_capture_drain(s_attached_capture, &entry, 1) >= 1,
+          "RUNNING start must update the existing capture level");
+
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "cooperative worker completion reaches STOPPED");
+    CHECK(!log_stream_is_active(), "cooperative worker completion must reach STOPPED");
+    CHECK(s_delete_calls == 0, "worker must never self-delete");
+}
+
+static void test_worker_created_once_and_never_deleted(void)
+{
+    reset_stubs();
+    CHECK(s_create_success_calls == 1,
+          "fixture: exactly one worker created before this case");
+
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start reuses resident worker");
+    CHECK(s_create_calls == 0, "start must not recreate the resident worker");
+    s_run_task_on_notify = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "stop succeeds");
+    CHECK(s_delete_calls == 0, "worker must not self-delete on stop");
+    CHECK(s_create_calls == 0, "stop must not create a worker");
+
+    CHECK(log_stream_start(LOG_LEVEL_WARN) == ESP_OK, "restart succeeds");
+    CHECK(s_create_calls == 0, "restart must reuse the resident worker");
+    CHECK(s_create_success_calls == 1, "only one worker may ever be created");
+    s_run_task_on_notify = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "second stop succeeds");
+    CHECK(s_delete_calls == 0, "worker still never self-deletes");
+}
+
 static void test_stop_timeout_stays_stopping_and_blocks_restart(void)
 {
     reset_stubs();
@@ -335,12 +437,14 @@ static void test_stop_timeout_stays_stopping_and_blocks_restart(void)
 
     s_wait_times_out = true;
     s_run_task_on_notify = false;
-    log_stream_stop();
+    CHECK(log_stream_stop() == ESP_FAIL,
+          "unconverged stop must report failure");
     CHECK(!log_stream_is_active(), "STOPPING must not report active");
     CHECK(s_delete_calls == 0, "timeout must never force-delete the worker");
 
     unsigned creates_before = s_create_calls;
-    log_stream_start(LOG_LEVEL_DEBUG);
+    CHECK(log_stream_start(LOG_LEVEL_DEBUG) == ESP_ERR_INVALID_STATE,
+          "start must reject while STOPPING");
     CHECK(s_create_calls == creates_before, "start must not resurrect a STOPPING worker");
 
     s_run_task_on_notify = false;
@@ -353,7 +457,7 @@ static void test_stop_timeout_stays_stopping_and_blocks_restart(void)
     log_stream_start(LOG_LEVEL_WARN);
     CHECK(log_stream_is_active(), "restart should work only after cooperative completion");
     s_run_task_on_next_notify = true;
-    log_stream_stop();
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
 }
 
 static void test_start_emits_only_real_esp_log(void)
@@ -368,7 +472,7 @@ static void test_start_emits_only_real_esp_log(void)
           "start must not enqueue the obsolete explicit remote-start duplicate");
 
     s_run_task_on_next_notify = true;
-    log_stream_stop();
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
 }
 
 static void *set_level_thread(void *arg)
@@ -412,7 +516,8 @@ static void test_stop_waits_for_inflight_set_level_and_blocks_restart(void)
     (void)pthread_barrier_wait(&s_stop_waiting_for_user);
     CHECK(!log_stream_is_active(), "stop must publish STOPPING before waiting for set-level");
     unsigned creates_before = s_create_calls;
-    log_stream_start(LOG_LEVEL_WARN);
+    CHECK(log_stream_start(LOG_LEVEL_WARN) == ESP_ERR_INVALID_STATE,
+          "start must reject while STOPPING");
     CHECK(s_create_calls == creates_before,
           "start must not reinitialize storage while set-level still owns capture");
 
@@ -421,12 +526,114 @@ static void test_stop_waits_for_inflight_set_level_and_blocks_restart(void)
     (void)pthread_barrier_wait(&s_allow_stop_delay);
     CHECK(pthread_join(stopper, NULL) == 0, "stop thread join failed");
     CHECK(!log_stream_is_active(), "stop must settle after in-flight set-level leaves");
-    CHECK(s_delete_calls == 1, "worker must exit cooperatively after set-level quiescence");
+    CHECK(s_delete_calls == 0, "worker must not self-delete after set-level quiescence");
 
     (void)pthread_barrier_destroy(&s_level_entered);
     (void)pthread_barrier_destroy(&s_allow_level_update);
     (void)pthread_barrier_destroy(&s_stop_waiting_for_user);
     (void)pthread_barrier_destroy(&s_allow_stop_delay);
+}
+
+static void test_start_failure_when_detach_fails(void)
+{
+    reset_stubs();
+    s_detach_succeeds = false;
+    unsigned creates_before = s_create_calls;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_FAIL,
+          "start must reject when capture detach fails");
+    CHECK(!log_stream_is_active(), "failed detach must restore STOPPED");
+    CHECK(s_attach_calls == 0, "failed detach must not touch capture/ring");
+    CHECK(s_create_calls == creates_before, "failed detach must not create a task");
+    CHECK(s_notify_calls == 0, "failed detach must not notify the task");
+}
+
+static void test_immediate_stop_before_worker_runs_converges(void)
+{
+    reset_stubs();
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start succeeds");
+    CHECK(log_stream_is_active(), "precondition running");
+    /* Worker has not run yet: start's notify was not dispatched to it. */
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK,
+          "stop before the worker ever ran must still converge to STOPPED");
+    CHECK(!log_stream_is_active(), "stream must be STOPPED");
+    CHECK(s_delete_calls == 0, "worker must not self-delete");
+    CHECK(s_create_success_calls == 1, "worker stays resident");
+}
+
+static void test_start_clears_idle_after_init_before_running(void)
+{
+    reset_stubs();
+    s_event_log_len = 0;
+    s_idle_clear_while_active = false;
+    s_last_notify_active = false;
+    s_last_notify_idle_bit = true;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start succeeds");
+
+    int attach = -1, clear = -1, notify = -1;
+    for (unsigned i = 0; i < s_event_log_len; i++) {
+        if (s_event_log[i] == EV_ATTACH && attach < 0) attach = (int)i;
+        if (s_event_log[i] == EV_IDLE_CLEAR && clear < 0) clear = (int)i;
+        if (s_event_log[i] == EV_NOTIFY && notify < 0) notify = (int)i;
+    }
+    CHECK(attach >= 0 && clear > attach && notify > clear,
+          "start must attach, clear IDLE, then notify the worker");
+    CHECK(!s_idle_clear_while_active,
+          "IDLE bit must be cleared before RUNNING is published");
+    CHECK(s_last_notify_active, "task must be notified only after RUNNING publish");
+    CHECK(!s_last_notify_idle_bit, "IDLE bit must be cleared before notifying");
+    CHECK((s_event_bits & TEST_IDLE_BIT) == 0, "IDLE bit stays clear while RUNNING");
+
+    s_run_task_on_notify = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+}
+
+static void test_starting_wake_does_not_touch_idle_bit(void)
+{
+    reset_stubs();
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "precondition start");
+    s_run_task_on_notify = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "precondition stop");
+    CHECK((s_event_bits & TEST_IDLE_BIT) != 0,
+          "stopped worker leaves IDLE bit set");
+
+    s_event_log_len = 0;
+    s_starting_wake_idle_preserved = false;
+    s_idle_clear_while_active = false;
+    s_last_notify_active = false;
+    s_last_notify_idle_bit = true;
+    s_notify_in_attach = true;
+    s_run_task_on_notify = true;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK,
+          "start with a wake during STARTING succeeds");
+    CHECK(s_starting_wake_idle_preserved,
+          "a wake while STARTING must leave IDLE bit untouched");
+    unsigned idle_sets = 0;
+    for (unsigned i = 0; i < s_event_log_len; i++) {
+        if (s_event_log[i] == EV_IDLE_SET) idle_sets++;
+    }
+    CHECK(idle_sets == 0, "STARTING wake must not set IDLE bit");
+    CHECK(!s_idle_clear_while_active,
+          "IDLE is still cleared only before RUNNING publish");
+    CHECK(s_last_notify_active && !s_last_notify_idle_bit,
+          "final notify publishes RUNNING after clearing IDLE");
+
+    s_run_task_on_notify = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+}
+
+static void test_stop_detach_failure_still_converges(void)
+{
+    reset_stubs();
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start");
+    s_detach_succeeds = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK,
+          "detach failure warns but must still converge to STOPPED");
+    CHECK(!log_stream_is_active(), "stream must be STOPPED");
 }
 
 /* 回归：log_tx 的栈必须足够容纳 log_tx -> publish -> MQTT -> lwIP 这条链。
@@ -467,11 +674,18 @@ static void test_log_tx_stack_is_large_enough_for_publish_path(void)
 
 int main(void)
 {
-    test_start_success_and_running_start_updates_without_second_task();
+    /* Must run before the resident worker is created for the first time. */
     test_start_failure_detaches_and_returns_stopped();
+    test_start_success_and_running_start_updates_without_second_task();
+    test_worker_created_once_and_never_deleted();
     test_stop_timeout_stays_stopping_and_blocks_restart();
     test_start_emits_only_real_esp_log();
     test_stop_waits_for_inflight_set_level_and_blocks_restart();
+    test_start_failure_when_detach_fails();
+    test_immediate_stop_before_worker_runs_converges();
+    test_start_clears_idle_after_init_before_running();
+    test_starting_wake_does_not_touch_idle_bit();
+    test_stop_detach_failure_still_converges();
     test_log_tx_stack_is_large_enough_for_publish_path();
 
     if (s_failures != 0) {

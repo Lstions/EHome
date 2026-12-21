@@ -15,9 +15,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <setjmp.h>
 
 /* Host stubs */
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -39,35 +41,39 @@ const char *esp_err_to_name(esp_err_t err) {
     (void)err; return "ESP_OK";
 }
 
-/* ── Task stubs missing from stubs/freertos/task.h ──────────────────
- * scheduler.c calls xTaskCreatePinnedToCore (scheduler_prepare/resume),
- * eTaskGetState + eDeleted (scheduler_stop/pause), and vTaskDelayUntil
- * (scheduler_task).  We never invoke the task loop in this test, but
- * the compiler must resolve all symbols since we #include scheduler.c.
- */
-#define eDeleted  0   /* eTaskState enum value for "deleted" */
+/* ── Task/event-group hooks for scheduler.c (included below) ─────────
+ * The resident scheduler task blocks on notifications and confirms parking
+ * via an event-group bit. Host tests simulate that protocol through the
+ * controllable wait hook and drive the loop one iteration at a time via
+ * vTaskDelayUntil + longjmp. */
+static bool s_auto_confirm;
+static unsigned s_wait_calls;
+static EventBits_t s_wait_entry_bits;
 
-static inline int xTaskCreatePinnedToCore(void (*task_fn)(void *),
-                                          const char *name,
-                                          uint32_t stack,
-                                          void *param,
-                                          UBaseType_t prio,
-                                          TaskHandle_t *handle,
-                                          BaseType_t core)
+static EventBits_t scheduler_test_wait_hook(EventGroupHandle_t group, EventBits_t bits,
+                                            int clear_on_exit, int wait_for_all,
+                                            TickType_t wait_ticks)
 {
-    (void)task_fn; (void)name; (void)stack; (void)param;
-    (void)prio; (void)core;
-    if (handle) *handle = (TaskHandle_t)1;
-    return 1; /* pdPASS */
+    (void)group; (void)clear_on_exit; (void)wait_for_all; (void)wait_ticks;
+    s_wait_calls++;
+    s_wait_entry_bits = host_event_group_bits;
+    if (!s_auto_confirm) return 0;
+    host_event_group_bits |= bits;
+    return bits;
 }
 
-static inline UBaseType_t eTaskGetState(TaskHandle_t task) {
-    (void)task;
-    return eDeleted;  /* so scheduler_stop's wait-loop exits immediately */
-}
+static jmp_buf s_task_abort_jmp;
+static bool s_task_abort_armed;
+static unsigned s_delay_until_calls;
+static TickType_t s_first_delay_wake_base;
 
-static inline void vTaskDelayUntil(TickType_t *prev, TickType_t inc) {
-    (void)prev; (void)inc;
+static inline void vTaskDelayUntil(TickType_t *prev, TickType_t inc)
+{
+    s_delay_until_calls++;
+    if (s_delay_until_calls == 1) s_first_delay_wake_base = *prev;
+    *prev += inc;
+    host_task_ticks += inc;
+    if (s_task_abort_armed) longjmp(s_task_abort_jmp, 1);
 }
 
 /* ── config_mgr stubs ──────────────────────────────────────────────
@@ -137,26 +143,28 @@ static uart_port_t test_route_cb(void *ctx, uint32_t channel_id)
 }
 
 /* ── Reset scheduler state between tests ───────────────────────────
- * scheduler.c has file-static s_queues, s_queue_metrics, s_channels.
- * scheduler_init() zeroes s_channels, s_queue_metrics, and s_min_queue_spaces
- * but does NOT clear s_queues.  We call scheduler_init() then manually
- * reset s_queues to zero.
+ * scheduler_init() parks the resident task and clears s_channels, queue
+ * metrics and s_min_queue_spaces, but deliberately does not clear s_queues.
+ * We install the host callbacks first, call init, then zero s_queues here.
  */
 static void reset_scheduler_state(void)
 {
+    s_auto_confirm = true;
+    s_wait_calls = 0;
+    s_wait_entry_bits = 0;
+    host_event_group_bits = 0;
+    host_event_group_use_bits = true;
+    host_event_group_wait_hook = scheduler_test_wait_hook;
+    host_task_notify_give_calls = 0;
+    host_task_delete_calls = 0;
+    host_task_notify_take_hook = NULL;
+    host_task_notify_give_hook = NULL;
+    host_task_ticks = 0;
+    s_delay_until_calls = 0;
+    s_first_delay_wake_base = 0;
+    s_task_abort_armed = false;
     scheduler_init();
-    /* s_queues is file-static in scheduler.c; we can't touch it directly,
-     * but we can use scheduler_prepare() semantics or just accept that
-     * tests set s_queues via the public API.  For route/metric tests we
-     * need to control s_queues — the only public setter is
-     * scheduler_prepare(), which creates a task.  Instead, we access
-     * s_queues indirectly: route_uart_port reads s_queues.uart_route,
-     * and observe_queue_metrics reads s_queues.*_cmd_queue.
-     *
-     * Since these are file-static and we include the .c, we have direct
-     * access.  But scheduler_init doesn't clear s_queues.  So we call
-     * init, then manually zero s_queues here.
-     */
+    /* These are file-static and we include scheduler.c directly. */
     memset(&s_queues, 0, sizeof(s_queues));
     memset(&s_queue_metrics, 0, sizeof(s_queue_metrics));
 }
@@ -760,6 +768,300 @@ static void test_sample_skip_and_reject_counters(void)
     CHECK(out.sample_rejected[0] == 0, "uart0 rejected should be 0");
 }
 
+/* ── Lifecycle: resident task, handshake, prepare/activate/pause/resume ── */
+
+static void make_manifest_with_channel(config_manifest_t *manifest, uint32_t channel_id)
+{
+    memset(manifest, 0, sizeof(*manifest));
+    manifest->channel_count = 1;
+    config_channel_t *ch = &manifest->channels[0];
+    ch->id = channel_id;
+    ch->bus_type = BUS_TYPE_UART;
+    ch->enabled = true;
+    ch->interval_ms = 5000;
+    ch->bus_config[0] = 16;
+    ch->bus_config[1] = 17;
+    ch->bus_config_len = 2;
+}
+
+static void test_init_is_idempotent_and_keeps_single_task(void)
+{
+    reset_scheduler_state();
+    CHECK(s_task_handle != NULL, "init must create the resident scheduler task");
+    CHECK(host_task_create_static_pinned_calls == 1,
+          "scheduler task must be created exactly once");
+    TaskHandle_t handle = s_task_handle;
+
+    scheduler_init();
+    scheduler_init();
+    CHECK(host_task_create_static_pinned_calls == 1,
+          "repeated init must not create another static TCB");
+    CHECK(s_task_handle == handle, "permanent task handle must survive init");
+    CHECK(!s_running && !s_prepared && s_stopped_confirmed,
+          "init leaves the task parked and unprepared");
+    CHECK(host_task_delete_calls == 0, "init must never delete the task");
+
+    /* Re-init while running parks the existing task instead of recreating it. */
+    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
+    CHECK(q != NULL, "fixture queue");
+    scheduler_queues_t qs = {0};
+    qs.uart0_cmd_queue = q;
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 3);
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare for re-init test");
+    scheduler_activate();
+    scheduler_init();
+    CHECK(!s_running && !s_prepared && s_stopped_confirmed,
+          "re-init stops and clears state");
+    CHECK(scheduler_get_channel_count() == 0, "re-init clears channels");
+    CHECK(host_task_create_static_pinned_calls == 1,
+          "re-init must not create another TCB");
+    CHECK(s_task_handle == handle, "re-init keeps the permanent handle");
+    vQueueDelete(q);
+}
+
+static void test_prepare_activate_stop_handshake(void)
+{
+    reset_scheduler_state();
+    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
+    CHECK(q != NULL, "fixture queue");
+    scheduler_queues_t qs = {0};
+    qs.uart0_cmd_queue = q;
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 7);
+
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
+          "prepare succeeds on parked task");
+    CHECK(s_prepared && !s_running && s_stopped_confirmed,
+          "prepare sets prepared without running");
+    CHECK(scheduler_get_channel_count() == 1, "prepared channel is active");
+    CHECK(host_task_create_static_pinned_calls == 1,
+          "prepare must not create a task");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_DUPLICATE,
+          "prepare while already prepared is DUPLICATE");
+
+    unsigned notifies = host_task_notify_give_calls;
+    scheduler_activate();
+    CHECK(s_running && !s_stopped_confirmed,
+          "activate publishes RUNNING and clears confirmation");
+    CHECK(host_task_notify_give_calls == notifies + 1,
+          "activate wakes the resident task");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_BUS,
+          "prepare while running returns BUS");
+    scheduler_activate();
+    CHECK(host_task_notify_give_calls == notifies + 1,
+          "second activate while running is a no-op");
+
+    CHECK(scheduler_stop() == SCHED_OK, "stop handshake succeeds");
+    CHECK(!s_running && !s_prepared && s_stopped_confirmed,
+          "stop clears prepared and confirms parking");
+    CHECK(scheduler_get_channel_count() == 0,
+          "stop clears channel active flags");
+    CHECK(s_task_handle != NULL && host_task_delete_calls == 0,
+          "stop must not delete the resident task");
+    CHECK((s_wait_entry_bits & SCHED_TASK_STOPPED_BIT) == 0,
+          "stop clears the confirmation bit before waiting");
+    CHECK(host_task_create_static_pinned_calls == 1,
+          "stop must not recreate the task");
+
+    /* Stop on an already-confirmed parked task still clears prepared/channels. */
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
+          "prepare after stop succeeds");
+    CHECK(s_prepared && scheduler_get_channel_count() == 1,
+          "prepared channels active");
+    unsigned waits = s_wait_calls;
+    notifies = host_task_notify_give_calls;
+    CHECK(scheduler_stop() == SCHED_OK, "stop on parked task returns OK");
+    CHECK(s_wait_calls == waits && host_task_notify_give_calls == notifies,
+          "confirmed parked stop skips handshake");
+    CHECK(!s_prepared && scheduler_get_channel_count() == 0 &&
+          s_stopped_confirmed,
+          "confirmed parked stop clears prepared and channels");
+
+    /* A stale confirmation bit must not satisfy a new stop after activate. */
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "re-prepare");
+    host_event_group_bits |= SCHED_TASK_STOPPED_BIT;
+    scheduler_activate();
+    CHECK(scheduler_stop() == SCHED_OK, "stop after stale bit succeeds");
+    CHECK((s_wait_entry_bits & SCHED_TASK_STOPPED_BIT) == 0,
+          "stop clears stale confirmation before waiting");
+    vQueueDelete(q);
+}
+
+static void test_stop_timeout_keeps_task_retryable(void)
+{
+    reset_scheduler_state();
+    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
+    CHECK(q != NULL, "fixture queue");
+    scheduler_queues_t qs = {0};
+    qs.uart0_cmd_queue = q;
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 9);
+
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare");
+    scheduler_activate();
+    s_auto_confirm = false;
+    unsigned notifies = host_task_notify_give_calls;
+    CHECK(scheduler_stop() == SCHED_ERR_BUS,
+          "unconfirmed stop times out with SCHED_ERR_BUS");
+    CHECK(host_task_notify_give_calls == notifies + 1,
+          "stop notified the task once");
+    CHECK(!s_running && !s_stopped_confirmed,
+          "timeout leaves stop unconfirmed");
+    CHECK(s_prepared, "timeout preserves channels and prepared state");
+    CHECK(s_task_handle != NULL && host_task_delete_calls == 0,
+          "timeout must not delete the task");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_BUS,
+          "prepare rejected until stop is confirmed");
+
+    s_auto_confirm = true;
+    CHECK(scheduler_stop() == SCHED_OK, "stop retry succeeds");
+    CHECK(!s_prepared && s_stopped_confirmed &&
+          scheduler_get_channel_count() == 0,
+          "confirmed retry clears prepared and channels");
+    vQueueDelete(q);
+}
+
+static void test_pause_resume_contract_and_paused_transaction(void)
+{
+    reset_scheduler_state();
+    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
+    CHECK(q != NULL, "fixture queue");
+    scheduler_queues_t qs = {0};
+    qs.uart0_cmd_queue = q;
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 11);
+
+    CHECK(scheduler_pause() == SCHED_ERR_INVALID, "pause when not running is INVALID");
+    CHECK(scheduler_resume(NULL) == SCHED_ERR_INVALID,
+          "resume before prepare is INVALID");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare");
+    scheduler_activate();
+    CHECK(scheduler_pause() == SCHED_OK, "pause while running succeeds");
+    CHECK(!s_running && s_stopped_confirmed && s_prepared,
+          "pause keeps prepared state and confirms parking");
+    CHECK(scheduler_get_channel_count() == 1,
+          "pause preserves channel active flags");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_DUPLICATE,
+          "prepare while paused is DUPLICATE");
+
+    unsigned notifies = host_task_notify_give_calls;
+    CHECK(scheduler_resume(&qs) == SCHED_OK, "resume after pause succeeds");
+    CHECK(s_running && !s_stopped_confirmed, "resume publishes RUNNING");
+    CHECK(host_task_notify_give_calls == notifies + 1,
+          "resume wakes the resident task");
+    CHECK(scheduler_resume(&qs) == SCHED_ERR_DUPLICATE,
+          "resume while running is DUPLICATE");
+
+    CHECK(scheduler_pause() == SCHED_OK, "pause again");
+    scheduler_queues_t empty = {0};
+    CHECK(scheduler_resume(&empty) == SCHED_ERR_INVALID,
+          "resume with all-NULL queues is INVALID");
+    CHECK(scheduler_resume(NULL) == SCHED_OK,
+          "resume with NULL queues reuses existing queues");
+    CHECK(s_running, "resumed task is running");
+
+    /* Paused state entering a config transaction: stop clears prepared and
+     * channels without a handshake because the task is confirmed parked. */
+    CHECK(scheduler_pause() == SCHED_OK, "pause before transaction");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_DUPLICATE,
+          "paused transaction cannot prepare before stop");
+    unsigned waits = s_wait_calls;
+    notifies = host_task_notify_give_calls;
+    CHECK(scheduler_stop() == SCHED_OK, "stop from paused state succeeds");
+    CHECK(s_wait_calls == waits && host_task_notify_give_calls == notifies,
+          "stop from paused/confirmed skips handshake");
+    CHECK(!s_prepared && scheduler_get_channel_count() == 0 &&
+          s_stopped_confirmed,
+          "stop from paused clears prepared and channels");
+    CHECK(scheduler_resume(NULL) == SCHED_ERR_INVALID,
+          "resume after stop is INVALID");
+
+    /* Pause timeout keeps prepared/channels and leaves stop unconfirmed. */
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare after pause stop");
+    scheduler_activate();
+    s_auto_confirm = false;
+    CHECK(scheduler_pause() == SCHED_ERR_BUS, "pause timeout reports BUS");
+    CHECK(!s_running && !s_stopped_confirmed && s_prepared,
+          "pause timeout keeps prepared state");
+    CHECK(scheduler_get_channel_count() == 1, "pause timeout keeps channels");
+    CHECK(scheduler_resume(NULL) == SCHED_ERR_BUS,
+          "resume before stop confirmation returns BUS");
+    s_auto_confirm = true;
+    CHECK(scheduler_stop() == SCHED_OK, "stop retry after pause timeout");
+    CHECK(!s_prepared && s_stopped_confirmed,
+          "stop converges after pause timeout");
+    vQueueDelete(q);
+}
+
+static void test_rollback_repares_old_manifest_after_prepared_stop(void)
+{
+    reset_scheduler_state();
+    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
+    CHECK(q != NULL, "fixture queue");
+    scheduler_queues_t qs = {0};
+    qs.uart0_cmd_queue = q;
+    config_manifest_t old_manifest;
+    config_manifest_t new_manifest;
+    make_manifest_with_channel(&old_manifest, 21);
+    make_manifest_with_channel(&new_manifest, 22);
+
+    CHECK(scheduler_start_manifest(&qs, &old_manifest) == SCHED_OK,
+          "initial old manifest starts");
+    CHECK(s_running && s_prepared && scheduler_get_channel_count() == 1,
+          "old config running");
+    CHECK(scheduler_stop() == SCHED_OK, "tx_prepare stops old config");
+    CHECK(!s_prepared && scheduler_get_channel_count() == 0,
+          "tx_prepare clears prepared and channels");
+    CHECK(scheduler_prepare(&qs, &new_manifest) == SCHED_OK,
+          "staged manifest prepares");
+    CHECK(s_prepared && !s_running, "commit has not activated yet");
+
+    /* Commit/apply failure: rollback stops the prepared new manifest, then the
+     * applied old manifest must prepare+activate again. */
+    CHECK(scheduler_stop() == SCHED_OK,
+          "rollback stop clears an unactivated prepared manifest");
+    CHECK(!s_prepared && scheduler_get_channel_count() == 0 &&
+          s_stopped_confirmed,
+          "rollback stop resets prepared/channels without activate");
+    CHECK(scheduler_start_manifest(&qs, &old_manifest) == SCHED_OK,
+          "old manifest re-prepares and activates during rollback");
+    CHECK(s_running && s_prepared && scheduler_get_channel_count() == 1,
+          "old config resumes sampling");
+    CHECK(s_channels[0].config.id == 21, "old channel config restored");
+    CHECK(scheduler_stop() == SCHED_OK, "cleanup stop");
+    vQueueDelete(q);
+}
+
+static void test_parked_then_running_resets_wake(void)
+{
+    reset_scheduler_state();
+    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
+    CHECK(q != NULL, "fixture queue");
+    scheduler_queues_t qs = {0};
+    qs.uart0_cmd_queue = q;
+    config_manifest_t manifest;
+    memset(&manifest, 0, sizeof(manifest));
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
+          "prepare empty manifest");
+
+    host_task_ticks = 50000; /* long PARKED interval */
+    scheduler_activate();
+    s_delay_until_calls = 0;
+    s_first_delay_wake_base = 0;
+    if (setjmp(s_task_abort_jmp) == 0) {
+        s_task_abort_armed = true;
+        scheduler_task(NULL);
+        CHECK(false, "scheduler_task must not return");
+    }
+    s_task_abort_armed = false;
+    CHECK(s_delay_until_calls == 1, "task entered its work loop once");
+    CHECK(s_first_delay_wake_base == 50000,
+          "wake must reset to current tick when entering RUNNING");
+    CHECK(scheduler_stop() == SCHED_OK, "cleanup stop");
+    vQueueDelete(q);
+}
+
 /* ── Main ─────────────────────────────────────────────────────────── */
 
 int main(void)
@@ -789,6 +1091,13 @@ int main(void)
     test_command_outcome_separates_devices_on_same_channel();
     test_enqueue_success_does_not_clear_error_count();
     test_queue_full_does_not_bump_device_health();
+
+    test_init_is_idempotent_and_keeps_single_task();
+    test_prepare_activate_stop_handshake();
+    test_stop_timeout_keeps_task_retryable();
+    test_pause_resume_contract_and_paused_transaction();
+    test_rollback_repares_old_manifest_after_prepared_stop();
+    test_parked_then_running_resets_wake();
 
     if (failures != 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);

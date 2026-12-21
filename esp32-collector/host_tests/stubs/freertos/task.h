@@ -28,11 +28,22 @@ typedef struct { uint32_t dummy; } StaticTask_t;
 #define tskIDLE_PRIORITY 0
 
 static inline void vTaskDelay(TickType_t ticks) { (void)ticks; }
-static inline void vTaskDelete(TaskHandle_t task) { (void)task; }
+/* Host-test observability hooks. They default to the previous no-op behavior
+ * and are assigned only by tests that include the component .c directly. */
+static __attribute__((unused)) unsigned host_task_delete_calls;
+static __attribute__((unused)) unsigned host_task_create_static_calls;
+static __attribute__((unused)) unsigned host_task_create_static_pinned_calls;
+static __attribute__((unused)) unsigned host_task_notify_give_calls;
+static __attribute__((unused)) TickType_t host_task_ticks;
+static __attribute__((unused)) void (*host_task_notify_give_hook)(TaskHandle_t task);
+static __attribute__((unused)) uint32_t (*host_task_notify_take_hook)(int clear,
+                                                                      TickType_t ticks);
+
+static inline void vTaskDelete(TaskHandle_t task) { (void)task; host_task_delete_calls++; }
 static inline TaskHandle_t xTaskGetCurrentTaskHandle(void) { return (TaskHandle_t)1; }
 static inline UBaseType_t uxTaskPriorityGet(const TaskHandle_t task) { (void)task; return 5; }
 static inline UBaseType_t uxTaskGetStackHighWaterMark(const TaskHandle_t task) { (void)task; return 4096; }
-static inline TickType_t xTaskGetTickCount(void) { return 0; }
+static inline TickType_t xTaskGetTickCount(void) { return host_task_ticks; }
 
 /* xTaskCreate: returns pdPASS without creating a real task */
 static inline int xTaskCreate(void (*task_fn)(void *), const char *name,
@@ -55,6 +66,7 @@ static inline TaskHandle_t xTaskCreateStatic(void (*task_fn)(void *), const char
 {
     (void)task_fn; (void)name; (void)stack_depth; (void)param; (void)prio;
     if (stack == NULL || tcb == NULL) return NULL;
+    host_task_create_static_calls++;
     return (TaskHandle_t)1;
 }
 
@@ -70,16 +82,23 @@ static inline TaskHandle_t xTaskCreateStaticPinnedToCore(
     (void)task_fn; (void)name; (void)stack_depth; (void)param; (void)prio;
     (void)core_id;
     if (stack == NULL || tcb == NULL) return NULL;
+    host_task_create_static_pinned_calls++;
     return (TaskHandle_t)1;
 }
 
 /* Task notification stubs */
 static inline uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
 {
+    if (host_task_notify_take_hook) return host_task_notify_take_hook(clear, ticks);
     (void)clear; (void)ticks;
     return 0;
 }
 
-static inline void xTaskNotifyGive(TaskHandle_t task) { (void)task; }
+static inline void xTaskNotifyGive(TaskHandle_t task)
+{
+    host_task_notify_give_calls++;
+    if (host_task_notify_give_hook) host_task_notify_give_hook(task);
+    else (void)task;
+}
 
 #endif /* FREERTOS_TASK_H */

@@ -6,6 +6,7 @@
 #include "ota.h"
 #include "ota_internal.h"
 #include "ota_replay.h"
+#include "ota_cmd_mailbox.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_http_client.h"
@@ -63,7 +64,7 @@
  * 若余量不足会立刻在实测中暴露，而不是等到现场栈溢出。 */
 #define OTA_TASK_STACK_BYTES 4096
 
-/* OTA 任务的**静态**栈与 TCB（2026-10-05）。大小仍是 8KB，
+/* OTA 任务的**静态**栈与 TCB（2026-10-05）。大小见 OTA_TASK_STACK_BYTES，
  * 改的是"从哪来"：从堆分配改为静态分配。
  *
  * 为什么必须静态：xTaskCreate() 需要一整块**连续**堆内存（栈 + TCB）。
@@ -77,7 +78,7 @@
  * 救命通道，不能看运气。
  *
  * 静态分配把这块内存放进 .bss，不参与堆的分配与碎片，
- * 于是"OTA 能否启动"与堆状态彻底解耦。代价是 8KB 常驻 .bss，
+ * 于是"OTA 能否启动"与堆状态彻底解耦。代价是固定大小的静态栈常驻 .bss，
  * 换来"OTA 永远可用" —— 这个交换是值得的。
  *
  * 与本仓对 log_tx_task（2026-10-04）和 scheduler（2026-10-05）的修复同一手法，
@@ -85,14 +86,16 @@
  *
  * 注意：StackType_t 在 Xtensa 上是 4 字节，而 xTaskCreateStatic 的栈深度
  * 以**字**为单位（xTaskCreate 用字节），故显式做除法并加编译期断言。
- * 重试升级时可能重复创建，用 s_ota_task 句柄做二次防护（s_upgrading
- * 已提供主要串行化）。 */
+ * 首次 ota_start() 创建一次后任务常驻；失败/重试后由单槽命令邮箱复用同一
+ * 任务，不再删除或重建静态 TCB。 */
 #define OTA_TASK_STACK_WORDS (OTA_TASK_STACK_BYTES / sizeof(StackType_t))
 _Static_assert(OTA_TASK_STACK_BYTES % sizeof(StackType_t) == 0,
                "OTA_TASK_STACK_BYTES must be a whole number of StackType_t words");
 static StackType_t  s_ota_stack[OTA_TASK_STACK_WORDS];
 static StaticTask_t s_ota_tcb;
 static TaskHandle_t s_ota_task;
+/* 单槽命令邮箱：写入由 s_upgrading 串行化，常驻任务取件时先清空槽位。 */
+static ota_cmd_mailbox_t s_pending_cmd;
 
 /* WS-C: ONE 4 KiB I/O buffer for both OTA phases (was rx[4096] + buf[4096]).
  *
@@ -779,6 +782,40 @@ static esp_err_t ota_try_download(const char *ota_id, const char *url,
 /* Forward declarations */
 static void ota_task_func(void *pvParameters);
 
+/* 常驻 OTA 任务：首次 ota_start() 创建一次，之后失败/重试都复用同一任务。 */
+static bool ota_task_ensure_started(void)
+{
+    if (s_ota_task != NULL) return true;
+
+    /* 必须同时打最大连续块，只打 free heap 会误导；静态创建后此处不再依赖
+     * 堆碎片，保留诊断用于识别回归。 */
+    ESP_LOGI(TAG, "Creating resident ota_task with %u byte stack: free=%u largest=%u min_ever=%u "
+                  "(internal) | free=%u largest=%u min_ever=%u (total)",
+             (unsigned)OTA_TASK_STACK_BYTES,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+    /* 静态创建：栈与 TCB 都在 .bss，不从堆分配也不受碎片影响。返回即句柄，
+     * 失败为 NULL（与 xTaskCreate 的 pdPASS 语义不同）。 */
+    s_ota_task = xTaskCreateStatic(ota_task_func, "ota_task",
+                                   OTA_TASK_STACK_WORDS, NULL, 5,
+                                   s_ota_stack, &s_ota_tcb);
+    if (s_ota_task == NULL) {
+        /* 静态分配后理论上不可达；保留失败上报，避免服务器等 30s 超时才重试。 */
+        ESP_LOGE(TAG, "Failed to create ota_task (static): need %u bytes .bss "
+                      "(this should be unreachable); free=%u largest=%u min_ever=%u (internal)",
+                 (unsigned)OTA_TASK_STACK_BYTES,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        return false;
+    }
+    return true;
+}
+
 /* OTA start function */
 esp_err_t ota_start(const ota_cmd_t *cmd)
 {
@@ -792,178 +829,126 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
         free((void *)cmd);
         return ESP_ERR_INVALID_STATE;
     }
-
     s_upgrading = true;
     ESP_LOGI(TAG, "Starting OTA: %s from %s (expect %llu bytes)",
              cmd->ota_id, cmd->firmware_url, (unsigned long long)cmd->size_bytes);
 
-    /* Run OTA in a dedicated task so mqtt_task can keep running.
-     * cmd is passed directly — ota_task_func takes ownership and will free it. */
-    /* 必须同时打**最大连续块**，只打 free heap 会误导。
-     *
-     * xTaskCreate() 需要一整块**连续**内存（约 8192 字节栈 + TCB），
-     * 而堆的总空闲量可能够、却因为碎片没有 8192 的连续块而失败。
-     * 2026-10-01 的真实故障正是这一类：请求 16KB 栈而只有 14.3KB 空闲；
-     * 2026-10-05 修配置事务内存问题时又实测到配置刚结束时
-     * free=9648 但 largest 只有 7680 —— 小于 8192，此时 OTA 必然起不来，
-     * 而只看 free heap 会让人以为"还有 9.6KB，应该够"。
-     *
-     * 因此这里把 free / largest / min_ever 一并打出来，
-     * 让"OTA 起不来"能一眼区分为总量不足还是碎片所致。 */
-    ESP_LOGI(TAG, "Creating ota_task with %u byte stack: free=%u largest=%u min_ever=%u "
-                  "(internal) | free=%u largest=%u min_ever=%u (total)",
-             (unsigned)OTA_TASK_STACK_BYTES,
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
-    /* 静态创建：栈与 TCB 都在 .bss，**不从堆分配、也不受堆碎片影响**。
-     * 这正是本次要修的缺陷 —— 原实现要 8192 连续堆块，实测只有 7680，
-     * 于是 OTA 完全起不来（见文件上方 s_ota_stack 处的完整说明）。
-     * 返回即句柄，失败为 NULL（与 xTaskCreate 的 pdPASS 语义不同）。 */
-    s_ota_task = xTaskCreateStatic(ota_task_func, "ota_task",
-                                   OTA_TASK_STACK_WORDS, (void *)cmd, 5,
-                                   s_ota_stack, &s_ota_tcb);
-    if (s_ota_task == NULL) {
-        /* Report the failure instead of returning silently.
-         *
-         * This is load-bearing, not cosmetic: the server's SendOtaCommand()
-         * treats "no OtaProg within 30s" as a retryable condition and only
-         * fails the task after 3 attempts. A silent return here therefore
-         * costs the operator 90+ seconds and yields the generic message
-         * "no ack after 3 attempts", which points at the network rather than
-         * at the device. Observed 2026-10-01 on 30EDA0A9A808, where the real
-         * cause was a 16 KB stack request against 14.3 KB of free heap.
-         *
+    /* cmd 通过单槽邮箱交给常驻 ota_task，所有权在写入后归任务所有。 */
+    if (!ota_task_ensure_started()) {
+        /* Report the failure instead of returning silently: SendOtaCommand()
+         * treats no OtaProg as retryable and only fails after 3 attempts.
          * ota_id must still match the persisted replay identity for
          * ota_report_progress() to forward the callback, which
          * ota_classify_cmd() already set. */
-        ESP_LOGE(TAG, "Failed to create ota_task (static): need %u bytes .bss "
-                      "(this should be unreachable); free=%u largest=%u min_ever=%u (internal)",
-                 (unsigned)OTA_TASK_STACK_BYTES,
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         ota_report_progress(cmd->ota_id, 3, 0, "Insufficient heap to start OTA task");
         free((void *)cmd);
         s_upgrading = false;
         return ESP_ERR_NO_MEM;
     }
+    ota_cmd_mailbox_put(&s_pending_cmd, (ota_cmd_t *)cmd);
+    xTaskNotifyGive(s_ota_task);
     return ESP_OK;
 }
 
-/* OTA task entry point */
+/* OTA task entry point (resident: takes commands from the single-slot mailbox) */
 static void ota_task_func(void *pvParameters)
 {
-    ota_cmd_t *cmd = (ota_cmd_t *)pvParameters;
-
-    ESP_LOGI(TAG, "=== ota_task_func START ===");
-    ESP_LOGI(TAG, "  cmd->ota_id:      '%s'", cmd->ota_id);
-    ESP_LOGI(TAG, "  cmd->firmware_url:'%s'", cmd->firmware_url);
-    ESP_LOGI(TAG, "  cmd->checksum:    '%s'", cmd->checksum);
-    ESP_LOGI(TAG, "  cmd->version:     '%s'", cmd->version);
-    ESP_LOGI(TAG, "  cmd->size_bytes:  %llu bytes", (unsigned long long)cmd->size_bytes);
-    /* 口径：internal（2026-10-06，task-7）。esp_get_free_heap_size() 是
-     * heap_caps_get_free_size(MALLOC_CAP_DEFAULT) 的封装，s3p 上把 PSRAM 计入
-     * （8.3 MB），与 OTA 真正需要的内部 RAM 无关。 */
-    ESP_LOGI(TAG, "  Free heap: %u bytes (internal)",
-             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    (void)pvParameters;
 
     #define OTA_MAX_RETRIES 3
     static const int retry_delay_s[OTA_MAX_RETRIES] = {0, 2, 4};
 
-    esp_err_t err = ESP_FAIL;
-    for (int attempt = 0; attempt < OTA_MAX_RETRIES; attempt++) {
-        if (attempt > 0) {
-            ESP_LOGI(TAG, "OTA retry %d/%d after %ds", attempt + 1, OTA_MAX_RETRIES, retry_delay_s[attempt]);
-            vTaskDelay(pdMS_TO_TICKS(retry_delay_s[attempt] * 1000));
-            /* Reset NVS state before retry */
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ota_cmd_t *cmd = ota_cmd_mailbox_take(&s_pending_cmd);
+        if (cmd == NULL) continue;
+
+        ESP_LOGI(TAG, "=== ota_task_func START ===");
+        ESP_LOGI(TAG, "  cmd->ota_id:      '%s'", cmd->ota_id);
+        ESP_LOGI(TAG, "  cmd->firmware_url:'%s'", cmd->firmware_url);
+        ESP_LOGI(TAG, "  cmd->checksum:    '%s'", cmd->checksum);
+        ESP_LOGI(TAG, "  cmd->version:     '%s'", cmd->version);
+        ESP_LOGI(TAG, "  cmd->size_bytes:  %llu bytes", (unsigned long long)cmd->size_bytes);
+        /* 口径：internal（2026-10-06，task-7）。esp_get_free_heap_size() 是
+         * heap_caps_get_free_size(MALLOC_CAP_DEFAULT) 的封装，s3p 上把 PSRAM 计入
+         * （8.3 MB），与 OTA 真正需要的内部 RAM 无关。 */
+        ESP_LOGI(TAG, "  Free heap: %u bytes (internal)",
+                 (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+        esp_err_t err = ESP_FAIL;
+        for (int attempt = 0; attempt < OTA_MAX_RETRIES; attempt++) {
+            if (attempt > 0) {
+                ESP_LOGI(TAG, "OTA retry %d/%d after %ds", attempt + 1, OTA_MAX_RETRIES, retry_delay_s[attempt]);
+                vTaskDelay(pdMS_TO_TICKS(retry_delay_s[attempt] * 1000));
+                /* Reset NVS state before retry */
+                ota_nvs_set_state(OTA_STATE_NONE);
+            }
+
+            err = ota_try_download(cmd->ota_id, cmd->firmware_url, cmd->checksum, cmd->size_bytes, cmd->version);
+            if (err == ESP_OK) {
+                break;  /* success */
+            }
+
+            ESP_LOGW(TAG, "OTA attempt %d/%d failed", attempt + 1, OTA_MAX_RETRIES);
+        }
+
+        if (err != ESP_OK) {
+            /* All retries exhausted */
             ota_nvs_set_state(OTA_STATE_NONE);
+            ota_report_progress(cmd->ota_id, 3, 0, "Download failed after retries");
+            free(cmd);
+            /* 最后释放占用：新 ota_start 看到空闲时邮箱已空、旧命令已释放。 */
+            s_upgrading = false;
+            continue;
         }
 
-        err = ota_try_download(cmd->ota_id, cmd->firmware_url, cmd->checksum, cmd->size_bytes, cmd->version);
-        if (err == ESP_OK) {
-            break;  /* success */
+        /* Checksum OK — set boot partition and reboot */
+        const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
+        if (update_partition == NULL) {
+            ESP_LOGE(TAG, "Cannot get update partition after OTA write");
+            ota_nvs_set_state(OTA_STATE_NONE);
+            ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
+            free(cmd);
+            s_upgrading = false;
+            continue;
         }
 
-        ESP_LOGW(TAG, "OTA attempt %d/%d failed", attempt + 1, OTA_MAX_RETRIES);
-    }
+        err = esp_ota_set_boot_partition(update_partition);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to set boot partition: %s", esp_err_to_name(err));
+            ota_nvs_set_state(OTA_STATE_NONE);
+            ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
+            free(cmd);
+            s_upgrading = false;
+            continue;
+        }
 
-    if (err != ESP_OK) {
-        /* All retries exhausted */
-        ota_nvs_set_state(OTA_STATE_NONE);
-        ota_report_progress(cmd->ota_id, 3, 0, "Download failed after retries");
+        ESP_LOGI(TAG, "Boot partition set to next partition");
+        /* 栈水位测量：常驻任务跨多次 OTA 复用同一条栈，
+         * uxTaskGetStackHighWaterMark 返回的是**累计历史最小剩余**（保守最坏值），
+         * 即"离栈溢出最近的时刻还差多少"——这正是选栈大小需要的数。
+         *
+         * OTA_TASK_STACK_BYTES 从 16KB 降到 8KB 是照着 IDF 示例抄的量级，从未按
+         * 本固件实测用量论证；继续用这里打印的实测值决定能否进一步收紧。 */
+        {
+            UBaseType_t hw = uxTaskGetStackHighWaterMark(NULL);
+            ESP_LOGI(TAG, "[otamem] ota_task stack: total=%u high_water_free=%u used≈%u",
+                     (unsigned)OTA_TASK_STACK_BYTES, (unsigned)(hw * sizeof(StackType_t)),
+                     (unsigned)(OTA_TASK_STACK_BYTES - hw * sizeof(StackType_t)));
+            ESP_LOGI(TAG, "[otamem] heap now: free=%u largest=%u min_ever=%u (internal)",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        ota_nvs_set_state(OTA_STATE_VERIFYING);
+        ota_report_progress(cmd->ota_id, 1, 100, NULL);
+
         free(cmd);
-        s_upgrading = false;
-        /* 先清句柄再删除：vTaskDelete(NULL) 不返回，清必须在前。
-         * 静态任务的栈/TCB 不会被释放（它们在 .bss，见 s_ota_stack 的说明），
-         * 因此下一次升级可以安全复用同一组缓冲。 */
-        s_ota_task = NULL;
-        vTaskDelete(NULL);
-        return;
+        ESP_LOGI(TAG, "Rebooting in 1 second...");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_restart();
+        /* esp_restart() 正常不返回；若返回则留在常驻循环等待下一次命令。 */
     }
-
-    /* Checksum OK — set boot partition and reboot */
-    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
-    if (update_partition == NULL) {
-        ESP_LOGE(TAG, "Cannot get update partition after OTA write");
-        ota_nvs_set_state(OTA_STATE_NONE);
-        ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
-        free(cmd);
-        s_upgrading = false;
-        /* 先清句柄再删除：vTaskDelete(NULL) 不返回，清必须在前。
-         * 静态任务的栈/TCB 不会被释放（它们在 .bss，见 s_ota_stack 的说明），
-         * 因此下一次升级可以安全复用同一组缓冲。 */
-        s_ota_task = NULL;
-        vTaskDelete(NULL);
-        return;
-    }
-
-    err = esp_ota_set_boot_partition(update_partition);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to set boot partition: %s", esp_err_to_name(err));
-        ota_nvs_set_state(OTA_STATE_NONE);
-        ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
-        free(cmd);
-        s_upgrading = false;
-        /* 先清句柄再删除：vTaskDelete(NULL) 不返回，清必须在前。
-         * 静态任务的栈/TCB 不会被释放（它们在 .bss，见 s_ota_stack 的说明），
-         * 因此下一次升级可以安全复用同一组缓冲。 */
-        s_ota_task = NULL;
-        vTaskDelete(NULL);
-        return;
-    }
-
-    ESP_LOGI(TAG, "Boot partition set to next partition");
-    /* 一次性测量：OTA 任务的真实栈用量与剩余堆。
-     *
-     * 为什么需要：OTA_TASK_STACK_BYTES 从 16KB 降到 8KB 是照着 IDF 示例
-     * 抄的量级，**从未按本固件的实测用量论证**。而 8KB 常驻 .bss 会永久
-     * 拿走 8KB 堆 —— 在只有约 19KB 空闲堆的 S3 上这是很大的代价，
-     * 实测会导致配置事务后堆再次紧张（MQTT 上报 tcp_write errno=11）。
-     * 因此先量真实用量，再决定能否进一步收紧。
-     *
-     * uxTaskGetStackHighWaterMark 返回**历史最小剩余**（字节），
-     * 即"离栈溢出最近的时刻还差多少"——这正是选栈大小需要的数。 */
-    {
-        UBaseType_t hw = uxTaskGetStackHighWaterMark(NULL);
-        ESP_LOGI(TAG, "[otamem] ota_task stack: total=%u high_water_free=%u used≈%u",
-                 (unsigned)OTA_TASK_STACK_BYTES, (unsigned)(hw * sizeof(StackType_t)),
-                 (unsigned)(OTA_TASK_STACK_BYTES - hw * sizeof(StackType_t)));
-        ESP_LOGI(TAG, "[otamem] heap now: free=%u largest=%u min_ever=%u (internal)",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    }
-    ota_nvs_set_state(OTA_STATE_VERIFYING);
-    ota_report_progress(cmd->ota_id, 1, 100, NULL);
-
-    free(cmd);
-    ESP_LOGI(TAG, "Rebooting in 1 second...");
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_restart();
 }
 
 bool ota_is_upgrading(void)

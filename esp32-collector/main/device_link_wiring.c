@@ -117,8 +117,9 @@ uint32_t device_link_delim_bytes(uint32_t max_payload)
  *     ⇒ 据此缩到 **6144**（1.47x 余量，高于本仓已接受的 status 1.28x / hello_super 1.41x）。
  *     ⇒ 先测、再改；把 dev_link 加进采样名单（纯观测）正是让这一步可做的前提。
  *
- *     ⚠ 缩栈的**前置**已核实：OTA **不在此任务栈上**（ota_start() 用
- *     xTaskCreateStatic 另建 ota_task，见 ota.c:79/108/903）⇒ 第 ① 条只影响
+ *     ⚠ 缩栈的**前置**已核实：OTA **不在此任务栈上**（首次 ota_start() 经
+ *     ota_task_ensure_started() 用 xTaskCreateStatic 创建一次常驻 ota_task，
+ *     之后复用同一任务与静态 .bss 栈，见 ota.c）⇒ 第 ① 条只影响
  *     "栈不能放 PSRAM"，不影响栈**多大**。
  *
  * ## 归一化（P8 不变性）
@@ -488,8 +489,9 @@ static void log_link_heap(const char *step) { (void)step; }
  * 本任务**不会**执行 OTA 的实际工作：
  *   devlink_on_msg → msg_handler_process → handler_data_process_ota
  *     只**解析** OtaCmd，然后调 ota_start()；
- *   ota_start() 用 **xTaskCreateStatic** 另建 ota_task（ota.c:903，栈在 .bss），
- *   **下载与 esp_ota_write 全在那个任务里**。
+ *   首次 ota_start() 用 **xTaskCreateStatic** 创建一次常驻 ota_task
+ *   （ota.c 的 ota_task_ensure_started()，栈在 .bss）；之后失败/重试经单槽
+ *   命令邮箱复用同一任务，**下载与 esp_ota_write 全在那个任务里**。
  * ⇒ OTA 不落在本栈上，"先测 OTA 峰值再定栈"对本任务**不适用**。
  *
  * ### 取值与余量
