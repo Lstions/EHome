@@ -29,7 +29,7 @@
 ### 1.3 当前基线
 
 - 平台：`deploy/release.json` 的 `version` 当前为 `2.10.0`；下一平台发布应更新为新的 `X.Y.Z` 并打 `vX.Y.Z` tag。
-- 固件：仓库根 `VERSION` 当前为 `2.9.0`，是已发布的固件基线；下一次固件发布需提升 `VERSION` 并打新的 `fw-vX.Y.Z` tag。固件与平台版本相互独立，不要求同号。
+- 固件：仓库根 `VERSION` 当前为 `2.10.0`，是已发布的固件基线；下一次固件发布需提升 `VERSION` 并打新的 `fw-vX.Y.Z` tag。固件与平台版本相互独立，不要求同号。
 - 已发布的固件 tag/Release 见 GitHub Releases（`fw-v*`）；仓库本身不会自动创建或推送 tag，也不会自动改 `VERSION` 或 `deploy/release.json`。
 
 ## 2. 平台发布步骤（`vX.Y.Z`）
