@@ -130,6 +130,10 @@ export const INFO_FIELDS = {
   certActiveSlot: 16,
   certEpoch: 17,
   nvsFreeEntries: 18,
+  /** 编译期硬件档位（旧固件缺失；方案 §3.6） */
+  hwProfile: 19,
+  /** 当前运行固件 ELF SHA-256（64 位小写 hex，旧固件缺失） */
+  fwElfSha256: 20,
 } as const
 
 /** GET_STATUS 响应字段（0x91）。 */
@@ -348,6 +352,10 @@ export interface DeviceInfo {
   certActiveSlot: number
   certEpoch: number
   nvsFreeEntries: number
+  /** 字段 19：硬件档位；旧固件缺失时为 undefined（前端禁用 BLE 升级） */
+  hwProfile?: string
+  /** 字段 20：运行固件 ELF SHA-256；旧固件缺失时为 undefined */
+  fwElfSha256?: string
 }
 
 /** GET_STATUS（0x91）解码结果。 */

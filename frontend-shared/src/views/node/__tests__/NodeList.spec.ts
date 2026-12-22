@@ -23,16 +23,39 @@ const source = [pageSource, useNodeListSource, nodeGridCardSource, nodeTableSour
 // 显式标注 mock 签名: 无参 `vi.fn(() => ...)` 会把 `mock.calls` 推成 `[][]`
 // (长度 0 的元组), 之后读 `calls[0][0]` 会报 TS2493。标注后 calls 是
 // `[params?, force?][]`, 既能断言参数、也不需要任何 `as any`。
-const { mockFetchNodes, mockGetCachedList, mockPush, mockRouteQuery, mockCreate, mockInfo, mockWarning, mockSuccess } = vi.hoisted(() => ({
+const BASE_PROFILES = [
+  { id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' },
+  { id: 's3p-n16', chip: 'esp32s3', chip_id: 9, flash_mb: 16, psram: true, ota_slot_bytes: 6815744, partition_table: 'partitions/ota_16m.csv', ble_default: true, display_name: 'ESP32-S3 16MB + PSRAM' },
+]
+
+const { mockFetchNodes, mockGetCachedList, mockPush, mockRouteQuery, mockCreate, mockInfo, mockWarning, mockSuccess, mockProfileState } = vi.hoisted(() => ({
   mockFetchNodes: vi.fn<(params?: NodeListParams, force?: boolean) => Promise<void>>(() => Promise.resolve()),
   mockGetCachedList: vi.fn(() => ({
     items: [
-      { id: 1, node_id: 'node-1', name: 'Collector-A', model: 'ESP32', status: 'online' },
-      { id: 2, node_id: 'node-2', name: 'Collector-B', model: 'RPi4', status: 'offline' },
+      { id: 1, node_id: 'node-1', name: 'Collector-A', model: 'ESP32', platform: 'esp32c6', hw_profile: 'c6-n8', hw_source: 'reported', status: 'online' },
+      { id: 2, node_id: 'node-2', name: 'Collector-B', model: 'RPi4', platform: 'esp32s3', hw_profile: 's3p-n16', hw_source: 'manual', status: 'offline' },
       { id: 3, node_id: 'node-3', name: 'Collector-C', model: 'ESP32', status: 'online' },
     ],
     total: 3,
   })),
+  mockProfileState: {
+    profiles: [
+      { id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' },
+      { id: 's3p-n16', chip: 'esp32s3', chip_id: 9, flash_mb: 16, psram: true, ota_slot_bytes: 6815744, partition_table: 'partitions/ota_16m.csv', ble_default: true, display_name: 'ESP32-S3 16MB + PSRAM' },
+    ],
+    catalogReady: true,
+    loading: false,
+    error: '',
+    ensureLoaded: vi.fn(() => Promise.resolve()),
+    retry: vi.fn(() => Promise.resolve()),
+  } as {
+    profiles: typeof BASE_PROFILES
+    catalogReady: boolean
+    loading: boolean
+    error: string
+    ensureLoaded: ReturnType<typeof vi.fn>
+    retry: ReturnType<typeof vi.fn>
+  },
   mockPush: vi.fn(),
   // `?action=add` 深链用例要在 mount 前改这个对象, 因此必须是可变的共享引用。
   mockRouteQuery: {} as Record<string, string>,
@@ -76,6 +99,7 @@ vi.mock('@/stores/node', () => ({
   }),
 }))
 vi.mock('@/stores/websocket', () => ({ useWebSocketStore: () => ({ connected: false, subscribe: vi.fn(() => vi.fn()) }) }))
+vi.mock('@/stores/deviceProfile', () => ({ useDeviceProfileStore: () => mockProfileState }))
 vi.mock('@/events/events', () => ({ WS_EVENT: { NODE_STATUS: 'node_status' } }))
 // OTAForm(生产组件) 挂载即拉固件列表: 不 mock 会真的发 HTTP, 用例不再自洽。
 vi.mock('@/stores/firmware', () => ({ useFirmwareStore: () => ({ list: [], fetchList: vi.fn(() => Promise.resolve()) }) }))
@@ -94,6 +118,10 @@ describe('NodeList.vue', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    mockProfileState.profiles = [...BASE_PROFILES]
+    mockProfileState.catalogReady = true
+    mockProfileState.loading = false
+    mockProfileState.error = ''
     for (const key of Object.keys(mockRouteQuery)) delete mockRouteQuery[key]
   })
 
@@ -120,12 +148,14 @@ describe('NodeList.vue', () => {
     expect(source).toContain('nodes.value = nodes.value.filter')
   })
 
-  it('uses search, status, model filters and restores page one when filters reset', () => {
+  it('uses search, status, profile filters and restores page one when filters reset', () => {
     expect(source).toContain('searchKeyword')
     expect(source).toContain('statusFilter')
-    expect(source).toContain('modelFilter')
+    expect(source).toContain('profileFilter')
     expect(source).toContain('const filteredNodes = computed')
     expect(source).toContain('currentPage.value = 1')
+    expect(source).not.toContain('modelFilter')
+    expect(source).not.toContain('collector-model')
   })
 
   it('initializes query filters, offers grid/list views, and routes detail navigation', () => {
@@ -157,9 +187,10 @@ describe('NodeList.vue', () => {
     expect(source).toContain('if (!confirmed) return')
   })
 
-  it('derives summary stats and model options from cached nodes', () => {
+  it('derives summary stats and profile options from the device profile catalog', () => {
     expect(source).toContain('const stats = reactive')
-    expect(source).toContain('const modelOptions = computed')
+    expect(source).toContain('const profileOptions = computed')
+    expect(source).toContain('NODE_PROFILE_UNKNOWN_FILTER')
     expect(source).toContain("stats.online = list.filter(c => c.status === 'online').length")
   })
 
@@ -190,8 +221,8 @@ describe('NodeList.vue', () => {
     // 后端说 total=57 但本页只给 3 条 —— 本地切片会渲染出错误行数或错误页数。
     mockGetCachedList.mockReturnValue({
       items: [
-        { id: 1, node_id: 'n1', name: 'Collector-A', model: 'ESP32', status: 'online' },
-        { id: 2, node_id: 'n2', name: 'Collector-B', model: 'RPi4', status: 'offline' },
+        { id: 1, node_id: 'n1', name: 'Collector-A', model: 'ESP32', platform: 'esp32c6', hw_profile: 'c6-n8', hw_source: 'reported', status: 'online' },
+        { id: 2, node_id: 'n2', name: 'Collector-B', model: 'RPi4', platform: 'esp32s3', hw_profile: 's3p-n16', hw_source: 'manual', status: 'offline' },
         { id: 3, node_id: 'n3', name: 'Collector-C', model: 'ESP32', status: 'online' },
       ],
       total: 57,
@@ -222,7 +253,7 @@ describe('NodeList.vue', () => {
     expect(mockFetchNodes.mock.calls.at(-1)![0]).toMatchObject({ page: 1, page_size: 20, status: 'online' })
   })
 
-  it('I-11: 型号筛选重置页码并作为服务端 model 参数下发', async () => {
+  it('I-11: 硬件档位筛选重置页码并作为服务端 profile 参数下发', async () => {
     const wrapper = mountList()
     await flushPromises()
     const vm = wrapper.vm as any
@@ -232,11 +263,49 @@ describe('NodeList.vue', () => {
     await flushPromises()
     mockFetchNodes.mockClear()
 
-    vm.modelFilter = 'ESP32'
+    vm.profileFilter = 'c6-n8'
     await flushPromises()
 
     expect(vm.currentPage).toBe(1)
-    expect(mockFetchNodes.mock.calls.at(-1)![0]).toMatchObject({ page: 1, model: 'ESP32' })
+    expect(mockFetchNodes.mock.calls.at(-1)![0]).toMatchObject({ page: 1, profile: 'c6-n8' })
+  })
+
+  it('I-11: 档位筛选合成「待识别（unknown）」选项并可下发 profile=unknown', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    expect(vm.profileOptions.map((o: any) => o.value)).toContain('unknown')
+    expect(vm.profileOptions.map((o: any) => o.value)).toContain('c6-n8')
+    expect(vm.profileOptions.find((o: any) => o.value === 'unknown')?.label).toContain('待识别')
+
+    vm.currentPage = 2
+    await vm.fetchNodes()
+    await flushPromises()
+    mockFetchNodes.mockClear()
+    vm.profileFilter = 'unknown'
+    await flushPromises()
+    expect(vm.currentPage).toBe(1)
+    expect(mockFetchNodes.mock.calls.at(-1)![0]).toMatchObject({ page: 1, profile: 'unknown' })
+  })
+
+  it('档位目录加载失败：禁用档位下拉并显示错误与重试（不渲染空下拉）', async () => {
+    mockProfileState.catalogReady = false
+    mockProfileState.error = '档位目录加载失败：Request failed with status code 404'
+    mockProfileState.profiles = []
+    const wrapper = mountList()
+    await flushPromises()
+    const errorBox = wrapper.find('[data-testid="node-profile-catalog-error"]')
+    expect(errorBox.exists()).toBe(true)
+    expect(errorBox.text()).toContain('档位目录加载失败')
+    // 工具栏里的第二个 select 是硬件档位筛选；目录失败时必须 disabled
+    const selects = wrapper.findAll('.toolbar-left select')
+    expect(selects.length).toBeGreaterThanOrEqual(2)
+    expect(selects[1].attributes('disabled')).toBeDefined()
+    const retry = wrapper.findAll('button').find(b => b.text().includes('重试'))
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await flushPromises()
+    expect(mockProfileState.retry).toHaveBeenCalled()
   })
 
   it('I-11: 搜索变化重置页码并作为服务端 search 参数下发', async () => {
@@ -263,7 +332,7 @@ describe('NodeList.vue', () => {
     const vm = wrapper.vm as any
 
     vm.statusFilter = 'online'
-    vm.modelFilter = 'ESP32'
+    vm.profileFilter = 'c6-n8'
     vm.searchKeyword = 'collector'
     await new Promise(resolve => setTimeout(resolve, 350))
     await flushPromises()
@@ -411,7 +480,9 @@ describe('NodeList.vue', () => {
     expect(otaForm.exists()).toBe(true)
     expect(otaForm.props('visible')).toBe(true)
     expect(otaForm.props('collectorId')).toBe(node.node_id)
-    expect(otaForm.props('collectorModel')).toBe(node.model)
+    expect(otaForm.props('hwProfile')).toBe('s3p-n16')
+    expect(otaForm.props('hwSource')).toBe('manual')
+    expect((otaForm.props() as unknown as Record<string, unknown>).collectorModel).toBeUndefined()
     // config/tab 分支保持原样: 那条 query 由 NodeOverview 消费, 不是本轮死入口。
     expect(source).toContain("router.push(`/node/${node.node_id}?tab=config`)")
   })

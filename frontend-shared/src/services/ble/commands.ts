@@ -177,6 +177,9 @@ export function decodeDeviceInfo(reader: TlvReader): DeviceInfo {
     certActiveSlot: reader.getVarint(INFO_FIELDS.certActiveSlot, 0),
     certEpoch: reader.getVarint(INFO_FIELDS.certEpoch, 0),
     nvsFreeEntries: reader.getVarint(INFO_FIELDS.nvsFreeEntries, 0),
+    // 字段 19/20 是方案新增：旧固件不发即 undefined，页面据此禁用 BLE 升级。
+    hwProfile: reader.has(INFO_FIELDS.hwProfile) ? reader.getString(INFO_FIELDS.hwProfile, '') : undefined,
+    fwElfSha256: reader.has(INFO_FIELDS.fwElfSha256) ? reader.getString(INFO_FIELDS.fwElfSha256, '') : undefined,
   }
 }
 

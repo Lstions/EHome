@@ -6,6 +6,8 @@
 #include "ota.h"
 #include "ota_local.h"
 #include "ota_internal.h"
+#include "board_profile.h"
+#include "fw_identity.h"
 #include "ota_replay.h"
 #include "ota_cmd_mailbox.h"
 #include "esp_log.h"
@@ -102,8 +104,8 @@ static ota_cmd_mailbox_t s_pending_cmd;
 /* WS-C: ONE 4 KiB I/O buffer for both OTA phases (was rx[4096] + buf[4096]).
  *
  * Why merging is safe: ota_try_download() runs the phases strictly
- * serially -- ota_download_http() finishes (esp_http_client_close +
- * esp_ota_end) before ota_verify() starts -- and the whole OTA runs in the
+ * serially -- ota_download_http() finishes (esp_http_client_close) and
+ * esp_ota_end + fw_validate_image() run before the next phase -- and the whole OTA runs in the
  * single ota_task under the s_upgrading guard, so the download read buffer and
  * the SHA-256 partition read buffer can never be live at the same time.
  *
@@ -145,6 +147,8 @@ typedef enum {
 } ota_nvs_state_t;
 
 static bool s_upgrading = false;   /* HTTP OTA 占用（原子访问，见 ota_http_is_upgrading） */
+/* HTTP 中止标志（方案 §3.6：校验后、设置启动分区前检查原子 abort 标志）。 */
+static volatile bool s_abort_requested = false;
 static char s_download_ota_id[64] = {0};  /* set before download for progress reporting */
 
 /* --- Progress callback injection (decouples from msg_handler) --- */
@@ -328,51 +332,66 @@ void ota_mark_invalid_rollback(ota_rollback_trigger_t trigger)
     esp_restart();
 }
 
-/**
- * @brief Convert binary SHA256 hash to hex string
- */
-static void sha256_to_hex(const uint8_t *hash, char *hex_out)
+static int hex_nibble(char c)
 {
-    static const char hex_chars[] = "0123456789abcdef";
-    for (int i = 0; i < 32; i++) {
-        hex_out[i * 2]     = hex_chars[(hash[i] >> 4) & 0x0F];
-        hex_out[i * 2 + 1] = hex_chars[hash[i] & 0x0F];
-    }
-    hex_out[64] = '\0';
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 
-/**
- * @brief Validate firmware SHA256 checksum against expected value
- * @param expected_checksum Hex-encoded SHA256 string from server (64 chars)
- * @param computed_hash    Binary SHA256 hash computed from firmware
- * @return true if checksums match, false otherwise
- */
-static bool validate_firmware(const char *expected_checksum, const uint8_t *computed_hash)
+/** @brief 严格解析 64 位 hex SHA-256；空串/长度不符/非 hex 一律拒绝（不再空 checksum 放行）。 */
+static bool parse_sha256_hex64(const char *text, uint8_t out[32])
 {
-    if (expected_checksum == NULL || expected_checksum[0] == '\0') {
-        ESP_LOGW(TAG, "No checksum provided, skipping validation");
-        return true;  /* Allow OTA without checksum for backward compatibility */
-    }
-
-    char computed_hex[65];
-    sha256_to_hex(computed_hash, computed_hex);
-
-    ESP_LOGI(TAG, "Expected checksum: %s", expected_checksum);
-    ESP_LOGI(TAG, "Computed checksum: %s", computed_hex);
-
-    if (strcasecmp(expected_checksum, computed_hex) != 0) {
-        ESP_LOGE(TAG, "SHA256 checksum mismatch! Firmware rejected.");
+    if (text == NULL || strlen(text) != 64u) {
         return false;
     }
-
-    ESP_LOGI(TAG, "SHA256 checksum verified OK");
+    for (size_t i = 0; i < 32u; i++) {
+        int hi = hex_nibble(text[i * 2u]);
+        int lo = hex_nibble(text[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
     return true;
 }
 
+/* 校验结果 -> OtaProg 具体 error_msg（确定性失败不重试，方案 §3.6） */
+static const char *validate_result_error_msg(fw_validate_result_t vr)
+{
+    switch (vr) {
+    case FW_VALIDATE_OK:                return NULL;
+    case FW_VALIDATE_NO_IDENTITY:       return "image identity missing";
+    case FW_VALIDATE_IDENTITY_INVALID:  return "image identity invalid";
+    case FW_VALIDATE_IDENTITY_CONFLICT: return "image identity conflict";
+    case FW_VALIDATE_PROFILE_MISMATCH:  return "profile mismatch";
+    case FW_VALIDATE_HARDWARE_MISMATCH: return "hardware mismatch";
+    case FW_VALIDATE_VERSION_MISMATCH:  return "version mismatch";
+    case FW_VALIDATE_SIZE_MISMATCH:     return "size mismatch";
+    case FW_VALIDATE_SHA_MISMATCH:      return "sha mismatch";
+    case FW_VALIDATE_SLOT_EXCEEDED:     return "image too large";
+    case FW_VALIDATE_IMAGE_INVALID:     return "image invalid";
+    case FW_VALIDATE_IO_ERROR:          return "image read failed";
+    default:                            return "image invalid";
+    }
+}
+
+/* 升级分区流式读取回调（fw_validate_image 一次遍历复用 s_ota_io_buf） */
+static esp_err_t ota_partition_read_cb(void *ctx, uint32_t offset, uint8_t *buf,
+                                       size_t len, size_t *out_read)
+{
+    const esp_partition_t *part = (const esp_partition_t *)ctx;
+    if (out_read != NULL) *out_read = 0;
+    if (part == NULL || buf == NULL || out_read == NULL) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = esp_partition_read(part, (size_t)offset, buf, len);
+    if (err == ESP_OK) *out_read = len;
+    return err;
+}
+
 /* Forward declarations for refactored OTA functions */
-static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes);
-static esp_err_t ota_verify(const char *expected_checksum,
-                            uint32_t total_bytes, uint64_t expected_size);
+static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes,
+                                   esp_ota_handle_t *out_handle);
 
 /**
  * @brief Build the esp_http_client_config_t based on URL scheme and Kconfig settings.
@@ -436,14 +455,17 @@ static esp_err_t build_ota_http_config(esp_http_client_config_t *cfg,
 }
 
 /**
- * @brief Download firmware image via HTTP or HTTPS.
- * @return ESP_OK on success, ESP_FAIL/esp_err_t on failure.
- *         On success, *out_total_bytes is set to the number of bytes written.
+ * @brief Download firmware image via HTTP or HTTPS (writes upgrade partition; no esp_ota_end).
+ *
+ * 成功时返回仍打开的 esp_ota 句柄（调用方统一按 esp_ota_end → 流式校验 → 中止检查 →
+ * 设置启动分区 的顺序执行）；失败路径负责 esp_ota_abort 释放句柄。
  */
 static esp_err_t ota_download(const char *url, uint64_t expected_size,
-                              uint32_t *out_total_bytes)
+                              uint32_t *out_total_bytes, esp_ota_handle_t *out_handle)
 {
-    esp_err_t err;
+    (void)expected_size;
+    esp_err_t err = ESP_FAIL;
+    if (out_handle != NULL) *out_handle = 0;
 
     /* Partition safety check: ensure update partition is not the running partition. */
     const esp_partition_t *running_part = esp_ota_get_running_partition();
@@ -474,7 +496,7 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
         return ESP_ERR_NOT_SUPPORTED;
 #else
         ESP_LOGW(TAG, "Using plain HTTP (development mode)");
-        err = ota_download_http(url, out_total_bytes);
+        err = ota_download_http(url, out_total_bytes, out_handle);
 #endif
     } else {
         /* HTTPS path: use esp_http_client with certificate verification */
@@ -515,7 +537,7 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
             return ESP_FAIL;
         }
 
-        esp_ota_handle_t ota_handle;
+        esp_ota_handle_t ota_handle = 0;
         err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &ota_handle);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
@@ -528,7 +550,7 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
         uint8_t *rx_buf = malloc(4096);
         if (!rx_buf) {
             ESP_LOGE(TAG, "Failed to allocate receive buffer");
-            esp_ota_end(ota_handle);
+            (void)esp_ota_abort(ota_handle);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             return ESP_ERR_NO_MEM;
@@ -540,7 +562,7 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "esp_ota_write failed at %d bytes: %s", total, esp_err_to_name(err));
                 free(rx_buf);
-                esp_ota_end(ota_handle);
+                (void)esp_ota_abort(ota_handle);
                 esp_http_client_close(client);
                 esp_http_client_cleanup(client);
                 return err;
@@ -554,18 +576,37 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
             }
         }
 
+        if (n < 0) {
+            ESP_LOGE(TAG, "HTTPS read failed at %d bytes: %d", total, n);
+            free(rx_buf);
+            (void)esp_ota_abort(ota_handle);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            return ESP_FAIL;
+        }
+        if (cl > 0 && total < cl) {
+            ESP_LOGE(TAG, "HTTPS download incomplete: %d/%d bytes", total, cl);
+            free(rx_buf);
+            (void)esp_ota_abort(ota_handle);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            return ESP_FAIL;
+        }
+
         free(rx_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
 
-        err = esp_ota_end(ota_handle);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
-            return err;
+        if (total == 0) {
+            ESP_LOGE(TAG, "Zero bytes downloaded (HTTPS)");
+            (void)esp_ota_abort(ota_handle);
+            return ESP_FAIL;
         }
-
+        /* 不在这里 esp_ota_end：统一在下载成功后按校验顺序执行 */
         *out_total_bytes = (uint32_t)total;
+        if (out_handle != NULL) *out_handle = ota_handle;
         ESP_LOGI(TAG, "HTTPS OTA written %d bytes", total);
+        return ESP_OK;
     }
 
     if (err != ESP_OK) {
@@ -577,36 +618,18 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
 /**
  * @brief HTTP download path (development mode).
  */
-static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes)
+static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes,
+                                   esp_ota_handle_t *out_handle)
 {
+    if (out_handle != NULL) *out_handle = 0;
     esp_http_client_config_t cli_cfg = {0};
     cli_cfg.url = url;
     cli_cfg.timeout_ms = 30000;
-    /* HTTP 客户端内部缓冲：**1024/512（原 2048/1024，更早是 8192）。**
-     *
-     * 这两个值由 esp_http_client_init() 各 malloc 成一块**连续**内存，
-     * 因此能否分配成功取决于"最大连续块"而不是总空闲量：
-     *   - 8192 时曾在 S3 上出现"33880 字节空闲但没有 8KB 连续块"而失败；
-     *   - 2048 时实测 OTA 期间 largest free block 只有 1024，
-     *     直接报 "HTTP_CLIENT: Allocation failed"。
-     *
-     * 1024/512 配合下面的 4KB 静态读缓冲足够：HTTP 头很小，正文由 read()
-     * 循环反复取，缓冲大小只影响系统调用次数、不影响正确性。
-     * 降这两个值是为了让 **OTA 在 S3 的碎片化堆上仍有可用的连续块**。 */
     cli_cfg.buffer_size = 1024;
     cli_cfg.buffer_size_tx = 512;
 
     esp_http_client_handle_t client = esp_http_client_init(&cli_cfg);
     if (client == NULL) {
-        /* esp_http_client_init() returns NULL when its internal TX/RX buffers
-         * cannot be allocated. Report the sizes and the largest free block so a
-         * heap-fragmentation failure is distinguishable from a bad URL -- the
-         * raw "Allocation failed" from IDF does not say which. */
-        /* 口径（2026-10-06，task-7）：internal —— 与门禁 mem_guard 同口径。
-         * esp_http_client_init() 的 TX/RX 缓冲来自内部 RAM，而旧写法用
-         * esp_get_free_heap_size()（= MALLOC_CAP_DEFAULT，含 PSRAM），在 s3p 上
-         * 打的是 8.3 MB 的 PSRAM 数字 —— 正是"看着还有 8 MB 却分配失败"这个
-         * 误导信号的来源。失败路径只打门禁判决用的那个口径，够用且不误导。 */
         ESP_LOGE(TAG, "HTTP client init FAILED (rx=%u tx=%u, free=%u, "
                       "largest free block=%u (internal))",
                  (unsigned)cli_cfg.buffer_size, (unsigned)cli_cfg.buffer_size_tx,
@@ -656,7 +679,7 @@ static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes)
         err = ota_write_chunk(handle, s_ota_io_buf, (size_t)n);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "ota_write FAILED at %d bytes", total);
-            esp_ota_end(handle);
+            (void)esp_ota_abort(handle);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             return err;
@@ -670,115 +693,128 @@ static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes)
         }
     }
 
+    if (n < 0) {
+        ESP_LOGE(TAG, "HTTP read failed at %d bytes: %d", total, n);
+        (void)esp_ota_abort(handle);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+    if (cl > 0 && total < cl) {
+        ESP_LOGE(TAG, "HTTP download incomplete: %d/%d bytes", total, cl);
+        (void)esp_ota_abort(handle);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
     if (total == 0) {
         ESP_LOGE(TAG, "Zero bytes downloaded");
-        esp_ota_end(handle);
+        (void)esp_ota_abort(handle);
         return ESP_FAIL;
     }
 
-    err = esp_ota_end(handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_ota_end FAILED: %s", esp_err_to_name(err));
-        return err;
-    }
-
+    /* 不在这里 esp_ota_end：统一在下载成功后按校验顺序执行 */
     ESP_LOGI(TAG, "HTTP OTA written %d bytes", total);
     *out_total_bytes = (uint32_t)total;
+    if (out_handle != NULL) *out_handle = handle;
     return ESP_OK;
 }
 
-/**
- * @brief Verify firmware SHA256 checksum against expected value.
- * @param expected_checksum Hex-encoded SHA256 string from server.
- * @param total_bytes       Number of bytes written to the update partition.
- * @param expected_size     Expected firmware size from server command.
- * @return ESP_OK if checksum matches or no checksum provided.
- */
-static esp_err_t ota_verify(const char *expected_checksum,
-                            uint32_t total_bytes, uint64_t expected_size)
-{
-    ESP_LOGI(TAG, "OTA image written, validating checksum...");
-
-    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
-    if (update_partition == NULL) {
-        ESP_LOGE(TAG, "No update partition found for verification");
-        return ESP_FAIL;
-    }
-
-    ESP_LOGI(TAG, "Computing SHA256 of '%s' (offset 0x%" PRIx32 ", %llu bytes)",
-             update_partition->label, update_partition->address,
-             (unsigned long long)total_bytes);
-
-    uint8_t sha256_result[32] = {0};
-    mbedtls_sha256_context sha256_ctx;
-    mbedtls_sha256_init(&sha256_ctx);
-    mbedtls_sha256_starts(&sha256_ctx, 0);
-
-    const int CHUNK = OTA_IO_CHUNK_BYTES;
-    uint64_t remaining = total_bytes > 0 ? (uint64_t)total_bytes : expected_size;
-    uint32_t offset = 0;
-    int chunk_count = 0;
+/** 单次下载+校验结果：确定性校验失败不重试；只有下载/网络错误可重试。 */
+typedef struct {
     esp_err_t err;
-
-    while (remaining > 0) {
-        size_t tr = (remaining > CHUNK) ? CHUNK : (size_t)remaining;
-        err = esp_partition_read(update_partition, offset, s_ota_io_buf, tr);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "part read @%lu: %s", offset, esp_err_to_name(err));
-            mbedtls_sha256_free(&sha256_ctx);
-            return err;
-        }
-        mbedtls_sha256_update(&sha256_ctx, s_ota_io_buf, tr);
-        offset += tr; remaining -= tr;
-        chunk_count++;
-        if (chunk_count % 16 == 0) {
-            ESP_LOGI(TAG, "SHA256 progress: %lu/%llu bytes (%d%%)",
-                     (unsigned long)offset, (unsigned long long)total_bytes,
-                     total_bytes > 0 ? (int)(offset * 100 / total_bytes) : 0);
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-        taskYIELD();
-    }
-    mbedtls_sha256_finish(&sha256_ctx, sha256_result);
-    mbedtls_sha256_free(&sha256_ctx);
-
-    if (!validate_firmware(expected_checksum, sha256_result)) {
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
+    bool retryable;
+    const char *error_msg;
+} ota_attempt_result_t;
 
 /**
- * @brief Single OTA download+verify attempt. Returns ESP_OK on success.
+ * @brief Single OTA download+verify attempt.
+ *
+ * 顺序（方案 §3.6）：所有字节写完 → esp_ota_end() → 从升级分区流式 fw_validate_image()
+ * （一次遍历完成 SHA-256/身份块/镜像头/档位/版本/大小校验）→ 返回结果（不切启动分区）。
+ * 校验失败（含 IO/读取失败）为确定性失败，标记 retryable=false。
  */
-static esp_err_t ota_try_download(const char *ota_id, const char *url,
-                                  const char *checksum, uint64_t size,
-                                  const char *version)
+static ota_attempt_result_t ota_try_download(const ota_cmd_t *cmd,
+                                             const uint8_t expected_sha[32])
 {
+    ota_attempt_result_t res = { .err = ESP_FAIL, .retryable = true, .error_msg = "download failed" };
     ESP_LOGI(TAG, "=== ota_try_download START ===");
-    ESP_LOGI(TAG, "  URL: '%s'", url);
-    ESP_LOGI(TAG, "  Expected size: %llu bytes", (unsigned long long)size);
-    ESP_LOGI(TAG, "  Checksum: '%s'", checksum ? checksum : "(none)");
-    ESP_LOGI(TAG, "  Version: '%s'", version ? version : "(none)");
+    ESP_LOGI(TAG, "  URL: '%s'", cmd->firmware_url);
+    ESP_LOGI(TAG, "  Expected size: %llu bytes", (unsigned long long)cmd->size_bytes);
+    ESP_LOGI(TAG, "  Version: '%s'", cmd->version);
 
     /* Write NVS: downloading */
     ota_nvs_set_state(OTA_STATE_DOWNLOADING);
-    snprintf(s_download_ota_id, sizeof(s_download_ota_id), "%s", ota_id);
-    ota_report_progress(ota_id, 0, 0, NULL);
+    snprintf(s_download_ota_id, sizeof(s_download_ota_id), "%s", cmd->ota_id);
+    ota_report_progress(cmd->ota_id, 0, 0, NULL);
 
     uint32_t total_bytes = 0;
-    esp_err_t err = ota_download(url, size, &total_bytes);
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = ota_download(cmd->firmware_url, cmd->size_bytes, &total_bytes, &handle);
     if (err != ESP_OK) {
-        return err;
+        /* 下载/网络错误：保留可重试标记（由 ota_task_func 最多重试 3 次） */
+        res.err = err;
+        res.retryable = true;
+        res.error_msg = "download failed";
+        return res;
     }
 
     /* Write NVS: verifying */
     ota_nvs_set_state(OTA_STATE_VERIFYING);
 
-    return ota_verify(checksum, total_bytes, size);
+    /* 1) esp_ota_end：校验镜像结构/校验和并释放句柄 */
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
+        res.err = ESP_ERR_INVALID_RESPONSE;
+        res.retryable = false;   /* 确定性失败：不重试 */
+        res.error_msg = "image invalid";
+        return res;
+    }
+
+    /* 2) 从升级分区流式统一校验（复用静态 s_ota_io_buf，不新增缓冲） */
+    const esp_partition_t *upd = esp_ota_get_next_update_partition(NULL);
+    if (upd == NULL) {
+        res.err = ESP_FAIL;
+        res.retryable = false;
+        res.error_msg = "image read failed";
+        return res;
+    }
+    fw_device_profile_t dev;
+    board_profile_device(&dev);
+    fw_expected_t exp;
+    memset(&exp, 0, sizeof exp);
+    exp.device = &dev;
+    exp.runtime_flash_mb = board_profile_runtime_flash_mb();
+    exp.runtime_psram = board_profile_runtime_psram();
+    exp.expected_version = cmd->version;   /* HTTP 必填且必须等于镜像版本 */
+    exp.expected_artifact_sha256 = expected_sha;
+    exp.expected_size = cmd->size_bytes;
+    exp.allow_legacy_no_identity = true;   /* HTTP 兼容无身份块的旧镜像 */
+
+    fw_validate_workspace_t ws = { .buf = s_ota_io_buf, .buf_len = sizeof(s_ota_io_buf) };
+    fw_image_identity_t ident;
+    fw_validate_result_t vr = fw_validate_image(ota_partition_read_cb, (void *)(uintptr_t)upd,
+                                                 (uint64_t)total_bytes, &exp, &ws, &ident);
+    if (vr != FW_VALIDATE_OK) {
+        ESP_LOGE(TAG, "image validation failed: %s", fw_validate_result_name(vr));
+        res.err = ESP_ERR_INVALID_RESPONSE;
+        res.retryable = false;   /* 确定性失败（含 IO/读取失败）：不重试 */
+        res.error_msg = validate_result_error_msg(vr);
+        return res;
+    }
+
+    res.err = ESP_OK;
+    res.retryable = false;
+    res.error_msg = NULL;
+    ESP_LOGI(TAG, "image validation OK: version=%s profile=%s",
+             ident.version[0] ? ident.version : cmd->version,
+             ident.profile[0] ? ident.profile : "(legacy)");
+    return res;
 }
 
 /* Forward declarations */
@@ -844,6 +880,7 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
         free((void *)cmd);
         return ESP_ERR_INVALID_STATE;
     }
+    __atomic_store_n(&s_abort_requested, false, __ATOMIC_SEQ_CST);
     ESP_LOGI(TAG, "Starting OTA: %s from %s (expect %llu bytes)",
              cmd->ota_id, cmd->firmware_url, (unsigned long long)cmd->size_bytes);
 
@@ -889,7 +926,28 @@ static void ota_task_func(void *pvParameters)
         ESP_LOGI(TAG, "  Free heap: %u bytes (internal)",
                  (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
+        /* 参数/确定性前置校验（不重试）：checksum 必须存在且为 64 位 hex、size>0、version 非空。 */
+        uint8_t expected_sha[32];
+        const char *pre_error = NULL;
+        if (!parse_sha256_hex64(cmd->checksum, expected_sha)) {
+            pre_error = "invalid checksum";
+        } else if (cmd->size_bytes == 0) {
+            pre_error = "invalid size";
+        } else if (cmd->version[0] == '\0') {
+            pre_error = "version missing";
+        }
+        if (pre_error != NULL) {
+            ESP_LOGE(TAG, "OTA rejected before download: %s", pre_error);
+            ota_nvs_set_state(OTA_STATE_NONE);
+            ota_report_progress(cmd->ota_id, 3, 0, pre_error);
+            free(cmd);
+            __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
+            continue;
+        }
+
         esp_err_t err = ESP_FAIL;
+        ota_attempt_result_t attempt_res;
+        memset(&attempt_res, 0, sizeof attempt_res);
         for (int attempt = 0; attempt < OTA_MAX_RETRIES; attempt++) {
             if (attempt > 0) {
                 ESP_LOGI(TAG, "OTA retry %d/%d after %ds", attempt + 1, OTA_MAX_RETRIES, retry_delay_s[attempt]);
@@ -898,25 +956,43 @@ static void ota_task_func(void *pvParameters)
                 ota_nvs_set_state(OTA_STATE_NONE);
             }
 
-            err = ota_try_download(cmd->ota_id, cmd->firmware_url, cmd->checksum, cmd->size_bytes, cmd->version);
+            attempt_res = ota_try_download(cmd, expected_sha);
+            err = attempt_res.err;
             if (err == ESP_OK) {
                 break;  /* success */
             }
 
             ESP_LOGW(TAG, "OTA attempt %d/%d failed", attempt + 1, OTA_MAX_RETRIES);
+            if (!attempt_res.retryable) {
+                /* 确定性校验失败（含 esp_ota_end/读取失败）：不重试 */
+                break;
+            }
         }
 
         if (err != ESP_OK) {
-            /* All retries exhausted */
+            /* 重试耗尽或确定性失败：状态 3 + 具体原因 */
             ota_nvs_set_state(OTA_STATE_NONE);
-            ota_report_progress(cmd->ota_id, 3, 0, "Download failed after retries");
+            const char *msg = attempt_res.error_msg != NULL
+                                  ? attempt_res.error_msg
+                                  : "Download failed after retries";
+            ota_report_progress(cmd->ota_id, 3, 0, msg);
             free(cmd);
             /* 最后释放占用：新 ota_start 看到空闲时邮箱已空、旧命令已释放。 */
             __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
             continue;
         }
 
-        /* Checksum OK — set boot partition and reboot */
+        /* 校验通过：设置启动分区前检查原子中止标志（中止不切换启动分区） */
+        if (__atomic_load_n(&s_abort_requested, __ATOMIC_SEQ_CST)) {
+            ESP_LOGW(TAG, "OTA aborted before boot partition switch");
+            ota_nvs_set_state(OTA_STATE_NONE);
+            ota_report_progress(cmd->ota_id, 3, 0, "aborted");
+            free(cmd);
+            __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
+            continue;
+        }
+
+        /* Validation OK — set boot partition and reboot */
         const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
         if (update_partition == NULL) {
             ESP_LOGE(TAG, "Cannot get update partition after OTA write");

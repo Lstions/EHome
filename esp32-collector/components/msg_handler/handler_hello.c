@@ -12,6 +12,8 @@
 #include "frame_codec.h"
 #include "config_mgr.h"
 #include "sync_manager.h"
+#include "hello_builder.h"
+#include "board_profile.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include <string.h>
@@ -177,33 +179,50 @@ void msg_handler_send_hello(const char *node_id, const char *fw_version,
         return;
     }
     uint8_t buf[384];
-    frame_encoder_t enc;
-    frame_encoder_init(&enc, buf, sizeof(buf), MSG_HELLO);
-
-    frame_encode_string(&enc, 1, node_id);
-    frame_encode_string(&enc, 2, fw_version);
-    frame_encode_string(&enc, 3, model);
-    frame_encode_varint(&enc, 4, channel_count);
-    frame_encode_varint(&enc, 5, config_mgr_get_epoch());
+    const char *mid = config_mgr_get_last_known_manifest_id();
+    /* 运行期身份事实（字段 10–13）：与 3.0 的 devlink_build_hello 共用同一收集/编码路径。 */
+    hello_identity_t ident;
+    hello_identity_collect(&ident);
+    if (ident.profile[0] == '\0') {
+        ESP_LOGE(TAG, "Refusing to send Hello: empty compile hw_profile");
+        return;
+    }
+    hello_fields_t fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.node_id = node_id;
+    fields.fw_version = fw_version;
+    fields.model = model;
+    fields.channel_count = channel_count;
+    fields.config_epoch = config_mgr_get_epoch();
     /* field 6: in-memory applied state, NOT NVS last_known.
      * After reboot, in-memory is empty even if NVS has old manifest_id.
      * Reporting 1 when in-memory is empty causes backend to skip push. */
-    frame_encode_varint(&enc, 6, config_mgr_has_manifest() ? 1 : 0);
-    const char *mid = config_mgr_get_last_known_manifest_id();
-    if (mid && mid[0] != '\0') {
-        frame_encode_string(&enc, 7, mid);   /* field 7: last_manifest (string) */
+    fields.has_manifest = config_mgr_has_manifest();
+    fields.last_manifest_id = mid;
+    fields.handshake_nonce = handshake_nonce;
+    fields.hw_profile = ident.profile;
+    fields.flash_mb = ident.flash_mb;
+    fields.psram = ident.psram;
+    fields.elf_sha256 = ident.elf_sha256;
+
+    size_t frame_len = 0;
+    frame_err_t ferr = hello_encode_fields(buf, sizeof(buf), &fields, &frame_len);
+    if (ferr != FRAME_OK || frame_len == 0) {
+        /* 任一字段写不下：整条不发（禁止发出半组字段或截断帧）。 */
+        ESP_LOGE(TAG, "Hello encode failed (%d, len=%u) —— not publishing partial frame",
+                 (int)ferr, (unsigned)frame_len);
+        return;
     }
-    frame_encode_string(&enc, HELLO_F_PROTO_VERSION, "2.6");
-    frame_encode_varint(&enc, HELLO_F_HANDSHAKE_NONCE, handshake_nonce);
 
     /* v2.4: log the SAME value that field 6 encodes (in-memory, not NVS) */
-    ESP_LOGI(TAG, "Sending Hello: %s, %s, %s, %d ch, epoch=%llu, nvs_has=%d, last_manifest=%s, proto_ver=2.6 nonce=%u",
+    ESP_LOGI(TAG, "Sending Hello: %s, %s, %s, %d ch, epoch=%llu, nvs_has=%d, last_manifest=%s, proto_ver=2.6 nonce=%u, profile=%s, flash=%uMB, psram=%d",
              node_id, fw_version, model, channel_count,
              (unsigned long long)config_mgr_get_epoch(),
              config_mgr_has_manifest(),
              (mid && mid[0] != '\0') ? mid : "(none)",
-             (unsigned)handshake_nonce);
-    msg_handler_publish(frame_encoder_data(&enc), frame_encoder_size(&enc));
+             (unsigned)handshake_nonce, ident.profile,
+             (unsigned)ident.flash_mb, ident.psram ? 1 : 0);
+    msg_handler_publish(buf, frame_len);
 }
 
 /* === Send: Pong (0x09) === */

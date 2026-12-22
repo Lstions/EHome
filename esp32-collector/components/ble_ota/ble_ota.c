@@ -44,6 +44,18 @@
 /* 写入任务无事件时最长等待（也是超时检查周期）。 */
 #define BLE_OTA_TASK_POLL_MS 250u
 
+_Static_assert((int)BLE_OTA_ERR_NOT_RUNNING == (int)OTA_LOCAL_ERR_NOT_RUNNING,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_BUSY == (int)OTA_LOCAL_ERR_BUSY,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_TOO_LARGE == (int)OTA_LOCAL_ERR_TOO_LARGE,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_QUEUE_FULL == (int)OTA_LOCAL_ERR_QUEUE_FULL,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_INVALID_PARAM == (int)OTA_LOCAL_ERR_INVALID_PARAM,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_NONE == (int)OTA_LOCAL_ERR_NONE,
+               "error code drift");
 _Static_assert((int)BLE_OTA_ERR_OFFSET_MISMATCH == (int)OTA_LOCAL_ERR_OFFSET_MISMATCH,
                "error code drift");
 _Static_assert((int)BLE_OTA_ERR_FLASH_ERROR == (int)OTA_LOCAL_ERR_FLASH,
@@ -55,6 +67,20 @@ _Static_assert((int)BLE_OTA_ERR_IMAGE_INVALID == (int)OTA_LOCAL_ERR_IMAGE_INVALI
 _Static_assert((int)BLE_OTA_ERR_TIMEOUT == (int)OTA_LOCAL_ERR_TIMEOUT,
                "error code drift");
 _Static_assert((int)BLE_OTA_ERR_INCOMPLETE == (int)OTA_LOCAL_ERR_INCOMPLETE,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_IDENTITY_MISSING == (int)OTA_LOCAL_ERR_IDENTITY_MISSING,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_IDENTITY_INVALID == (int)OTA_LOCAL_ERR_IDENTITY_INVALID,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_IDENTITY_CONFLICT == (int)OTA_LOCAL_ERR_IDENTITY_CONFLICT,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_PROFILE_MISMATCH == (int)OTA_LOCAL_ERR_PROFILE_MISMATCH,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_HARDWARE_MISMATCH == (int)OTA_LOCAL_ERR_HARDWARE_MISMATCH,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_VERSION_MISMATCH == (int)OTA_LOCAL_ERR_VERSION_MISMATCH,
+               "error code drift");
+_Static_assert((int)BLE_OTA_ERR_SIZE_MISMATCH == (int)OTA_LOCAL_ERR_SIZE_MISMATCH,
                "error code drift");
 
 static bool s_inited;
@@ -75,7 +101,7 @@ static uint32_t s_total;
 static uint32_t s_received;      /* 已校验并入队的字节数 */
 static uint32_t s_written;       /* 已写 Flash 的字节数 */
 static uint32_t s_last_error = BLE_OTA_ERR_NONE;
-static bool     s_abort_requested;
+static volatile bool s_abort_requested;
 static uint32_t s_last_data_ms;
 static uint8_t  s_sha[32];
 static char     s_version[BLE_OTA_VERSION_MAX];
@@ -83,6 +109,55 @@ static char     s_version[BLE_OTA_VERSION_MAX];
 static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static bool abort_requested(void)
+{
+    return __atomic_load_n(&s_abort_requested, __ATOMIC_SEQ_CST);
+}
+
+static void set_abort_requested(bool value)
+{
+    __atomic_store_n(&s_abort_requested, value, __ATOMIC_SEQ_CST);
+}
+
+/* fw_validate_result_t -> BLE_OTA_ERR_*（与 OTA_LOCAL_ERR_* 数值对齐，方案 §3.6） */
+static uint32_t map_validate_to_ble(fw_validate_result_t vr)
+{
+    switch (vr) {
+    case FW_VALIDATE_OK:                return BLE_OTA_ERR_NONE;
+    case FW_VALIDATE_NO_IDENTITY:       return BLE_OTA_ERR_IDENTITY_MISSING;
+    case FW_VALIDATE_IDENTITY_INVALID:  return BLE_OTA_ERR_IDENTITY_INVALID;
+    case FW_VALIDATE_IDENTITY_CONFLICT: return BLE_OTA_ERR_IDENTITY_CONFLICT;
+    case FW_VALIDATE_PROFILE_MISMATCH:  return BLE_OTA_ERR_PROFILE_MISMATCH;
+    case FW_VALIDATE_HARDWARE_MISMATCH: return BLE_OTA_ERR_HARDWARE_MISMATCH;
+    case FW_VALIDATE_VERSION_MISMATCH:  return BLE_OTA_ERR_VERSION_MISMATCH;
+    case FW_VALIDATE_SIZE_MISMATCH:     return BLE_OTA_ERR_SIZE_MISMATCH;
+    case FW_VALIDATE_SHA_MISMATCH:      return BLE_OTA_ERR_SHA_MISMATCH;
+    case FW_VALIDATE_SLOT_EXCEEDED:     return BLE_OTA_ERR_TOO_LARGE;
+    case FW_VALIDATE_IMAGE_INVALID:     return BLE_OTA_ERR_IMAGE_INVALID;
+    case FW_VALIDATE_IO_ERROR:          return BLE_OTA_ERR_FLASH_ERROR;
+    default:                            return BLE_OTA_ERR_IMAGE_INVALID;
+    }
+}
+
+static esp_err_t map_validate_to_esp_err(fw_validate_result_t vr)
+{
+    switch (vr) {
+    case FW_VALIDATE_OK:                return ESP_OK;
+    case FW_VALIDATE_SHA_MISMATCH:      return ESP_ERR_INVALID_CRC;
+    case FW_VALIDATE_SIZE_MISMATCH:
+    case FW_VALIDATE_SLOT_EXCEEDED:     return ESP_ERR_INVALID_SIZE;
+    case FW_VALIDATE_IO_ERROR:          return ESP_FAIL;
+    case FW_VALIDATE_IMAGE_INVALID:     return ESP_ERR_INVALID_RESPONSE;
+    case FW_VALIDATE_NO_IDENTITY:
+    case FW_VALIDATE_IDENTITY_INVALID:
+    case FW_VALIDATE_IDENTITY_CONFLICT:
+    case FW_VALIDATE_PROFILE_MISMATCH:
+    case FW_VALIDATE_HARDWARE_MISMATCH:
+    case FW_VALIDATE_VERSION_MISMATCH:  return ESP_ERR_INVALID_RESPONSE;
+    default:                            return ESP_ERR_INVALID_RESPONSE;
+    }
 }
 
 static void lock_state(void)
@@ -128,9 +203,11 @@ static void service_abort_locked(void)
 {
     for (;;) {
         lock_state();
-        bool need = s_abort_requested;
+        /* 进入 VERIFYING 后的 abort/disconnect 只置原子标志：句柄与终态由
+         * ble_ota_finish_checked 在状态锁内统一处理，这里不得并发释放句柄或清标志。 */
+        bool need = abort_requested() && s_state != BLE_OTA_STATE_VERIFYING;
         if (need) {
-            s_abort_requested = false;
+            set_abort_requested(false);
         }
         unlock_state();
         if (!need) {
@@ -153,8 +230,13 @@ static esp_err_t drain_locked(bool include_verifying)
         uint32_t chunk = 0;
 
         lock_state();
-        if (s_abort_requested) {
+        if (abort_requested()) {
+            const bool verifying_phase = (s_state == BLE_OTA_STATE_VERIFYING);
             unlock_state();
+            if (verifying_phase) {
+                /* 交给 finish_checked 决定终态/是否切启动分区；不得中途清标志。 */
+                return ESP_ERR_INVALID_STATE;
+            }
             service_abort_locked();
             continue;
         }
@@ -224,7 +306,7 @@ void ble_ota_process_pending(void)
 
     lock_state();
     const bool need_work = (s_state == BLE_OTA_STATE_RECEIVING) ||
-                           s_abort_requested ||
+                           abort_requested() ||
                            (s_state == BLE_OTA_STATE_VERIFYING &&
                             s_written < s_received);
     unlock_state();
@@ -240,11 +322,11 @@ void ble_ota_process_pending(void)
     /* 无新数据超时（兜底：断连/客户端静默不扫码时自动失败并释放句柄）。 */
     bool timeout = false;
     lock_state();
-    if (s_state == BLE_OTA_STATE_RECEIVING && !s_abort_requested &&
+    if (s_state == BLE_OTA_STATE_RECEIVING && !abort_requested() &&
         (uint32_t)(now_ms() - s_last_data_ms) >= s_idle_timeout_ms) {
         s_state = BLE_OTA_STATE_ERROR;
         s_last_error = BLE_OTA_ERR_TIMEOUT;
-        s_abort_requested = true;
+        set_abort_requested(true);
         timeout = true;
     }
     unlock_state();
@@ -294,7 +376,7 @@ esp_err_t ble_ota_init(void)
     s_received = 0;
     s_written = 0;
     s_last_error = BLE_OTA_ERR_NONE;
-    s_abort_requested = false;
+    set_abort_requested(false);
     s_last_data_ms = now_ms();
     memset(s_sha, 0, sizeof s_sha);
     memset(s_version, 0, sizeof s_version);
@@ -399,7 +481,7 @@ esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
     s_received = 0;
     s_written = 0;
     s_last_error = BLE_OTA_ERR_NONE;
-    s_abort_requested = false;
+    set_abort_requested(false);
     s_last_data_ms = now_ms();
     memcpy(s_sha, sha256, sizeof s_sha);
     copy_version(s_version, version);
@@ -424,7 +506,7 @@ static esp_err_t mark_push_error_locked(uint32_t code, esp_err_t ret)
 {
     s_state = BLE_OTA_STATE_ERROR;
     s_last_error = code;
-    s_abort_requested = true;
+    set_abort_requested(true);
     unlock_state();
     if (s_wake != NULL) {
         (void)xSemaphoreGive(s_wake);
@@ -442,7 +524,7 @@ esp_err_t ble_ota_push(const uint8_t *data, size_t len)
     }
 
     lock_state();
-    if (s_state != BLE_OTA_STATE_RECEIVING || s_abort_requested) {
+    if (s_state != BLE_OTA_STATE_RECEIVING || abort_requested()) {
         /* 非接收态（含 OTA_BEGIN 前的全 0 探测包、错误/中止/完成会话）：
          * 静默忽略，不置错误、不影响会话。 */
         unlock_state();
@@ -537,6 +619,19 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
     /* 先排空队列（push 在 VERIFYING 已被拒绝），再交给 ota_local_finish。 */
     esp_err_t err = drain_locked(true);
     if (err != ESP_OK) {
+        lock_state();
+        if (s_state == BLE_OTA_STATE_VERIFYING && abort_requested()) {
+            /* 排空队列期间收到 abort/disconnect：校验未完成，统一落 ABORTED、不切分区 */
+            s_state = BLE_OTA_STATE_ABORTED;
+            s_last_error = BLE_OTA_ERR_NONE;
+            ota_local_mark_aborted();
+            set_abort_requested(false);
+            unlock_state();
+            unlock_io();
+            ESP_LOGW(TAG, "OTA_END aborted while draining queue");
+            return ESP_ERR_INVALID_STATE;
+        }
+        unlock_state();
         unlock_io();
         return err;
     }
@@ -546,34 +641,74 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
         unlock_io();
         return ESP_ERR_INVALID_STATE;
     }
+    if (abort_requested()) {
+        /* 校验开始前已收到 abort/disconnect：释放句柄、落 ABORTED、不切启动分区 */
+        unlock_state();
+        ota_local_abort();
+        lock_state();
+        s_state = BLE_OTA_STATE_ABORTED;
+        set_abort_requested(false);
+        unlock_state();
+        unlock_io();
+        ESP_LOGW(TAG, "OTA_END aborted before validation");
+        return ESP_ERR_INVALID_STATE;
+    }
     unlock_state();
 
-    err = ota_local_finish();
+    fw_image_identity_t parsed;
+    memset(&parsed, 0, sizeof parsed);
+    fw_validate_result_t vr = ota_local_finish(&parsed);
+
+    bool committed = false;
+    esp_err_t result = ESP_OK;
     lock_state();
-    if (err == ESP_OK) {
-        s_state = BLE_OTA_STATE_DONE;
+    if (s_state != BLE_OTA_STATE_VERIFYING) {
+        unlock_state();
+        unlock_io();
+        return ESP_ERR_INVALID_STATE;
+    }
+    const bool aborted = abort_requested();
+    if (aborted) {
+        /* 进入 VERIFYING 后的 abort/disconnect 只置标志：此处统一落 ABORTED，不切分区 */
+        s_state = BLE_OTA_STATE_ABORTED;
         s_last_error = BLE_OTA_ERR_NONE;
-    } else {
+        ota_local_mark_aborted();
+        set_abort_requested(false);
+        result = ESP_ERR_INVALID_STATE;
+        ESP_LOGW(TAG, "OTA_END aborted before boot partition commit");
+    } else if (vr != FW_VALIDATE_OK) {
         s_state = BLE_OTA_STATE_ERROR;
-        if (err == ESP_ERR_INVALID_CRC) {
-            s_last_error = BLE_OTA_ERR_SHA_MISMATCH;
-        } else if (err == ESP_ERR_INVALID_RESPONSE) {
-            s_last_error = BLE_OTA_ERR_IMAGE_INVALID;
-        } else if (err == ESP_ERR_INVALID_SIZE) {
-            s_last_error = BLE_OTA_ERR_INCOMPLETE;
+        s_last_error = map_validate_to_ble(vr);
+        result = map_validate_to_esp_err(vr);
+        ESP_LOGE(TAG, "OTA_END validation failed: %s (last_error=%u)",
+                 fw_validate_result_name(vr), (unsigned)s_last_error);
+    } else {
+        /* 校验通过且未中止：在状态锁内切换启动分区并落 DONE（迟到的 abort 不再覆盖 DONE） */
+        esp_err_t berr = ota_local_commit_boot();
+        if (berr == ESP_OK) {
+            s_state = BLE_OTA_STATE_DONE;
+            s_last_error = BLE_OTA_ERR_NONE;
+            set_abort_requested(false);
+            if (parsed.version[0] != '\0') {
+                copy_version(s_version, parsed.version);
+            }
+            committed = true;
+            result = ESP_OK;
         } else {
+            s_state = BLE_OTA_STATE_ERROR;
             s_last_error = BLE_OTA_ERR_FLASH_ERROR;
+            result = berr;
         }
     }
     unlock_state();
     unlock_io();
-    if (err == ESP_OK) {
+    if (committed) {
         ESP_LOGI(TAG, "finish OK: %u bytes verified, boot partition set",
                  (unsigned)s_total);
     } else {
-        ESP_LOGE(TAG, "finish failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "finish failed: %s", esp_err_to_name(result));
     }
-    return err;
+    return result;
 }
 
 void ble_ota_abort(void)
@@ -583,12 +718,15 @@ void ble_ota_abort(void)
     }
     bool wake = false;
     lock_state();
-    if (s_state == BLE_OTA_STATE_RECEIVING ||
-        s_state == BLE_OTA_STATE_VERIFYING ||
-        s_state == BLE_OTA_STATE_ERROR) {
+    if (s_state == BLE_OTA_STATE_RECEIVING) {
         s_state = BLE_OTA_STATE_ABORTED;
-        if (!s_abort_requested) {
-            s_abort_requested = true;
+        set_abort_requested(true);
+        wake = true;
+    } else if (s_state == BLE_OTA_STATE_VERIFYING) {
+        /* 进入 VERIFYING 后只置原子中止标志，不改终态；由 finish_checked 统一落终态。
+         * 若启动分区切换已完成（state 已 DONE），迟到 abort 不影响本会话。 */
+        if (!abort_requested()) {
+            set_abort_requested(true);
             wake = true;
         }
     }

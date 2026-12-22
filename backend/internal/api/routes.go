@@ -107,6 +107,7 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 	// nodeMgr.CertManager()，两者都为空则 /nodes/:id/certificates* 与
 	// /nodes/:id/ble-auth-key 注册显式 503 占位（不 404、不 nil panic）。
 	var certMgr *certmgr.Manager
+	var firmwareUploadPolicy FirmwareUploadPolicy
 	for _, option := range options {
 		switch value := option.(type) {
 		case ControlPolicy:
@@ -131,6 +132,8 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 			fieldResolver = value
 		case *certmgr.Manager:
 			certMgr = value
+		case FirmwareUploadPolicy:
+			firmwareUploadPolicy = value
 		case alertEvaluator:
 			alertEvaluatorOpt = value
 		}
@@ -190,7 +193,7 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 		registerAccountRoutesWithLimiter(v1, db, authLimiter)
 		registerDeviceRoutes(v1, db, nodeMgr, driverRegistry, controlPolicy)
 		registerDataRoutes(v1, db)
-		registerOTARoutes(v1, db, otaMgr, nodeMgr)
+		registerOTARoutes(v1, db, otaMgr, nodeMgr, firmwareUploadPolicy)
 		registerHARoutes(v1)
 		registerTerminalRoutes(v1, db, nodeMgr, controlPolicy)
 		registerMetricsRoutes(v1, db)

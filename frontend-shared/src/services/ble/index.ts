@@ -29,6 +29,7 @@ export * from './commands'
 export * from './webBluetooth'
 export * from './bleClient'
 export * from './ota'
+export * from './fwIdentity'
 
 import { BleClient, type BleClientOptions } from './bleClient'
 

@@ -1,6 +1,7 @@
 idf_component_register(SRCS "ota.c" "ota_local.c" "ota_nvs_meta.c" "ota_replay.c"
                        INCLUDE_DIRS "."
                        REQUIRES app_update esp_http_client mbedtls nvs_flash
+                                fw_identity board_profile
                        PRIV_REQUIRES esp-tls)
 
 # EHOME_FRAME_GUARD: 组件级栈帧上限门禁。

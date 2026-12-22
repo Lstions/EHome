@@ -127,7 +127,12 @@ func gateCheckSchemaError(db *gorm.DB) error {
 			return fmt.Errorf("nodes.%s is missing; start the new backend once so migrations run", column)
 		}
 	}
-	for _, column := range []string{"chip", "flash_mb", "psram", "identity_state", "withdrawn_at"} {
+	for _, column := range []string{"hw_profile", "hw_source", "hw_reported_at", "fw_elf_sha256"} {
+		if !db.Migrator().HasColumn("nodes", column) {
+			return fmt.Errorf("nodes.%s is missing; start the new backend once so migrations run", column)
+		}
+	}
+	for _, column := range []string{"profile", "chip", "flash_mb", "psram", "identity_state", "withdrawn_at", "elf_sha256"} {
 		if !db.Migrator().HasColumn("firmwares", column) {
 			return fmt.Errorf("firmwares.%s is missing; start the new backend once so migrations run", column)
 		}
@@ -185,9 +190,9 @@ func formatGateCheckPair(node *models.Node, firmware *models.Firmware, result fi
 		status = fmt.Sprintf("BLOCKED branch=%d code=%s reasons=%s forceable=%v",
 			result.Branch, result.Code, strings.Join(result.Reasons, ","), result.Forceable)
 	}
-	line := fmt.Sprintf("node=%s hw=(chip=%s flash_mb=%d psram=%s) fw=#%d model_key=%s version=%s size_bytes=%d -> %s",
-		node.NodeID, node.Platform, node.HwFlashMB, node.HwPsram,
-		firmware.ID, firmware.ModelKey, firmware.Version, firmware.SizeBytes, status)
+	line := fmt.Sprintf("node=%s hw=(profile=%s source=%s chip=%s flash_mb=%d psram=%s) fw=#%d profile=%s model_key=%s version=%s size_bytes=%d -> %s",
+		node.NodeID, node.HwProfile, node.HwSource, node.Platform, node.HwFlashMB, node.HwPsram,
+		firmware.ID, firmware.Profile, firmware.ModelKey, firmware.Version, firmware.SizeBytes, status)
 	if result.Fix != "" {
 		line += fmt.Sprintf(" fix=%q", result.Fix)
 	}

@@ -17,15 +17,23 @@
           </div>
           <div>
             <div class="name">{{ nodeDisplayName(row) }}</div>
-            <div class="model">{{ row.model || '未知型号' }}</div>
+            <div class="model" data-test="node-table-chip">芯片平台：{{ chipText(row) }}</div>
           </div>
         </div>
       </template>
     </el-table-column>
     
     <el-table-column prop="node_id" label="设备ID" width="100" />
-    
-    <el-table-column prop="firmware_version" label="固件" width="100">
+
+    <el-table-column label="硬件档位" width="190">
+      <template #default="{ row }">
+        <div class="profile-cell" data-test="node-table-profile">{{ profileText(row) }}</div>
+        <div v-if="sourceText(row)" class="profile-source">{{ sourceText(row) }}</div>
+        <div v-if="mismatchHint(row)" class="mismatch-hint" data-test="node-table-mismatch">{{ mismatchHint(row) }}</div>
+      </template>
+    </el-table-column>
+
+    <el-table-column label="当前版本" width="110">
       <template #default="{ row }">
         <el-tag size="small">{{ row.firmware_version || UNKNOWN }}</el-tag>
       </template>
@@ -87,6 +95,13 @@ import { Cpu } from '@element-plus/icons-vue'
 import { UNKNOWN } from '@/utils/format'
 import { nodeDisplayName } from '@/utils/nodeDisplay'
 import { getLatencyColor, getQualityColor } from '@/utils/theme'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
+import {
+  NODE_HW_MISMATCH_HINT,
+  hwSourceText,
+  nodeChipPlatformText,
+  nodeProfileLabel,
+} from '@/utils/deviceIdentity'
 import { formatRelativeTime } from '../nodeListFormat'
 
 /**
@@ -108,6 +123,14 @@ const emit = defineEmits<{
   (e: 'open', nodeId: string): void
   (e: 'delete', node: any): void
 }>()
+
+const profileStore = useDeviceProfileStore()
+const chipText = (row: any) => nodeChipPlatformText(row, profileStore.profiles)
+const profileText = (row: any) =>
+  nodeProfileLabel(row?.hw_profile, profileStore.profiles, { catalogUnavailable: Boolean(profileStore.error) })
+const sourceText = (row: any) => hwSourceText(row?.hw_source)
+const mismatchHint = (row: any) =>
+  String(row?.hw_source || '').trim() === 'mismatch' ? NODE_HW_MISMATCH_HINT : ''
 
 // 纯转发：沿用原模板调用名与实参形态，行为不变。
 const goToDetail = (nodeId: string) => emit('open', nodeId)
@@ -135,6 +158,23 @@ const handleDelete = (node: any) => emit('delete', node)
 .table-collector-info .model {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.profile-cell {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.profile-source {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.mismatch-hint {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--el-color-warning);
 }
 
 .status-cell {

@@ -36,7 +36,8 @@
  * | 0x02 AUTH_PROOF | 2:client_proof(16B) | 3:server_proof(16B) |
  * | 0x10 GET_INFO    | — | 10 node_id,11 hw_model,12 fw_version,13 uptime_sec,
  * |                 |   | 14 wifi_state,15 link_state,16 cert_active_slot,
- * |                 |   | 17 cert_epoch,18 nvs_free_entries |
+ * |                 |   | 17 cert_epoch,18 nvs_free_entries,
+ * |                 |   | 19 hw_profile,20 fw_elf_sha256（64 位小写 hex；旧固件缺失）|
  * | 0x11 GET_STATUS | — | 10 free_heap,11 min_heap,12 last_error,13 wifi_rssi,14 link_connected |
  * | 0x12 WIFI_SCAN  | — | 10 count, 11×{1:ssid,2:rssi,3:authmode} |
  * | 0x13 WIFI_SET   | 2:ssid, 3:password | — |
@@ -143,6 +144,8 @@ typedef struct {
     char     node_id[33];
     char     hw_model[32];
     char     fw_version[32];
+    char     hw_profile[16];       /* 19: 编译档位（如 s3p-n16）；旧固件缺失 */
+    char     fw_elf_sha256[65];    /* 20: 64 位小写 hex ELF 摘要；旧固件缺失 */
     uint32_t uptime_sec;
     uint8_t  wifi_state;        /* 0 断开 / 1 连接中 / 2 已连接 / 3 失败（wifi_mgr_state_t） */
     uint8_t  link_state;        /* device_link 会话状态 */

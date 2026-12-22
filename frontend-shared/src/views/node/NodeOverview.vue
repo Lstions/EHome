@@ -109,14 +109,14 @@
         <div class="stat-item">
           <div class="stat-icon"><el-icon :size="16"><Cpu /></el-icon></div>
           <div class="stat-text">
-            <div class="stat-label">型号</div>
-            <div class="stat-value">{{ node.model || UNKNOWN }}</div>
+            <div class="stat-label">芯片平台</div>
+            <div class="stat-value" data-test="node-stat-chip">{{ nodeChipText }}</div>
           </div>
         </div>
         <div class="stat-item">
           <div class="stat-icon"><el-icon :size="16"><Document /></el-icon></div>
           <div class="stat-text">
-            <div class="stat-label">固件版本</div>
+            <div class="stat-label">当前版本</div>
             <div class="stat-value">{{ node.firmware_version || UNKNOWN }}</div>
           </div>
         </div>
@@ -176,8 +176,11 @@
             <div class="info-col">
               <div class="info-row"><span class="info-label">节点名称</span><span class="info-val">{{ node.name || UNKNOWN }} <button type="button" class="mini-edit" :aria-label="`重命名节点 ${node.node_id}`" @click="renameVisible = true"><el-icon :size="12"><EditPen /></el-icon></button></span></div>
               <div class="info-row"><span class="info-label">设备 ID</span><span class="info-val mono">{{ node.node_id }} <button type="button" class="mini-edit" :aria-label="`复制设备 ID ${node.node_id}`" @click="copyId"><el-icon :size="12"><CopyDocument /></el-icon></button></span></div>
-              <div class="info-row"><span class="info-label">型号</span><span class="info-val">{{ node.model || UNKNOWN }}</span></div>
-              <div class="info-row"><span class="info-label">固件版本</span><span class="info-val">{{ node.firmware_version || UNKNOWN }}</span></div>
+              <div class="info-row"><span class="info-label">芯片平台</span><span class="info-val" data-test="node-info-chip">{{ nodeChipText }}</span></div>
+              <div class="info-row"><span class="info-label">硬件档位</span><span class="info-val" data-test="node-info-profile">{{ nodeProfileValue }}</span></div>
+              <div class="info-row"><span class="info-label">档位来源</span><span class="info-val" data-test="node-info-source">{{ nodeHwSourceText }}</span></div>
+              <div class="info-row"><span class="info-label">当前固件版本</span><span class="info-val">{{ node.firmware_version || UNKNOWN }}</span></div>
+              <div v-if="nodeHwMismatchHint" class="info-row" data-test="node-hw-mismatch"><span class="info-label">档位告警</span><span class="info-val mismatch-hint">{{ nodeHwMismatchHint }}</span></div>
               <div class="info-row">
                 <span class="info-label">状态</span>
                 <span class="info-val"><span class="dot" :class="nodeOnline ? 'dot-green' : 'dot-gray'"></span> {{ nodeOnline ? '在线' : '离线' }}</span>
@@ -496,8 +499,9 @@
     <OTAForm
       :visible="showOTADialog"
       :collector-id="nodeSerial"
-      :collector-model="node?.model"
       :current-firmware-version="node?.firmware_version"
+      :hw-profile="node?.hw_profile || ''"
+      :hw-source="node?.hw_source || ''"
       @success="handleOTASuccess"
       @update:visible="showOTADialog = $event"
     />
@@ -549,6 +553,13 @@ import QuickCreateDeviceDialog from '@/components/node/QuickCreateDeviceDialog.v
 import { useDmaStore } from '@/stores/dma'
 import { useEdgeDeviceStore } from '@/stores/edgeDevice'
 import { UNKNOWN, formatTime } from '@/utils/format'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
+import {
+  NODE_HW_MISMATCH_HINT,
+  hwSourceText,
+  nodeChipPlatformText,
+  nodeProfileLabel,
+} from '@/utils/deviceIdentity'
 import { getSessionGeneration, assertSessionGeneration } from '@/utils/sessionCache'
 import { logger } from '@/utils/logger'
 import feedback from '@/utils/feedback'
@@ -585,6 +596,7 @@ const route = useRoute()
 const router = useRouter()
 const dmaStore = useDmaStore()
 const edgeDeviceStore = useEdgeDeviceStore()
+const profileStore = useDeviceProfileStore()
 
 /**
  * 页面级操作代际：路由切换/卸载时自增，使在途写操作（DMA 绑定、地址扫描、
@@ -622,6 +634,16 @@ const busResources = useBusResources({
   onCapabilitiesLoaded: () => bus.clampSelectionAfterCapabilities(),
 })
 const { capabilities, busLoading, busLoadError, busDataLoaded, resourceQuerying, fetchBusData, requestBusResourceRefresh } = busResources
+
+// ── 硬件档位（显示文案来自档位目录；加载失败时原样回退并标注未知档位）──
+const nodeChipText = computed(() => nodeChipPlatformText(node.value, profileStore.profiles))
+const nodeProfileValue = computed(() =>
+  nodeProfileLabel(node.value?.hw_profile, profileStore.profiles, { catalogUnavailable: Boolean(profileStore.error) }),
+)
+const nodeHwSourceText = computed(() => hwSourceText(node.value?.hw_source))
+const nodeHwMismatchHint = computed(() =>
+  String(node.value?.hw_source || '').trim() === 'mismatch' ? NODE_HW_MISMATCH_HINT : '',
+)
 
 const bus = useBusConfig({ capabilities, channels, nodeSerial, nodeOffline, opGeneration })
 const {
@@ -825,12 +847,16 @@ async function handleCancelOTA(record: OTARecord) {
   // 会话代际在**确认之前**取：确认期间若发生重新登录/会话切换，操作必须被判为过期，
   // 而不是拿着新会话的凭据去取消一个旧会话里发起的升级。
   const sessionGeneration = getSessionGeneration()
-  // 取消 OTA 会中断设备侧升级流程：按破坏性动作处理（danger 确认按钮 + 焦点不落在破坏性按钮上）。
-  const confirmed = await feedback.confirmDanger('确定要取消此 OTA 升级吗？', {
-    title: '提示',
-    confirmText: '确定',
-    cancelText: '取消',
-  })
+  // 取消只结束服务端跟踪：不下发中止消息、不通知设备；设备可能继续完成当前升级/下载。
+  // 确认框必须如实说明这一点（不得声称设备侧升级已被打断）。
+  const confirmed = await feedback.confirmDanger(
+    '确定取消此 OTA 任务的平台跟踪吗？取消仅停止平台跟踪，不会通知设备，设备可能继续完成当前升级/下载。',
+    {
+      title: '取消平台跟踪',
+      confirmText: '停止跟踪',
+      cancelText: '保留',
+    },
+  )
   if (!confirmed) return
   if (operation !== opGeneration.value || route.params.id !== id) return
 
@@ -838,7 +864,7 @@ async function handleCancelOTA(record: OTARecord) {
     await nodeApi.cancelOTA(id, record.id)
     assertSessionGeneration(sessionGeneration)
     if (operation !== opGeneration.value || route.params.id !== id) return
-    ElMessage.success('已取消 OTA 升级')
+    ElMessage.success('已停止平台跟踪（设备可能继续当前升级/下载）')
     void fetchOTAHistory()
   } catch {
     if (operation !== opGeneration.value || route.params.id !== id) return
@@ -863,6 +889,7 @@ watch(() => route.params.id, () => {
 // ── 生命周期 ──
 onMounted(() => {
   void fetchDetail()
+  void profileStore.ensureLoaded()
   // A-nodes P2：页签栏横滑渐隐的初始状态（节点详情异步加载，tabBarRef 挂载时再测一次）
   void nextTick(updateTabScrollState)
   window.addEventListener('resize', updateTabScrollState)
@@ -984,6 +1011,7 @@ html.dark .node-overview-page {
 }
 
 .no-loading { padding: 24px; background: var(--card-bg, #fff); border-radius: 8px; }
+.mismatch-hint { color: var(--no-warning-text); font-size: 12px; }
 /* ── 页头 ── */
 .page-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; gap: 16px; }
 .ph-title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

@@ -25,6 +25,7 @@ interface FirmwareRow {
   size_bytes: number
   url: string
   created_at: string
+  profile: string
   chip: string
   flash_mb: number
   psram: string
@@ -46,6 +47,7 @@ function firmwareRow(patch: Partial<FirmwareRow> = {}): FirmwareRow {
     size_bytes: 1_200_000,
     url: '/api/v1/firmwares/1/download',
     created_at: '2026-11-18T00:00:00Z',
+    profile: 'c6-n8',
     chip: 'esp32c6',
     flash_mb: 8,
     psram: 'no',
@@ -70,10 +72,58 @@ async function mockFirmwareList(page: Page, rows: FirmwareRow[]): Promise<void> 
   )
 }
 
+/** 档位目录（前端档位筛选/显示与 OTA 弹窗档位门控依赖；不写死在前端）。 */
+async function mockDeviceProfiles(page: Page): Promise<void> {
+  const profiles = [
+    { id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' },
+    { id: 's3p-n16', chip: 'esp32s3', chip_id: 9, flash_mb: 16, psram: true, ota_slot_bytes: 6815744, partition_table: 'partitions/ota_16m.csv', ble_default: true, display_name: 'ESP32-S3 16MB + PSRAM' },
+  ]
+  await page.route('**/api/v1/device-profiles', (route: Route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 200, message: 'ok', data: profiles }),
+    })
+  )
+}
+
+/** 节点列表：提供带硬件档位档案的在线节点（hw_source=reported 才允许建 OTA 任务）。 */
+async function mockNodeList(page: Page): Promise<void> {
+  const node = {
+    id: 1,
+    node_id: 'F0F5BD02F35C',
+    name: 'E2E 节点',
+    model: 'esp32c6',
+    platform: 'esp32c6',
+    hw_profile: 'c6-n8',
+    hw_source: 'reported',
+    firmware_version: '2.0.0',
+    status: 'online',
+    connection_type: 'wifi',
+    connection_quality: 90,
+    latency_ms: 10,
+    ping_latency_ms: 10,
+    last_online_time: '2026-12-21T00:00:00Z',
+    online_duration: 3600,
+    capabilities: {},
+    config: {},
+    created_at: '2026-01-01T00:00:00Z',
+  }
+  await page.route('**/api/v1/nodes?**', (route: Route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 200, message: 'ok', data: { items: [node], total: 1, page: 1, page_size: 20 } }),
+    })
+  )
+}
+
 test.describe('固件闸门 UI（E2E-01..03）', () => {
   test.beforeEach(async ({ page }) => {
     // 同 update-banner.spec.ts：登录按钮按可访问名匹配（见 e2e/helpers/login.ts）。
     await loginAsAdmin(page, { baseURL: BASE })
+    await mockDeviceProfiles(page)
+    await mockNodeList(page)
   })
 
   test('E2E-01 不兼容固件在 OTA 对话框里置灰并显示原因', async ({ page }) => {
@@ -81,8 +131,9 @@ test.describe('固件闸门 UI（E2E-01..03）', () => {
     const incompatible = firmwareRow({
       id: 2,
       version: '2.8.0',
+      profile: 's3p-n16',
       model_key: 'esp32s3-n16',
-      build_profile: 's3-n16',
+      build_profile: 's3p-n16',
       chip: 'esp32s3',
       flash_mb: 16,
       compatible: false,
@@ -105,7 +156,7 @@ test.describe('固件闸门 UI（E2E-01..03）', () => {
 
     const disabledOption = page.locator('.el-select-dropdown__item.is-disabled', { hasText: '2.8.0' })
     await expect(disabledOption).toBeVisible({ timeout: 10_000 })
-    await expect(disabledOption).toContainText('Flash 容量档位与节点不一致')
+    await expect(disabledOption).toContainText('Flash 容量与节点硬件档位不一致')
 
     // 反证：兼容的那条**不得**被置灰 —— 否则「全置灰」也能让上面两条断言通过
     const enabledOption = page.locator('.el-select-dropdown__item', { hasText: '2.9.0' })

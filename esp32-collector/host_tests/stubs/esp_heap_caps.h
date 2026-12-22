@@ -9,6 +9,7 @@
  * 实现由各测试文件提供（与 esp_get_free_heap_size 的既有做法一致）。 */
 #define MALLOC_CAP_8BIT      (1 << 2)
 #define MALLOC_CAP_INTERNAL  (1 << 11)
+#define MALLOC_CAP_SPIRAM    (1 << 10)
 
 /* 只用 heap_caps_* 这一族：签名统一为 size_t f(unsigned caps)，
  * 且没有任何既有测试文件定义过它们，因此不会出现类型冲突。
@@ -25,6 +26,8 @@ size_t heap_caps_get_largest_free_block(unsigned caps);
 size_t heap_caps_get_minimum_free_size(unsigned caps);
 /* ble_ota.c 用内部 RAM 分配 8 KB 环形队列；实现由各测试文件提供。 */
 void *heap_caps_malloc(size_t size, unsigned caps);
+/* board_profile.c 的运行时 PSRAM 探测（实现由 board_profile_tests.c 提供）。 */
+size_t heap_caps_get_total_size(unsigned caps);
 
 /* 这里**故意不声明** esp_get_free_heap_size / esp_get_minimum_free_heap_size。
  *

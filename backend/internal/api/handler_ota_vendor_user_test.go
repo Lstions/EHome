@@ -40,6 +40,11 @@ func setupOTATest(t *testing.T) (*gin.Engine, *gorm.DB, *ota.Manager) {
 // 需要走通 201 / 闸门放行路径的用例必须用它。
 func setupOTATestWithDownlink(t *testing.T, publisher downlink.Publisher) (*gin.Engine, *gorm.DB, *ota.Manager) {
 	t.Helper()
+	return setupOTATestWithUploadPolicy(t, publisher, FirmwareUploadPolicy{})
+}
+
+func setupOTATestWithUploadPolicy(t *testing.T, publisher downlink.Publisher, policy FirmwareUploadPolicy) (*gin.Engine, *gorm.DB, *ota.Manager) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
@@ -61,7 +66,7 @@ func setupOTATestWithDownlink(t *testing.T, publisher downlink.Publisher) (*gin.
 	v1.Use(JWTAuth())
 	mgr := nodemgr.NewManager(db, publisher, nil, nil, nil)
 	otaMgr := ota.NewManager(db, publisher, nil)
-	registerOTARoutes(v1, db, otaMgr, mgr)
+	registerOTARoutes(v1, db, otaMgr, mgr, policy)
 	return r, db, otaMgr
 }
 

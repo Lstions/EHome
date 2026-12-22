@@ -11,6 +11,7 @@
 #include "msg_handler.h"
 #include "freertos/task.h"
 #include "rgb_led.h"
+#include "hello_identity_stubs.h"
 
 extern void handler_hello_process_ack(frame_decoder_t *dec);
 /* V3-2a: HelloAck features 现在是服务端能力位图，由 bus_worker 读取。 */
@@ -744,6 +745,8 @@ static void test_server_caps_captured_and_reset(void)
 static const uint8_t kHelloRequiredFields[] = {1, 2, 3, 4, 5, 6, 8, 9};
 /* 固件**允许**发送的可选字段：field 7 last_manifest（仅非空时发，见 handler_hello.c:186-188）。 */
 static const uint8_t kHelloOptionalFields[] = {7};
+/* 方案 §3.4 可选字段组 10–13（整组出现；每次握手都发） */
+static const uint8_t kHelloIdentityFields[] = {10, 11, 12, 13};
 
 static bool field_in_list(uint8_t n, const uint8_t *list, size_t len)
 {
@@ -764,8 +767,8 @@ static bool field_in_list(uint8_t n, const uint8_t *list, size_t len)
 static uint8_t expected_wire_type(uint8_t field_num)
 {
     switch (field_num) {
-    case 1: case 2: case 3: case 7: case 8: return WIRE_LENGTH_DELIMITED;
-    case 4: case 5: case 6: case 9: return WIRE_VARINT;
+    case 1: case 2: case 3: case 7: case 8: case 10: case 13: return WIRE_LENGTH_DELIMITED;
+    case 4: case 5: case 6: case 9: case 11: case 12: return WIRE_VARINT;
     default: return 0xFF; /* 未知字段：调用方自行报错 */
     }
 }
@@ -811,7 +814,9 @@ static void assert_hello_wire_contract(const uint8_t *data, size_t len, const ch
         bool known = field_in_list(field.field_num, kHelloRequiredFields,
                                    sizeof(kHelloRequiredFields)) ||
                      field_in_list(field.field_num, kHelloOptionalFields,
-                                   sizeof(kHelloOptionalFields));
+                                   sizeof(kHelloOptionalFields)) ||
+                     field_in_list(field.field_num, kHelloIdentityFields,
+                                   sizeof(kHelloIdentityFields));
         /* wire type 必须与规范一致（未知字段号 => 0xFF 报错）。 */
         uint8_t want = expected_wire_type(field.field_num);
         if (!known || want == 0xFF) {
@@ -835,6 +840,15 @@ static void assert_hello_wire_contract(const uint8_t *data, size_t len, const ch
                     "FAIL [%s]: 缺少**必填**字段 %u —— 后端 parseHello 会整条拒绝,"
                     " 不回 HelloAck, 设备永远进不了 READY (已见 %zu 个字段)\n",
                     ctx, n, n_seen);
+            failures++;
+        }
+    }
+    /* 字段组 10–13 必须整组出现（每次握手都发送） */
+    for (size_t i = 0; i < sizeof(kHelloIdentityFields); i++) {
+        uint8_t n = kHelloIdentityFields[i];
+        if (!seen[n]) {
+            fprintf(stderr, "FAIL [%s]: 缺少身份字段组字段 %u（必须整组出现）\n",
+                    ctx, n);
             failures++;
         }
     }
@@ -900,9 +914,12 @@ static void test_hello_matches_shared_vector(void)
         0x48, 0xd4, 0x87, 0xcb, 0x8d, 0x0a,
     };
 
-    if (last_publish_len != sizeof(kVectorWire)) {
+    /* 旧向量 hello_from_device 只覆盖字段 1–9（旧服务端对锚）；新固件在其后追加
+     * 字段组 10–13，因此前 sizeof(kVectorWire) 字节必须与向量逐字节一致（旧服务端
+     * 忽略未知字段 10–13 仍可解析），总长度必须更长。 */
+    if (last_publish_len <= sizeof(kVectorWire)) {
         fprintf(stderr,
-                "FAIL 对拍: Hello 长度 %zu != 向量 %zu\n",
+                "FAIL 对拍: Hello 长度 %zu 应大于旧向量 %zu（需追加字段 10–13）\n",
                 last_publish_len, sizeof(kVectorWire));
         failures++;
         return;
@@ -927,6 +944,41 @@ static void test_hello_matches_shared_vector(void)
           "对拍: field6 has_manifest 必须 == 1");
     CHECK(hello_field_u64(last_publish, last_publish_len, 9, &v) && v == 2712847316ULL,
           "对拍: field9 nonce 必须 == 2712847316");
+
+    /* 字段 10–13 取值来自 board_profile + app descriptor 桩 */
+    frame_decoder_t dec;
+    frame_field_t field;
+    char got_profile[32] = {0};
+    uint8_t got_elf[32] = {0};
+    size_t got_elf_len = 0;
+    uint64_t got_flash = 0, got_psram = 0;
+    if (frame_decoder_init(&dec, last_publish, last_publish_len) == FRAME_OK) {
+        while (frame_decoder_next(&dec, &field) == FRAME_OK) {
+            if (field.field_num == 10 && field.wire_type == WIRE_LENGTH_DELIMITED) {
+                size_t n = field.value.bytes.len;
+                if (n >= sizeof got_profile) n = sizeof got_profile - 1;
+                memcpy(got_profile, field.value.bytes.ptr, n);
+            } else if (field.field_num == 11 && field.wire_type == WIRE_VARINT) {
+                got_flash = field.value.varint;
+            } else if (field.field_num == 12 && field.wire_type == WIRE_VARINT) {
+                got_psram = field.value.varint;
+            } else if (field.field_num == 13 && field.wire_type == WIRE_LENGTH_DELIMITED) {
+                got_elf_len = field.value.bytes.len;
+                if (got_elf_len >= sizeof got_elf) got_elf_len = sizeof got_elf;
+                memcpy(got_elf, field.value.bytes.ptr, got_elf_len);
+            }
+        }
+    }
+    CHECK(strcmp(got_profile, HELLO_STUB_PROFILE) == 0, "field10 hw_profile");
+    CHECK(got_flash == HELLO_STUB_FLASH_MB, "field11 flash_mb");
+    CHECK(got_psram == (HELLO_STUB_PSRAM ? 1u : 0u), "field12 psram");
+    CHECK(got_elf_len == 32, "field13 elf_sha256 len 32");
+    for (int i = 0; i < 32; i++) {
+        if (got_elf[i] != HELLO_STUB_ELF_BYTE(i)) {
+            CHECK(false, "field13 elf_sha256 byte mismatch");
+            break;
+        }
+    }
 }
 
 /* 把契约断言接到**既有的**真实编码用例上（它本来就调 msg_handler_send_hello）。 */
@@ -938,6 +990,46 @@ static void test_hello_codec_contract_fields(void)
     assert_hello_wire_contract(last_publish, last_publish_len, "default-config");
 }
 
+/* 最长字段组合不溢出；超长字段编码失败时整条 Hello 不发布（禁止半帧）。 */
+static void test_hello_longest_fields_and_encode_failure(void)
+{
+    static char node[32], fw[32], model[16], manifest[32];
+    memset(node, 'n', 31); node[31] = '\0';
+    memset(fw, '1', 31); fw[31] = '\0';
+    memset(model, 'm', 15); model[15] = '\0';
+    memset(manifest, 'f', 31); manifest[31] = '\0';
+    reset_fixture();
+    stub_has_manifest = true;
+    stub_last_manifest_id = manifest;
+    msg_handler_send_hello(node, fw, model, 255, 2712847316U);
+    CHECK(hello_publish_count == 1, "longest legal fields still publish one Hello");
+    if (hello_publish_count == 1) {
+        assert_hello_wire_contract(last_publish, last_publish_len, "longest-fields");
+        CHECK(last_publish_len <= 256, "longest Hello fits 256B encoder buffer");
+        uint64_t v = 0;
+        CHECK(hello_field_u64(last_publish, last_publish_len, 9, &v) &&
+              v == 2712847316ULL, "longest Hello keeps nonce");
+    }
+    /* 超长 node_id（32 > 31）：编码失败 ⇒ 整条不发布 */
+    reset_fixture();
+    stub_has_manifest = true;
+    stub_last_manifest_id = manifest;
+    char too_long[40];
+    memset(too_long, 'z', 32); too_long[32] = '\0';
+    msg_handler_send_hello(too_long, fw, model, 1, 2712847316U);
+    CHECK(hello_publish_count == 0 && last_publish_len == 0,
+          "overlong Hello fields must not publish a partial frame");
+    /* 超长 model（16 > 15）同样整条不发 */
+    reset_fixture();
+    char model_long[24];
+    memset(model_long, 'm', 16); model_long[16] = '\0';
+    msg_handler_send_hello(node, fw, model_long, 1, 2712847316U);
+    CHECK(hello_publish_count == 0 && last_publish_len == 0,
+          "overlong model must not publish");
+    stub_has_manifest = false;
+    stub_last_manifest_id = "manifest-host";
+}
+
 int main(void)
 {
     test_delayed_nonce1_ack_after_nonce2_armed_is_rejected();
@@ -946,6 +1038,7 @@ int main(void)
     test_hello_codec_requires_nonce();
     test_hello_codec_contract_fields();
     test_hello_matches_shared_vector();
+    test_hello_longest_fields_and_encode_failure();
     test_notify_before_wait_and_latest_state_coalescing();
     test_periodic_sync_requests_coalesce_into_correlated_handshake();
     test_periodic_sync_request_is_generation_scoped();

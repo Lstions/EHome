@@ -441,6 +441,7 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
  * 关掉了（宿主绿、目标红，正是本卡要消灭的形态；本轮实测又踩了一次）。 */
 #include "hello_handshake.h"
 #include "frame_codec.h"             /* Hello 的帧编码器 + MSG_HELLO/FRAME_OK */
+#include "hello_builder.h"           /* 与 2.x 共用的 Hello 编码（字段 1–13） */
 #include "app_state.h"               /* app_state_get()->node_id（真实身份，非编造）*/
 #include "app_callbacks.h"            /* ehome_handle_downlink（下行唯一入口，P4）*/
 #include "msg_handler.h"             /* msg_handler_process：3.0 下行接进既有分发 */
@@ -535,6 +536,9 @@ static void log_link_heap(const char *step) { (void)step; }
  * 真正的理由是 s3p 上 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=n，
  * 且 PSRAM 栈在 flash 写（cache 关闭）窗口内被调度会崩 —— 与本任务是否跑 OTA 无关。
  * 见决策文档 §3C。 */
+/* Hello 本地缓冲由 128 B 扩到 HELLO_ENCODED_MAX_BYTES=256 B（字段 10–13，方案 §3.4），
+ * 仅在本任务 SEND_HELLO 分支的栈帧上增加 128 B；6144 B 栈基于 8192 B 实测峰值
+ * 4168 B 收敛，仍留约 1.8 KB 余量。 */
 #define DEVLINK_TASK_STACK 6144
 #define DEVLINK_TASK_PRIO  5
 
@@ -1337,7 +1341,12 @@ static bool devlink_wanted(void)
  *   9 handshake_nonce = nonce（**必须非 0**：msg_handler_send_hello 与后端
  *                      parseHello 都拒绝 0）
  *
- * @return 写入 frame 的字节数；0 表示失败（nonce==0 或编码不下）。
+ * 字段 10–13（方案 §3.4）：hw_profile/flash_mb/psram/elf_sha256 由
+ * hello_identity_collect() 从 board_profile + app descriptor 取，与 2.x 的
+ * msg_handler_send_hello 共用 hello_encode_fields()。每字段检查返回值；任一
+ * 字段写不下返回 0（调用方不发布半条 Hello）。
+ *
+ * @return 写入 frame 的字节数；0 表示失败（nonce==0/无 node_id/编码不下）。
  */
 static size_t devlink_build_hello(uint8_t *frame, size_t cap, uint32_t nonce)
 {
@@ -1351,21 +1360,35 @@ static size_t devlink_build_hello(uint8_t *frame, size_t cap, uint32_t nonce)
         return 0;
     }
 
-    frame_encoder_t enc;
-    frame_encoder_init(&enc, frame, cap, MSG_HELLO);
-    if (frame_encode_string(&enc, 1, node_id) != FRAME_OK) return 0;
-    if (frame_encode_string(&enc, 2, get_firmware_version()) != FRAME_OK) return 0;
-    if (frame_encode_string(&enc, 3, get_model_name()) != FRAME_OK) return 0;
-    if (frame_encode_varint(&enc, 4, config_mgr_get_active_channel_count()) != FRAME_OK) return 0;
-    if (frame_encode_varint(&enc, 5, config_mgr_get_epoch()) != FRAME_OK) return 0;
-    if (frame_encode_varint(&enc, 6, config_mgr_has_manifest() ? 1 : 0) != FRAME_OK) return 0;
     const char *mid = config_mgr_get_last_known_manifest_id();
-    if (mid != NULL && mid[0] != '\0') {
-        if (frame_encode_string(&enc, 7, mid) != FRAME_OK) return 0;
+    hello_identity_t ident;
+    hello_identity_collect(&ident);
+    if (ident.profile[0] == '\0') {
+        ESP_LOGE(TAG, "Hello: empty compile hw_profile; refusing to send");
+        return 0;
     }
-    if (frame_encode_string(&enc, 8, "2.6") != FRAME_OK) return 0;
-    if (frame_encode_varint(&enc, 9, nonce) != FRAME_OK) return 0;
-    return frame_encoder_size(&enc);
+    hello_fields_t fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.node_id = node_id;
+    fields.fw_version = get_firmware_version();
+    fields.model = get_model_name();
+    fields.channel_count = config_mgr_get_active_channel_count();
+    fields.config_epoch = config_mgr_get_epoch();
+    fields.has_manifest = config_mgr_has_manifest();
+    fields.last_manifest_id = mid;
+    fields.handshake_nonce = nonce;
+    fields.hw_profile = ident.profile;
+    fields.flash_mb = ident.flash_mb;
+    fields.psram = ident.psram;
+    fields.elf_sha256 = ident.elf_sha256;
+
+    size_t len = 0;
+    frame_err_t ferr = hello_encode_fields(frame, cap, &fields, &len);
+    if (ferr != FRAME_OK || len == 0) {
+        ESP_LOGE(TAG, "Hello encode failed (%d) —— not sending partial frame", (int)ferr);
+        return 0;
+    }
+    return len;
 }
 
 /**
@@ -1383,14 +1406,16 @@ static bool devlink_send_frame(const uint8_t *frame, size_t len, const char *wha
 /* ⭐ 上行成帧缓冲（task-31）。
  *
  * 为什么需要一块独立缓冲：成帧是"头 + payload"，而 payload 由各消息自己的
- * 编码器写在自己的缓冲里（Hello 写在 devlink_task 的 hello[128]）。
+ * 编码器写在自己的缓冲里（Hello 写在 devlink_task 的 hello[HELLO_ENCODED_MAX_BYTES]）。
  * 用一块 scratch 成帧，比让每个生产者各自预留 12 B 前缀更不容易漏
  * （漏了就是"少一个头"，正是本卡要修的那个缺陷）。
  *
- * 上界来自**当前唯一的上行生产者**：Hello 的编码缓冲是 128 B
- * （devlink_task 里的 uint8_t hello[128]）。这里给 256 B（一倍余量），
+ * 上界来自**当前唯一的上行生产者**：Hello 的编码缓冲是 HELLO_ENCODED_MAX_BYTES
+ * （256 B，覆盖字段 1–13 的最坏组合 200 B；§3.4 要求原 128 B 至少扩到 208 B）。
  * 超出会**响亮失败**而不是静默截断 —— 静默截断等于发出半条帧。 */
 #define DEVLINK_TX_SCRATCH_PAYLOAD 256u
+_Static_assert(HELLO_ENCODED_MAX_BYTES <= DEVLINK_TX_SCRATCH_PAYLOAD,
+               "devlink scratch payload must fit the longest Hello frame");
 
 /**
  * ⭐ 把 payload **成帧后**发出去（task-31 修：此前全程不成帧）。
@@ -1685,7 +1710,7 @@ static void devlink_task(void *arg)
         const bool ack_accepted = msg_handler_is_hello_ack_received();
         switch (dlhs_decide(st, s_hello_sent, devlink_take_rx_type(), ack_accepted)) {
         case DLHS_SEND_HELLO: {
-            uint8_t hello[128];
+            uint8_t hello[HELLO_ENCODED_MAX_BYTES];
             size_t hlen = devlink_build_hello(hello, sizeof(hello), s_hello_nonce);
             if (hlen == 0) {
                 /* 不静默：构造失败就报出来（nonce==0 或编码不下） */

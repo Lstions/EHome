@@ -17,32 +17,14 @@
           <el-tag v-if="fw(row).withdrawn_at" type="info" size="small" class="withdrawn-tag">已撤回</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="档位（model_key / profile）" width="200" show-overflow-tooltip>
+      <el-table-column label="硬件档位" width="160" show-overflow-tooltip>
         <template #default="{ row }">
-          <span v-if="firmwareProfileText(fw(row))">{{ firmwareProfileText(fw(row)) }}</span>
-          <span v-else class="text-muted">未知</span>
+          <span v-if="fw(row).profile">{{ profileText(fw(row)) }}</span>
+          <span v-else class="text-muted">{{ firmwareProfileLabel(fw(row).profile) }}</span>
+          <el-tag v-if="fw(row).recommended" type="success" size="small" class="recommended-tag">推荐</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="chip" width="110">
-        <template #default="{ row }">
-          <span v-if="fw(row).chip">{{ fw(row).chip }}</span>
-          <span v-else class="text-muted">未知</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="flash" width="90">
-        <template #default="{ row }">
-          <span v-if="fw(row).flash_mb">{{ fw(row).flash_mb }} MB</span>
-          <span v-else class="text-muted">未知</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="psram" width="90">
-        <template #default="{ row }">
-          <span v-if="fw(row).psram === 'yes'">有</span>
-          <span v-else-if="fw(row).psram === 'no'">无</span>
-          <span v-else class="text-muted">未知</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="channel" width="100">
+      <el-table-column label="渠道" width="100">
         <template #default="{ row }">{{ firmwareChannelText(fw(row).channel) }}</template>
       </el-table-column>
       <el-table-column label="身份状态" width="140">
@@ -50,6 +32,21 @@
           <el-tag :type="identityTagType(fw(row).identity_state)" size="small">
             {{ firmwareIdentityText(fw(row).identity_state) }}
           </el-tag>
+        </template>
+      </el-table-column>
+      <!-- 兼容性只在带 node_id 查询时逐行返回（compatible/reasons），未选节点显示 — -->
+      <el-table-column label="兼容性" min-width="220" show-overflow-tooltip>
+        <template #default="{ row }">
+          <template v-if="fw(row).compatible !== undefined">
+            <span v-if="fw(row).compatible === true" class="compat-ok">兼容</span>
+            <span
+              v-else-if="fw(row).compatible === false"
+              class="compat-bad"
+              :title="compatReasonText(fw(row))"
+            >不兼容：{{ compatReasonText(fw(row)) }}</span>
+            <span v-else class="text-muted">—</span>
+          </template>
+          <span v-else class="text-muted">—</span>
         </template>
       </el-table-column>
       <el-table-column label="文件大小" width="100">
@@ -100,19 +97,22 @@
 <script setup lang="ts">
 import { CopyDocument, Delete, Download, Edit, Remove } from '@element-plus/icons-vue'
 import {
+  describeGateReasons,
   firmwareChannelText,
   firmwareIdentityText,
-  firmwareProfileText,
   type Firmware,
 } from '@/api/firmware'
+import { firmwareProfileLabel } from '@/utils/deviceIdentity'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
 import { UNKNOWN } from '@/utils/format'
 
 /**
  * 固件列表（M1b / T1b.3 拆出的子组件）。
  *
- * 列与方案 §4.3「列表列」一致：版本、chip、flash、psram、model_key/build_profile、
- * channel、身份状态 —— **不再有 target_model / stable**（两列已随 M0 迁移删除）。
- * 已撤回的行照常显示（可下载历史），由「已撤回」标签表达；可选性由 OTA 对话框判定。
+ * 列与方案 §3.7「固件页」一致：版本、硬件档位（profile）、渠道、身份状态、
+ * 兼容性（带 node_id 查询时逐行 compatible/reasons，否则 —）、文件大小、创建时间。
+ * 不再展示 chip/flash/psram 列与旧 model_key/build_profile；已撤回的行照常显示
+ * （可下载历史），由「已撤回」标签表达；可选性由 OTA 对话框判定。
  */
 
 defineProps<{
@@ -133,6 +133,24 @@ const emit = defineEmits<{
  * 与 FirmwareManage 既有做法一致：在一个命名边界处收窄，而不是每个表达式各写一次断言。
  */
 const fw = (row: unknown) => row as Firmware
+const profileStore = useDeviceProfileStore()
+
+/** 档位原样回退显示；目录加载失败时标注「未知档位」。 */
+const profileText = (row: Firmware): string => {
+  const id = (row.profile || '').trim()
+  if (!id) return firmwareProfileLabel('')
+  if (profileStore.error && !profileStore.catalogReady) return `${id}（${firmwareProfileLabel('')}）`
+  return id
+}
+
+/** 不兼容原因文案（最多两条，避免撑破列）。 */
+const compatReasonText = (row: Firmware): string => {
+  const texts = describeGateReasons(row.reasons)
+  if (texts.length) return texts.slice(0, 2).join('；')
+  if (row.withdrawn_at) return '已撤回'
+  if (row.identity_state && row.identity_state !== 'verified') return '身份未验证'
+  return row.compatible === false ? '不兼容' : ''
+}
 
 const onSelectionChange = (rows: unknown[]) => {
   emit('selection-change', rows as Firmware[])
@@ -174,8 +192,15 @@ const formatTime = (time: string | null | undefined) => {
 </script>
 
 <style scoped>
-.withdrawn-tag {
+.withdrawn-tag,
+.recommended-tag {
   margin-left: 4px;
+}
+.compat-ok {
+  color: var(--el-color-success);
+}
+.compat-bad {
+  color: var(--el-color-danger);
 }
 .text-muted {
   color: var(--el-text-color-placeholder);

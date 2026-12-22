@@ -1,13 +1,17 @@
 package nodemgr
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"time"
 
+	"ehome/backend/internal/deviceprofile"
 	"ehome/backend/internal/events"
+	"ehome/backend/internal/firmwareid"
 	"ehome/backend/internal/models"
+	"ehome/backend/internal/ota"
 	"ehome/backend/pkg/frame"
 	"ehome/backend/pkg/logger"
 
@@ -47,6 +51,12 @@ type parsedHello struct {
 	LastManifest    string
 	ProtocolVersion string
 	HandshakeNonce  uint32
+	// 身份字段组（10–13，整组出现或整组缺省）
+	HwProfile        string
+	FlashMB          uint64
+	Psram            uint64
+	ElfSHA256        []byte
+	HasIdentityGroup bool
 }
 
 // parseHello strictly validates the development protocol. Routing identity
@@ -62,7 +72,7 @@ func parseHello(payload []byte) (parsedHello, error) {
 		return hello, fmt.Errorf("invalid Hello message type 0x%02X", dec.MsgType())
 	}
 
-	var seen [frame.HelloFieldHandshakeNonce + 1]bool
+	var seen [frame.HelloFieldElfSHA256 + 1]bool
 	for {
 		field, err := dec.NextField()
 		if errors.Is(err, frame.ErrEndOfFrame) {
@@ -72,7 +82,7 @@ func parseHello(payload []byte) (parsedHello, error) {
 			return hello, fmt.Errorf("malformed Hello fields: %w", err)
 		}
 
-		if field.FieldNum >= 1 && field.FieldNum <= frame.HelloFieldHandshakeNonce {
+		if field.FieldNum >= 1 && field.FieldNum <= frame.HelloFieldElfSHA256 {
 			if seen[field.FieldNum] {
 				return hello, fmt.Errorf("invalid Hello field %d: duplicate", field.FieldNum)
 			}
@@ -129,6 +139,39 @@ func parseHello(payload []byte) (parsedHello, error) {
 				return hello, fmt.Errorf("invalid Hello handshake_nonce %d: uint32 overflow", value)
 			}
 			hello.HandshakeNonce = uint32(value)
+		case frame.HelloFieldHwProfile:
+			if field.WireType != frame.WireLengthDelimited {
+				return hello, fmt.Errorf("invalid Hello hw_profile wire type %d", field.WireType)
+			}
+			value := frame.GetString(field)
+			if len(value) > 15 {
+				return hello, fmt.Errorf("invalid Hello hw_profile: %d bytes exceeds 15", len(value))
+			}
+			for i := 0; i < len(value); i++ {
+				if value[i] < 0x20 || value[i] > 0x7e {
+					return hello, fmt.Errorf("invalid Hello hw_profile: non-printable ASCII at byte %d", i)
+				}
+			}
+			hello.HwProfile = value
+		case frame.HelloFieldFlashMB:
+			if field.WireType != frame.WireVarint {
+				return hello, fmt.Errorf("invalid Hello flash_mb wire type %d", field.WireType)
+			}
+			hello.FlashMB = frame.GetUint64(field)
+		case frame.HelloFieldPsram:
+			if field.WireType != frame.WireVarint {
+				return hello, fmt.Errorf("invalid Hello psram wire type %d", field.WireType)
+			}
+			hello.Psram = frame.GetUint64(field)
+		case frame.HelloFieldElfSHA256:
+			if field.WireType != frame.WireLengthDelimited {
+				return hello, fmt.Errorf("invalid Hello elf_sha256 wire type %d", field.WireType)
+			}
+			value := frame.GetBytes(field)
+			if len(value) != 32 {
+				return hello, fmt.Errorf("invalid Hello elf_sha256: %d bytes, want 32", len(value))
+			}
+			hello.ElfSHA256 = append([]byte(nil), value...)
 		}
 	}
 	required := []uint8{1, 2, 3, 4, 5, 6, frame.HelloFieldProtocolVersion, frame.HelloFieldHandshakeNonce}
@@ -152,6 +195,17 @@ func parseHello(payload []byte) (parsedHello, error) {
 	if hello.HandshakeNonce == 0 {
 		return hello, fmt.Errorf("invalid Hello handshake_nonce: zero")
 	}
+	// 字段组 10–13 必须整组出现或整组不出现（部分字段属于协议坏帧）。
+	groupSeen := 0
+	for _, number := range []uint8{frame.HelloFieldHwProfile, frame.HelloFieldFlashMB, frame.HelloFieldPsram, frame.HelloFieldElfSHA256} {
+		if seen[number] {
+			groupSeen++
+		}
+	}
+	if groupSeen != 0 && groupSeen != 4 {
+		return hello, fmt.Errorf("invalid Hello: partial identity field group (%d of 4 fields)", groupSeen)
+	}
+	hello.HasIdentityGroup = groupSeen == 4
 
 	return hello, nil
 }
@@ -260,7 +314,15 @@ func (m *Manager) handleHello(deviceID string, payload []byte) {
 	// the target firmware version of an in-flight OTA task, mark it success.
 	// HandleHelloOTACompletion takes deviceID (MQTT topic-derived node_id string) as first arg
 	if m.otaMgr != nil {
-		m.otaMgr.HandleHelloOTACompletion(deviceID, deviceID, firmwareVersion)
+		identity := ota.HelloOTAIdentity{}
+		if hello.HasIdentityGroup {
+			identity = ota.HelloOTAIdentity{
+				GroupPresent: true,
+				Profile:      hello.HwProfile,
+				ElfSHA256:    hex.EncodeToString(hello.ElfSHA256),
+			}
+		}
+		m.otaMgr.HandleHelloOTACompletionWithIdentity(deviceID, deviceID, firmwareVersion, identity)
 	}
 
 	// === v2.1: SyncGate decision (replaces ad-hoc hash check) ===
@@ -342,6 +404,7 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 			Model:           hello.Model,
 			FirmwareVersion: hello.FirmwareVersion,
 			ProtocolVersion: negotiatedProtocolVersion(hello.ProtocolVersion),
+			HwSource:        firmwareid.HwSourceUnknown,
 			Status:          "online",
 			LastSeen:        &now,
 			LastOnlineTime:  &now,
@@ -349,6 +412,7 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 			ConfigEpoch:     hello.ConfigEpoch,
 			LastManifestID:  hello.LastManifest,
 		}
+		applyHelloHardwareProfile(&node, hello, now)
 		if err := m.db.Create(&node).Error; err != nil {
 			return reg, fmt.Errorf("create node: %w", err)
 		}
@@ -394,6 +458,7 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 	node.ResourceReportedAt = nil
 	node.CommandEngineRevision = 0
 	node.CommandEngineCapabilities = "{}"
+	applyHelloHardwareProfile(&node, hello, now)
 
 	// A scoped Save would append "AND deleted_at IS NULL" and silently update
 	// zero rows while restoring a soft-deleted node, so the restore runs
@@ -419,6 +484,49 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 
 	reg.node = node
 	return reg, nil
+}
+
+// applyHelloHardwareProfile 按 §3.4 把 Hello 字段组 10–13 应用到节点档案。
+//
+//   - 字段组存在且语义一致：hw_profile/hw_source=reported/hw_reported_at/fw_elf_sha256
+//     与旧投影 hw_flash_mb/hw_psram/platform 全部写为目录事实；
+//   - 字段组存在但语义不一致（目录外/空 profile、flash 非 8/16 或不符、psram 非 0/1
+//     或不符、model 规范化芯片不符）：接受 Hello 并落 mismatch，清空旧投影、不投影 platform；
+//   - 字段组不存在（旧固件）：不改 hw_profile/hw_source，清空 fw_elf_sha256。
+func applyHelloHardwareProfile(node *models.Node, hello parsedHello, now time.Time) {
+	if node == nil {
+		return
+	}
+	if !hello.HasIdentityGroup {
+		node.FwElfSHA256 = ""
+		return
+	}
+	elfHex := hex.EncodeToString(hello.ElfSHA256)
+	node.FwElfSHA256 = elfHex
+	node.HwReportedAt = &now
+
+	profile, ok := deviceprofile.Lookup(hello.HwProfile)
+	consistent := ok &&
+		deviceprofile.CanonicalChip(hello.Model) == profile.Chip &&
+		hello.FlashMB == uint64(profile.FlashMB) &&
+		hello.Psram <= 1 &&
+		(hello.Psram == 1) == profile.PSRAM
+	if consistent {
+		node.HwProfile = profile.ID
+		node.HwSource = firmwareid.HwSourceReported
+		node.HwFlashMB = profile.FlashMB
+		if profile.PSRAM {
+			node.HwPsram = firmwareid.PSRAMYes
+		} else {
+			node.HwPsram = firmwareid.PSRAMNo
+		}
+		node.Platform = deviceprofile.LegacyPlatform(profile.Chip)
+		return
+	}
+	node.HwProfile = hello.HwProfile
+	node.HwSource = firmwareid.HwSourceMismatch
+	node.HwFlashMB = 0
+	node.HwPsram = ""
 }
 
 // storeNodeIDCache records deviceID → node.ID for worker pool lookups.

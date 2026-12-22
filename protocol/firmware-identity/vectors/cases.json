@@ -1,0 +1,266 @@
+{
+  "generator": "protocol/firmware-identity/vectors/gen_vectors.py",
+  "format": "ehome-fw-identity",
+  "format_version": 1,
+  "block_size": 72,
+  "magic": "EHOMEID1",
+  "chip_by_id": {
+    "9": "esp32s3",
+    "13": "esp32c6"
+  },
+  "scan_chunk_sizes": [
+    1,
+    5,
+    64,
+    71,
+    1024
+  ],
+  "note": "kind=block 对 prepare_vectors 里 72 字节块做块级解析：expect=ok|identity_invalid；kind=image 对整文件做扫描（按 scan_chunk_sizes 逐一切块必须同结果）：expect=ok|no_identity|identity_invalid，ok 时带 offset 与 identity。parse 层不判目录归属（profile=unknown 结构合法）。",
+  "cases": [
+    {
+      "kind": "block",
+      "file": "block_ok.bin",
+      "size": 72,
+      "expect": "ok",
+      "note": "正例：s3p-n16 / 3.1.0 / chip_id 0x0009 / flash 16 / psram 1",
+      "identity": {
+        "format_version": 1,
+        "flags": 0,
+        "chip_id": 9,
+        "chip": "esp32s3",
+        "flash_mb": 16,
+        "psram": true,
+        "profile": "s3p-n16",
+        "version": "3.1.0"
+      }
+    },
+    {
+      "kind": "block",
+      "file": "block_ok_unknown.bin",
+      "size": 72,
+      "expect": "ok",
+      "note": "结构合法但目录外：裸 idf.py build 占位块（profile=unknown）；解析层接受，打包器/服务端目录校验拒绝",
+      "identity": {
+        "format_version": 1,
+        "flags": 0,
+        "chip_id": 13,
+        "chip": "esp32c6",
+        "flash_mb": 8,
+        "psram": false,
+        "profile": "unknown",
+        "version": "0.0.0"
+      }
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_crc.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "仅 CRC 错（字段全合法）"
+    },
+    {
+      "kind": "block",
+      "file": "block_truncated.bin",
+      "size": 40,
+      "expect": "identity_invalid",
+      "note": "截断：只有 40 字节（块级解析要求恰好 72 字节）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_nul.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "非法 NUL 填充：profile 首个 NUL 之后出现非零 'X'（CRC 已重算，只此一处问题）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_charset.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "非法字符集：version 含 0x1F 控制字符（非可打印 ASCII；CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_profile_format.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "profile 不匹配 ^[a-z0-9][a-z0-9-]{0,14}$（下划线；CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_version_format.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "version 不是 X.Y.Z（CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_flags.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "flags 必须为 0（CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_reserved.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "偏移 15 保留字节必须为 0（CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_tail_reserved.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "偏移 64..67 保留区必须全 0（CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_format_version.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "格式版本 2 不受支持（当前必须为 1；CRC 已重算）"
+    },
+    {
+      "kind": "block",
+      "file": "block_bad_psram.bin",
+      "size": 72,
+      "expect": "identity_invalid",
+      "note": "psram 字节必须为 0/1（此处 2；CRC 已重算）"
+    },
+    {
+      "kind": "image",
+      "file": "image_ok.bin",
+      "size": 640,
+      "expect": "ok",
+      "sha256": "2c09a899736c5f9c2fb91b17ea9137f71462080a1d496e5d24f0ce3b4cc8e5cc",
+      "image_version": "3.1.0",
+      "note": "正例：合成镜像内偏移 256 处恰好一个合法身份块",
+      "offset": 256,
+      "identity": {
+        "format_version": 1,
+        "flags": 0,
+        "chip_id": 9,
+        "chip": "esp32s3",
+        "flash_mb": 16,
+        "psram": true,
+        "profile": "s3p-n16",
+        "version": "3.1.0"
+      }
+    },
+    {
+      "kind": "image",
+      "file": "image_unknown_profile.bin",
+      "size": 640,
+      "expect": "ok",
+      "sha256": "69394d73b0a39721bfa6d02fae1ff4a73053bd4e4b6bce58a85c2cf2178fc511",
+      "image_version": "0.0.0",
+      "note": "扫描层 ok：块结构合法但 profile=unknown（目录校验拒绝）",
+      "offset": 256,
+      "identity": {
+        "format_version": 1,
+        "flags": 0,
+        "chip_id": 13,
+        "chip": "esp32c6",
+        "flash_mb": 8,
+        "psram": false,
+        "profile": "unknown",
+        "version": "0.0.0"
+      }
+    },
+    {
+      "kind": "image",
+      "file": "image_no_identity.bin",
+      "size": 640,
+      "expect": "no_identity",
+      "sha256": "b59bbfea6dd7651be8fb1de6d373f018701022db1df3c1a01692e28c4c065ecc",
+      "image_version": "3.1.0",
+      "note": "全镜像无 EHOMEID1 魔数"
+    },
+    {
+      "kind": "image",
+      "file": "image_bad_crc.bin",
+      "size": 640,
+      "expect": "identity_invalid",
+      "sha256": "60f8e93747d6b45c971efc9c30fa250cbbc06d09fe5129420b2c8bb53bc74d24",
+      "image_version": "3.1.0",
+      "note": "出现魔数但 CRC 错：必须判损坏，不得当作无身份块"
+    },
+    {
+      "kind": "image",
+      "file": "image_decoy_magic.bin",
+      "size": 640,
+      "expect": "identity_invalid",
+      "sha256": "26bdfc14046d8bd991425d9456dc2da21ceb6578af02be78049bc7c29e023b08",
+      "image_version": "3.1.0",
+      "note": "魔数诱饵：偏移 256 有合法块，偏移 352 出现魔数但后续字段非法 → 整镜像判损坏"
+    },
+    {
+      "kind": "image",
+      "file": "image_multi_block.bin",
+      "size": 640,
+      "expect": "identity_invalid",
+      "sha256": "e1d7549a16b45317403a76a4bcb35847e6ea04a4b58e621bb407abcff918e06f",
+      "image_version": "3.1.0",
+      "note": "重复块：偏移 256 与 400 各一个合法身份块 → 非法（合法块必须恰好一个）"
+    },
+    {
+      "kind": "image",
+      "file": "image_cross_chunk.bin",
+      "size": 640,
+      "expect": "ok",
+      "sha256": "ac64d21fc4ce87845f16be5f79b1088d1efbcb6f0fbdc814173345f921991a7b",
+      "image_version": "3.1.0",
+      "note": "跨读取块边界：身份块起始偏移 316（mod 64 = 60），魔数跨越 64B 块边界；按 scan_chunk_sizes 逐一切块扫描都必须找到",
+      "offset": 316,
+      "identity": {
+        "format_version": 1,
+        "flags": 0,
+        "chip_id": 9,
+        "chip": "esp32s3",
+        "flash_mb": 16,
+        "psram": true,
+        "profile": "s3p-n16",
+        "version": "3.1.0"
+      }
+    },
+    {
+      "kind": "image",
+      "file": "image_truncated_block.bin",
+      "size": 512,
+      "expect": "identity_invalid",
+      "sha256": "0867a573d24612119608f6a0c17d1a7d767790df4976348aa760c30446618f7d",
+      "image_version": "3.1.0",
+      "note": "截断块：镜像末尾剩 15 字节且以魔数开头（块不足 72 字节且到 EOF）→ 损坏"
+    },
+    {
+      "kind": "image",
+      "file": "image_block_at_end.bin",
+      "size": 640,
+      "expect": "ok",
+      "sha256": "575035f5875bde9fbc7c8be0f7daa0b9194256a3e3e196feb29c55cac2519649",
+      "image_version": "3.1.0",
+      "note": "合法块恰好贴近镜像末尾（EOF 正好收满 72 字节，不得误判截断）",
+      "offset": 568,
+      "identity": {
+        "format_version": 1,
+        "flags": 0,
+        "chip_id": 9,
+        "chip": "esp32s3",
+        "flash_mb": 16,
+        "psram": true,
+        "profile": "s3p-n16",
+        "version": "3.1.0"
+      }
+    },
+    {
+      "kind": "image",
+      "file": "image_bad_nul.bin",
+      "size": 640,
+      "expect": "identity_invalid",
+      "sha256": "7650e3eb3050d0e7026a52bf8ae154c577ade646960123095982eaa8564b2b11",
+      "image_version": "3.1.0",
+      "note": "镜像内身份块 profile 非法 NUL 填充（CRC 已重算）"
+    }
+  ]
+}

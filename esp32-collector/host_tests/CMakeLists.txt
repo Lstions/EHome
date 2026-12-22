@@ -5,6 +5,22 @@ enable_testing()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# ---- generated 72-byte firmware identity block for host tests (same generator as firmware) ----
+find_program(EHOME_PYTHON3 NAMES python3 python REQUIRED)
+set(_ehome_fwid_gen_c "${CMAKE_CURRENT_BINARY_DIR}/generated/fw_identity_block_test.c")
+add_custom_command(
+    OUTPUT "${_ehome_fwid_gen_c}"
+    COMMAND "${EHOME_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_fw_identity.py"
+        --profile s3p-n16 --version 3.1.0 --chip-id 9 --flash-mb 16 --psram 1
+        --ota-slot-bytes 6815744
+        --catalog "${CMAKE_CURRENT_SOURCE_DIR}/../../backend/internal/deviceprofile/profiles.json"
+        --out-c "${_ehome_fwid_gen_c}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_fw_identity.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tools/profile_catalog.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../backend/internal/deviceprofile/profiles.json"
+    COMMENT "Generating host-test firmware identity block (s3p-n16/3.1.0)"
+    VERBATIM)
+
 add_executable(protocol_log_tests
     protocol_log_tests.c
     ../components/frame/frame_codec.c
@@ -647,10 +663,12 @@ add_test(NAME log_stream_lifecycle_tests COMMAND log_stream_lifecycle_tests)
 
 add_executable(hello_handshake_tests
     hello_handshake_tests.c
+    hello_stubs/hello_identity_stubs.c
     ../main/hello_handshake.c
     ../main/hello_handshake_runtime.c
     ../main/hello_handshake_state.c
     ../components/msg_handler/handler_hello.c
+    ../components/msg_handler/hello_builder.c
     ../components/frame/frame_codec.c
 )
 target_include_directories(hello_handshake_tests PRIVATE
@@ -658,6 +676,8 @@ target_include_directories(hello_handshake_tests PRIVATE
     ../main
     ../components/msg_handler
     ../components/frame
+    ../components/board_profile/include
+    ../components/fw_identity/include
 )
 target_compile_definitions(hello_handshake_tests PRIVATE HELLO_HANDSHAKE_HOST_TEST=1)
 target_compile_options(hello_handshake_tests PRIVATE -Wall -Wextra -Werror)
@@ -1499,6 +1519,8 @@ add_executable(firmware_tcp_e2e_client
     # 的捕获实现来接住产出的字节 —— 与 hello_handshake_tests 同一手法。
     # ⚠ 未改任何生产文件（没有给 handler_hello.c 加"只编码不发布"的新入口）。
     ../components/msg_handler/handler_hello.c
+    ../components/msg_handler/hello_builder.c
+    hello_stubs/hello_identity_stubs.c
     # task-25：真实 device_op 回程 —— 编入**真实的** msg_handler.c（含真实分发
     # switch 与真实 msg_handler_publish_checked）+ 真实 handler_device_op.c +
     # 真实 device_op.c。这样 0x22 → 分发 → 执行 → 钩子 → 发布 → 广播 全程是真代码。
@@ -1511,6 +1533,8 @@ add_executable(firmware_tcp_e2e_client
     ../components/transport/transport.c
 )
 target_include_directories(firmware_tcp_e2e_client PRIVATE
+    ../components/board_profile/include
+    ../components/fw_identity/include
     # ⚠ ../components/msg_handler 必须在 hello_stubs **之前**：
     #   hello_stubs/msg_handler.h 是个只声明 Hello 相关函数的桩，它会**遮蔽**
     #   真实头里的 msg_handler_process / msg_handler_set_device_op_hooks 等
@@ -1822,11 +1846,15 @@ add_test(NAME ota_cmd_mailbox_tests COMMAND ota_cmd_mailbox_tests)
 add_executable(ota_local_tests
     ota_local_tests.c
     ../components/ota/ota_local.c
+    ../components/fw_identity/fw_identity.c
+    "${_ehome_fwid_gen_c}"
     stubs/freertos_sem_stub.c
 )
 target_include_directories(ota_local_tests PRIVATE
     stubs
     ../components/ota
+    ../components/fw_identity/include
+    ../components/board_profile/include
 )
 target_compile_definitions(ota_local_tests PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(ota_local_tests PRIVATE -Wall -Wextra -Werror)
@@ -1838,14 +1866,71 @@ add_test(NAME ota_local_tests COMMAND ota_local_tests)
 add_executable(ble_ota_tests
     ble_ota_tests.c
     ../components/ble_ota/ble_ota.c
+    ../components/fw_identity/fw_identity.c
+    "${_ehome_fwid_gen_c}"
     stubs/freertos_sem_stub.c
 )
 target_include_directories(ble_ota_tests PRIVATE
     stubs
     ../components/ble_ota
     ../components/ota
+    ../components/fw_identity/include
 )
 target_compile_definitions(ble_ota_tests PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(ble_ota_tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(ble_ota_tests PRIVATE pthread)
 add_test(NAME ble_ota_tests COMMAND ble_ota_tests)
+
+# ---- fw_identity：EHOMEID1 身份块解析/扫描/统一流式校验（黄金向量驱动）----
+add_executable(fw_identity_tests
+    fw_identity_tests.c
+    ../components/fw_identity/fw_identity.c
+    "${_ehome_fwid_gen_c}"
+)
+target_include_directories(fw_identity_tests PRIVATE
+    stubs
+    ../components/fw_identity/include
+)
+target_compile_definitions(fw_identity_tests PRIVATE
+    EHOME_FW_IDENTITY_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../protocol/firmware-identity/vectors")
+target_compile_options(fw_identity_tests PRIVATE -Wall -Wextra -Werror -Wframe-larger-than=1024)
+add_test(NAME fw_identity_tests COMMAND fw_identity_tests)
+
+# ---- Hello 字段 1–13 共用编码（最长字段组合/失败不发半帧/identity collect）----
+add_executable(hello_builder_tests
+    hello_builder_tests.c
+    hello_stubs/hello_identity_stubs.c
+    ../components/msg_handler/hello_builder.c
+    ../components/frame/frame_codec.c
+)
+target_include_directories(hello_builder_tests PRIVATE
+    hello_stubs
+    ../components/msg_handler
+    ../components/frame
+    ../components/board_profile/include
+    ../components/fw_identity/include
+)
+target_compile_options(hello_builder_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME hello_builder_tests COMMAND hello_builder_tests)
+
+# ---- board_profile：编译期档位 + 运行时 Flash/PSRAM 探测 ----
+add_executable(board_profile_tests
+    board_profile_tests.c
+    ../components/board_profile/board_profile.c
+    ../components/fw_identity/fw_identity.c
+    "${_ehome_fwid_gen_c}"
+)
+target_include_directories(board_profile_tests PRIVATE
+    stubs
+    ../components/board_profile/include
+    ../components/fw_identity/include
+)
+target_compile_definitions(board_profile_tests PRIVATE
+    EHOME_HW_PROFILE="s3p-n16"
+    EHOME_BOARD_CHIP_ID=9
+    EHOME_BOARD_FLASH_MB=16
+    EHOME_BOARD_PSRAM=1
+    EHOME_BOARD_OTA_SLOT_BYTES=6815744
+    CONFIG_SPIRAM=1)
+target_compile_options(board_profile_tests PRIVATE -Wall -Wextra -Werror -Wframe-larger-than=1024)
+add_test(NAME board_profile_tests COMMAND board_profile_tests)

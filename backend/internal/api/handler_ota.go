@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"ehome/backend/internal/dbschema"
+	"ehome/backend/internal/deviceprofile"
 	"ehome/backend/internal/firmwareid"
 	"ehome/backend/internal/firmwarepkg"
 	"ehome/backend/internal/firmwareticket"
@@ -61,8 +62,22 @@ var allowedFirmwareContentTypes = map[string]bool{
 	"":                             true,
 }
 
+// FirmwareUploadPolicy 是上传身份的兼容窗口策略。
+//
+// 默认（零值）= P1 强制：缺少 EHOMEID1 身份块返回 FW_IDENTITY_MISSING。
+// P0 过渡窗口（构建侧尚未产身份块前）可置 AllowMissingIdentityBlock=true：
+// 仅放行“缺块”，包内一旦存在身份块仍按 18 步完整校验（坏块/冲突/目录外照拒）。
+type FirmwareUploadPolicy struct {
+	AllowMissingIdentityBlock bool
+}
+
 // registerOTARoutes sets up OTA task + firmware routes
-func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, nodeMgr *nodemgr.Manager) {
+func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, nodeMgr *nodemgr.Manager, policies ...FirmwareUploadPolicy) {
+	uploadPolicy := FirmwareUploadPolicy{}
+	if len(policies) > 0 {
+		uploadPolicy = policies[0]
+	}
+	registerDeviceProfileRoutes(v1)
 	// ── New OTA status / rollback endpoints ──
 
 	// GET /api/v1/ota/status/:nodeId — query node OTA status
@@ -227,7 +242,7 @@ func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, no
 		file, err := c.FormFile("file")
 		if err != nil {
 			if isBodyTooLarge(err) {
-				rejectFirmwareUpload(c, http.StatusRequestEntityTooLarge, "FW_TOO_LARGE", "firmware package exceeds the maximum upload size")
+				rejectFirmwareUpload(c, http.StatusRequestEntityTooLarge, firmwarepkg.CodePkgTooLarge, "firmware package exceeds the maximum upload size (8 MiB)")
 				return
 			}
 			Error(c, http.StatusBadRequest, "file required")
@@ -297,35 +312,89 @@ func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, no
 			return
 		}
 
-		// 6) 镜像自证身份（chip / flash / version / elf_sha256 全部取自 artifact）。
+		// 6/7-10) 镜像自证身份（chip / flash / version / elf_sha256 全部取自 artifact）。
 		ident, err := readFirmwareIdentity(artifactPath, artifactSize)
 		if err != nil {
 			rejectFirmwareUpload(c, firmwareErrorStatus(firmwareid.Code(err)), firmwareid.Code(err), err.Error())
 			return
 		}
 
-		// 7) INV-3：清单的 profile 必须能由镜像的 (chip, flash) + 清单的 psram 还原。
+		// 11-12) 身份块扫描：缺块在 P1 拒绝（P0 策略放行并告警）；块存在但非法必拒。
+		block, blockPresent, scanErr := scanUploadIdentityBlock(artifactPath)
+		if scanErr != nil {
+			if firmwareid.Code(scanErr) == firmwareid.CodeIdentityMissing && uploadPolicy.AllowMissingIdentityBlock {
+				logger.Warnf("[firmware] upload has no %s identity block; allowed in P0 transitional mode (package=%q)",
+					firmwareid.IdentityMagic, manifest.Artifact.Name)
+			} else {
+				code := firmwareid.Code(scanErr)
+				if code == "" {
+					code = firmwareid.CodeIdentityInvalid
+				}
+				rejectFirmwareUpload(c, firmwareErrorStatus(code), code, scanErr.Error())
+				return
+			}
+		}
+
+		// 13) 身份块与镜像头（chip_id / flash / version）交叉核对。
+		if blockPresent {
+			if block.ChipID != ident.ChipID || block.FlashMB != ident.FlashMB || block.Version != ident.Version {
+				rejectFirmwareUpload(c, http.StatusBadRequest, firmwareid.CodeIdentityConflict,
+					fmt.Sprintf("identity block (chip_id=0x%04X flash_mb=%d version=%q) does not match image header (chip_id=0x%04X flash_mb=%d version=%q)",
+						block.ChipID, block.FlashMB, block.Version, ident.ChipID, ident.FlashMB, ident.Version))
+				return
+			}
+		}
+
+		// 14) 清单 profile/psram 与身份块/镜像事实一致（缺块 P0 时要求可由镜像事实还原）。
 		psram := manifest.Identity.PSRAMEnabled()
-		if want := firmwareid.BuildProfile(ident.Chip, ident.FlashMB, psram); want != manifest.Identity.Profile {
-			rejectFirmwareUpload(c, http.StatusBadRequest, firmwarepkg.CodePkgConflict,
-				fmt.Sprintf("package profile %q does not match image chip=%s flash_mb=%d psram=%v (want %q)",
-					manifest.Identity.Profile, ident.Chip, ident.FlashMB, psram, want))
+		if blockPresent {
+			if manifest.Identity.Profile != block.Profile || psram != block.PSRAM {
+				rejectFirmwareUpload(c, http.StatusBadRequest, firmwarepkg.CodePkgConflict,
+					fmt.Sprintf("package identity (profile=%q psram=%v) does not match image identity block (profile=%q psram=%v)",
+						manifest.Identity.Profile, psram, block.Profile, block.PSRAM))
+				return
+			}
+		} else {
+			if want := deviceprofile.DeriveProfileID(ident.Chip, ident.FlashMB, psram); want != manifest.Identity.Profile {
+				rejectFirmwareUpload(c, http.StatusBadRequest, firmwarepkg.CodePkgConflict,
+					fmt.Sprintf("package profile %q cannot be reconstructed from image facts (chip=%s flash_mb=%d psram=%v want %q)",
+						manifest.Identity.Profile, ident.Chip, ident.FlashMB, psram, want))
+				return
+			}
+		}
+
+		// 15) 档位必须在目录中，且目录事实与镜像/身份块/清单一致。
+		profileID := manifest.Identity.Profile
+		if blockPresent {
+			profileID = block.Profile
+		}
+		profile, profileOK := deviceprofile.Lookup(profileID)
+		if !profileOK {
+			rejectFirmwareUpload(c, http.StatusBadRequest, firmwareid.CodeProfileUnsupported,
+				fmt.Sprintf("profile %q is not in the device profile catalog", profileID))
+			return
+		}
+		if profile.Chip != ident.Chip || profile.ChipID != ident.ChipID || profile.FlashMB != ident.FlashMB || profile.PSRAM != psram ||
+			(blockPresent && (profile.ChipID != block.ChipID || profile.FlashMB != block.FlashMB || profile.PSRAM != block.PSRAM)) {
+			rejectFirmwareUpload(c, http.StatusBadRequest, firmwareid.CodeProfileUnsupported,
+				fmt.Sprintf("profile %q catalog facts (chip=%s flash_mb=%d psram=%v) are inconsistent with image/manifest",
+					profile.ID, profile.Chip, profile.FlashMB, profile.PSRAM))
 			return
 		}
 
-		// 8) 超过该容量槽上限：镜像自报 spi_size 决定槽位，不信任表单/文件名。
-		if capacity, known := firmwareid.SlotCapacity(ident.FlashMB); known && uint64(artifactSize) > capacity {
-			rejectFirmwareUpload(c, http.StatusRequestEntityTooLarge, "FW_TOO_LARGE",
-				fmt.Sprintf("firmware artifact is %d bytes, larger than the %dMB slot capacity %d", artifactSize, ident.FlashMB, capacity))
+		// 16) 超过该档位槽上限：槽容量由目录决定，不信任表单/文件名。
+		if uint64(artifactSize) > profile.OtaSlotBytes {
+			rejectFirmwareUpload(c, http.StatusRequestEntityTooLarge, firmwareid.CodeTooLarge,
+				fmt.Sprintf("firmware artifact is %d bytes, larger than the %s slot capacity %d", artifactSize, profile.ID, profile.OtaSlotBytes))
 			return
 		}
 
-		// 9) 同 elf_sha256 一律 409：空库 + 无补齐分支之后不再有「就地补齐」路径
+		// 17) 同 elf_sha256 一律 409：空库 + 无补齐分支之后不再有「就地补齐」路径
 		//    （§5.2 步骤 9 / §9.2）。软删行不参与（GORM 软删自动排除）。
 		var existing models.Firmware
 		lookupErr := db.Where("elf_sha256 = ?", ident.ElfSHA256).First(&existing).Error
 		if lookupErr == nil {
-			rejectFirmwareUpload(c, http.StatusConflict, "FW_DUPLICATE",
+			rejectFirmwareUpload(c, http.StatusConflict, firmwareid.CodeDuplicate,
 				fmt.Sprintf("firmware with elf_sha256 %s already exists", ident.ElfSHA256))
 			return
 		}
@@ -334,16 +403,36 @@ func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, no
 			return
 		}
 
+		// 18) 同 (profile, version) 已存在（verified、未删除；已撤回仍占用版本号）。
+		var existingVersion models.Firmware
+		versionErr := db.Where("profile = ? AND version = ? AND identity_state = ?",
+			profile.ID, ident.Version, dbschema.IdentityVerified).First(&existingVersion).Error
+		if versionErr == nil {
+			rejectFirmwareUpload(c, http.StatusConflict, firmwareid.CodeVersionDuplicate,
+				fmt.Sprintf("firmware %s version %s already exists (id=%d)", profile.ID, ident.Version, existingVersion.ID))
+			return
+		}
+		if !errors.Is(versionErr, gorm.ErrRecordNotFound) {
+			Error(c, http.StatusInternalServerError, versionErr.Error())
+			return
+		}
+
 		// 10) 唯一命名（elf 前缀）后落盘：同名重传不会覆盖旧二进制。
 		//     Filename 存清单声明的 artifact.name、StoragePath 恒非空 —— 否则
 		//     firmwareBinaryDiskPath 会去 firmwares/<artifact>.ehfw 找文件、删固件时留孤儿（A-7）。
 		storageName := firmwareStorageName(ident.ElfSHA256, manifest.Artifact.Name)
 		dst := filepath.Join(firmwareDir, storageName)
-		if err := os.Rename(artifactPath, dst); err != nil {
+		if err := placeFirmwareArtifact(artifactPath, dst); err != nil {
+			if errors.Is(err, errFirmwareArtifactExists) {
+				code := classifyFirmwarePlacementConflict(db, ident.ElfSHA256, profile.ID, ident.Version)
+				rejectFirmwareUpload(c, http.StatusConflict, code,
+					fmt.Sprintf("firmware artifact %q already exists (concurrent upload)", storageName))
+				return
+			}
 			Error(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		artifactRenamed = true // 临时文件已不存在，defer 不再删
+		artifactRenamed = true // 临时文件已移走，defer 不再删
 
 		// 11) 入库。行写失败时把已落盘文件删掉，避免「磁盘有、库里没有」的孤儿。
 		fw := models.Firmware{
@@ -358,8 +447,9 @@ func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, no
 			Chip:          ident.Chip,
 			FlashMB:       ident.FlashMB,
 			Psram:         firmwarePSRAMValue(psram),
-			ModelKey:      ident.ModelKey(),
-			BuildProfile:  manifest.Identity.Profile,
+			Profile:       profile.ID,
+			ModelKey:      firmwareid.ModelKey(profile.Chip, profile.FlashMB),
+			BuildProfile:  profile.ID,
 			ElfSHA256:     ident.ElfSHA256,
 			BuiltAtRaw:    ident.BuiltAtRaw,
 			IDFVer:        ident.IDFVersion,
@@ -371,11 +461,15 @@ func registerOTARoutes(v1 *gin.RouterGroup, db *gorm.DB, otaMgr *ota.Manager, no
 		}
 		if err := db.Create(&fw).Error; err != nil {
 			removeFirmwareBinaryOnFailure(dst)
+			if code, conflict := classifyFirmwareCreateConflict(db, err, ident.ElfSHA256, profile.ID, ident.Version); conflict {
+				rejectFirmwareUpload(c, http.StatusConflict, code, fmt.Sprintf("firmware conflict (%s): %v", code, err))
+				return
+			}
 			Error(c, http.StatusInternalServerError, err.Error())
 			return
 		}
 		logger.Infof("[firmware] uploaded id=%d package=%q artifact=%q chip=%s flash_mb=%d psram=%s version=%s elf=%s… profile=%s",
-			fw.ID, fw.PackageName, fw.Filename, fw.Chip, fw.FlashMB, fw.Psram, fw.Version, shortSHA(ident.ElfSHA256), fw.BuildProfile)
+			fw.ID, fw.PackageName, fw.Filename, fw.Chip, fw.FlashMB, fw.Psram, fw.Version, shortSHA(ident.ElfSHA256), fw.Profile)
 		SuccessWithCode(c, http.StatusCreated, &fw)
 	})
 
@@ -629,8 +723,10 @@ func removeFirmwareTemp(path string) {
 // 空串是「原始 I/O 失败、拿不到机器码」：那是服务端问题，不是 400。
 func firmwareErrorStatus(code string) int {
 	switch code {
-	case firmwarepkg.CodePkgTooLarge:
+	case firmwarepkg.CodePkgTooLarge, firmwareid.CodeTooLarge:
 		return http.StatusRequestEntityTooLarge
+	case firmwareid.CodeDuplicate, firmwareid.CodeVersionDuplicate:
+		return http.StatusConflict
 	case "":
 		return http.StatusInternalServerError
 	default:

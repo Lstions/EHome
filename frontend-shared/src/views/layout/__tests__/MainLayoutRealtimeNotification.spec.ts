@@ -37,6 +37,7 @@ vi.mock('@/stores/node', () => ({
   useNodeStore: () => ({ fetchNodes: vi.fn(() => Promise.resolve()) }),
 }))
 
+vi.mock('@/stores/deviceProfile', () => ({ useDeviceProfileStore: () => ({ ensureLoaded: vi.fn(() => Promise.resolve()) }) }))
 vi.mock('@/stores/edgeDevice', () => ({
   useEdgeDeviceStore: () => ({ fetchList: vi.fn(() => Promise.resolve()) }),
 }))

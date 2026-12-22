@@ -32,10 +32,20 @@ func openGateCheckTestDB(t *testing.T) *gorm.DB {
 
 func createGateCheckNode(t *testing.T, db *gorm.DB, nodeID, platform string, flashMB uint16, psram, version string) *models.Node {
 	t.Helper()
+	profile := ""
+	if flashMB != 0 && psram != "" {
+		profile = firmwareid.BuildProfile(platform, flashMB, psram == firmwareid.PSRAMYes)
+	}
+	source := firmwareid.HwSourceUnknown
+	if profile != "" {
+		source = firmwareid.HwSourceReported
+	}
 	node := &models.Node{
 		NodeID:          nodeID,
 		Name:            nodeID,
 		Platform:        platform,
+		HwProfile:       profile,
+		HwSource:        source,
 		HwFlashMB:       flashMB,
 		HwPsram:         psram,
 		FirmwareVersion: version,
@@ -57,6 +67,7 @@ func createGateCheckFirmware(t *testing.T, db *gorm.DB, version, chip string, fl
 		Chip:          chip,
 		FlashMB:       flashMB,
 		Psram:         psram,
+		Profile:       firmwareid.BuildProfile(chip, flashMB, psram == firmwareid.PSRAMYes),
 		ModelKey:      firmwareid.ModelKey(chip, flashMB),
 		ElfSHA256:     elf,
 		IdentityState: firmwareid.IdentityVerified,

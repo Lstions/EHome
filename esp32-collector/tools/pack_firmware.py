@@ -47,6 +47,7 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fwimage  # noqa: E402  (同目录共享库；脚本方式运行时 sys.path[0] 本来就是这里)
+import profile_catalog  # noqa: E402  (档位目录唯一来源)
 
 # ---- 包格式常量（§4.1 / §4.3；服务端 firmwarepkg 有同名常量，改动两侧同步）----
 FORMAT_NAME = "ehome-firmware"
@@ -188,6 +189,71 @@ def _unlink_quiet(path):
         pass
 
 
+def _catalog_verify():
+    """档位目录必须自洽（含分区表 ota_0/ota_1 与 ota_slot_bytes 一致）。"""
+    errors = profile_catalog.verify_catalog()
+    if errors:
+        raise PackError("FW_PROFILE_UNSUPPORTED: device profile catalog invalid: %s"
+                        % "; ".join(errors))
+
+
+def _catalog_profile(profile):
+    try:
+        item = profile_catalog.lookup(profile)
+    except profile_catalog.CatalogError as exc:
+        raise PackError("FW_PROFILE_UNSUPPORTED: %s" % exc)
+    if item is None:
+        raise PackError("FW_PROFILE_UNSUPPORTED: profile %r is not in device profile "
+                        "catalog" % profile)
+    return item
+
+
+def _check_catalog_image_facts(item, image, psram):
+    problems = []
+    if item["chip"] != image["chip"]:
+        problems.append("chip %s != image chip %s" % (item["chip"], image["chip"]))
+    if item["flash_mb"] != image["flash_mb"]:
+        problems.append("flash_mb %d != image flash_mb %d"
+                        % (item["flash_mb"], image["flash_mb"]))
+    if bool(item["psram"]) != bool(psram):
+        problems.append("psram %s != image+sdkconfig psram %s"
+                        % (item["psram"], psram))
+    if problems:
+        raise PackError("FW_PROFILE_UNSUPPORTED: catalog profile %r disagrees with image: %s"
+                        % (item["id"], "; ".join(problems)))
+
+
+def _check_identity_block(artifact_bytes, image, profile, psram):
+    """强制镜像内嵌恰好一个合法 EHOMEID1 块，并与镜像头/清单/目录交叉核对。"""
+    status, identity, offset = fwimage.scan_identity(artifact_bytes)
+    if status == "no_identity":
+        raise PackError("FW_IDENTITY_MISSING: image has no EHOMEID1 identity block "
+                        "(rebuild with build_firmware.sh; bare idf.py build makes "
+                        "an unknown placeholder)")
+    if status == "identity_invalid":
+        raise PackError("FW_IDENTITY_INVALID: image identity block is corrupt, truncated "
+                        "or duplicated")
+    try:
+        fwimage.cross_check_identity_image(image, identity)
+    except fwimage.ImageError as exc:
+        raise PackError(str(exc))
+    if identity["profile"] != profile:
+        raise PackError("FW_PKG_CONFLICT: identity block profile %r != profile %r"
+                        % (identity["profile"], profile))
+    if bool(identity["psram"]) != bool(psram):
+        raise PackError("FW_PKG_CONFLICT: identity block psram=%s != manifest psram=%s"
+                        % (identity["psram"], psram))
+    item = _catalog_profile(profile)
+    if (identity["chip_id"] != item["chip_id"] or
+            identity["flash_mb"] != item["flash_mb"] or
+            bool(identity["psram"]) != bool(item["psram"])):
+        raise PackError("FW_PROFILE_UNSUPPORTED: identity block (chip=0x%04x flash=%d "
+                        "psram=%s) disagrees with catalog profile %r"
+                        % (identity["chip_id"], identity["flash_mb"],
+                           identity["psram"], profile))
+    return identity, offset
+
+
 def pack_firmware(bin_path, sdkconfig_path, profile, version, psram_override, out_path):
     """打包 + 自检。返回 (manifest, verify_summary)。任一校验失败都不留包。"""
     profile = (profile or "").strip().lower()
@@ -198,6 +264,8 @@ def pack_firmware(bin_path, sdkconfig_path, profile, version, psram_override, ou
     if not ENTRY_NAME_RE.match(profile):
         raise PackError("--profile %r is not a valid build profile name (e.g. c6-n8)" % profile)
 
+    _catalog_verify()
+    catalog_item = _catalog_profile(profile)
     image = fwimage.read_image_identity(bin_path)
     if image["version"] != version:
         raise PackError("stale .bin: image version %r != --version %r "
@@ -212,6 +280,7 @@ def pack_firmware(bin_path, sdkconfig_path, profile, version, psram_override, ou
                         "(chip=%s flash_mb=%d psram=%s)"
                         % (profile, implied, image["chip"], image["flash_mb"],
                            "yes" if psram else "no"))
+    _check_catalog_image_facts(catalog_item, image, psram)
 
     with open(bin_path, "rb") as fp:
         artifact_bytes = fp.read()
@@ -219,6 +288,7 @@ def pack_firmware(bin_path, sdkconfig_path, profile, version, psram_override, ou
         raise PackError("FW_TRUNCATED: read %d bytes of %r, stat said %d"
                         % (len(artifact_bytes), bin_path, image["size_bytes"]))
     image["sha256"] = fwimage.sha256_bytes(artifact_bytes)
+    _check_identity_block(artifact_bytes, image, implied, psram)
 
     build_info = collect_build_info(bin_path, sdkconfig_path, image)
     manifest = build_manifest(image, psram, implied, build_info)
@@ -396,6 +466,11 @@ def verify_package(pkg_path):
                         "imply %r (image chip=%s flash_mb=%d psram=%s)"
                         % (manifest["identity"]["profile"], implied, image["chip"],
                            image["flash_mb"], "yes" if manifest["identity"]["psram"] else "no"))
+    _catalog_verify()
+    catalog_item = _catalog_profile(manifest["identity"]["profile"])
+    _check_catalog_image_facts(catalog_item, image, manifest["identity"]["psram"])
+    identity, identity_offset = _check_identity_block(
+        artifact_bytes, image, manifest["identity"]["profile"], manifest["identity"]["psram"])
     return {
         "path": pkg_path,
         "entries": sorted(seen),
@@ -410,6 +485,72 @@ def verify_package(pkg_path):
         "profile": manifest["identity"]["profile"],
         "psram": manifest["identity"]["psram"],
         "package_sha256": fwimage.sha256_file(pkg_path),
+        "identity_offset": identity_offset,
+        "identity_profile": identity["profile"],
+    }
+
+
+def gate_bin(bin_path, sdkconfig_path, profile, version):
+    """构建末尾门禁：最终 .bin 身份块与 profile/sdkconfig/镜像头一致（§3.2 第 4 条）。"""
+    profile = (profile or "").strip().lower()
+    version = (version or "").strip()
+    if not VERSION_RE.match(version) or len(version) > 31:
+        raise PackError("version %r is not X.Y.Z or exceeds 31 chars" % version)
+    if not ENTRY_NAME_RE.match(profile):
+        raise PackError("--profile %r is not a valid build profile name" % profile)
+    _catalog_verify()
+    item = _catalog_profile(profile)
+    image = fwimage.read_image_identity(bin_path)
+    if image["version"] != version:
+        raise PackError("stale .bin: image version %r != --version %r"
+                        % (image["version"], version))
+    cfg = fwimage.read_sdkconfig(sdkconfig_path)
+    fwimage.cross_check_image_vs_config(image, cfg)
+    psram = fwimage.resolve_psram(cfg, None, image["chip"])
+    _check_catalog_image_facts(item, image, psram)
+    implied = fwimage.build_profile(image["chip"], image["flash_mb"], psram)
+    if implied != profile:
+        raise PackError("FW_PROFILE_UNSUPPORTED: --profile %r != profile implied by "
+                        "sdkconfig+image %r" % (profile, implied))
+    with open(bin_path, "rb") as fp:
+        artifact_bytes = fp.read()
+    if len(artifact_bytes) != image["size_bytes"]:
+        raise PackError("FW_TRUNCATED: read %d bytes of %r, stat said %d"
+                        % (len(artifact_bytes), bin_path, image["size_bytes"]))
+    status, identity, offset = fwimage.scan_identity(artifact_bytes)
+    if status == "no_identity":
+        raise PackError("FW_IDENTITY_MISSING: final .bin has no EHOMEID1 identity block")
+    if status == "identity_invalid":
+        raise PackError("FW_IDENTITY_INVALID: final .bin identity block is corrupt, "
+                        "truncated or duplicated")
+    try:
+        fwimage.cross_check_identity_image(image, identity)
+    except fwimage.ImageError as exc:
+        raise PackError(str(exc))
+    if identity["profile"] != profile:
+        raise PackError("FW_PROFILE_UNSUPPORTED: identity block profile %r != --profile %r"
+                        % (identity["profile"], profile))
+    if (identity["chip_id"] != item["chip_id"] or
+            identity["flash_mb"] != item["flash_mb"] or
+            bool(identity["psram"]) != bool(item["psram"])):
+        raise PackError("FW_PROFILE_UNSUPPORTED: identity block (chip=0x%04x flash=%d "
+                        "psram=%s) disagrees with catalog profile %r"
+                        % (identity["chip_id"], identity["flash_mb"],
+                           identity["psram"], profile))
+    if identity["version"] != version or identity["version"] != image["version"]:
+        raise PackError("FW_IDENTITY_CONFLICT: identity version %r != image/--version %r"
+                        % (identity["version"], version))
+    return {
+        "path": os.path.abspath(bin_path),
+        "profile": profile,
+        "version": version,
+        "chip": image["chip"],
+        "chip_id": identity["chip_id"],
+        "flash_mb": identity["flash_mb"],
+        "psram": identity["psram"],
+        "identity_offset": offset,
+        "size": len(artifact_bytes),
+        "sha256": fwimage.sha256_bytes(artifact_bytes),
     }
 
 
@@ -438,11 +579,34 @@ def main(argv):
                         help="override the PSRAM bit; must agree with sdkconfig/profile")
     parser.add_argument("--verify", default="", metavar="PKG",
                         help="offline-verify an existing .ehfw (same rules as the server)")
+    parser.add_argument("--gate-bin", default="", metavar="BIN",
+                        help="build-time gate: verify the final .bin identity block against "
+                             "profile/sdkconfig/image header")
     args = parser.parse_args(argv)
 
     try:
+        if args.gate_bin:
+            extra = [name for name in ("verify", "bin", "out", "psram")
+                     if getattr(args, name)]
+            if extra:
+                raise PackError("FW_PKG_INVALID: --gate-bin is exclusive with %s"
+                                % ", ".join("--" + name for name in extra))
+            missing = [name for name in ("sdkconfig", "profile", "version")
+                       if not getattr(args, name).strip()]
+            if missing:
+                raise PackError("missing required argument(s) for --gate-bin: %s"
+                                % ", ".join("--" + name for name in missing))
+            summary = gate_bin(args.gate_bin, args.sdkconfig, args.profile, args.version)
+            print("OK gate %s: profile=%s version=%s chip=%s flash=%dMB psram=%s "
+                  "identity_offset=%d size=%d sha256=%s"
+                  % (os.path.relpath(summary["path"]), summary["profile"],
+                     summary["version"], summary["chip"], summary["flash_mb"],
+                     "yes" if summary["psram"] else "no", summary["identity_offset"],
+                     summary["size"], summary["sha256"]))
+            return 0
         if args.verify:
-            extra = [name for name in ("bin", "sdkconfig", "profile", "version", "out", "psram")
+            extra = [name for name in ("bin", "sdkconfig", "profile", "version", "out", "psram",
+                                       "gate_bin")
                      if getattr(args, name)]
             if extra:
                 raise PackError("FW_PKG_INVALID: --verify is exclusive, but got %s"

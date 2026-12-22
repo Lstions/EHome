@@ -4,7 +4,13 @@ import { ElMessage } from 'element-plus'
 import feedback from '@/utils/feedback'
 import { nodeDisplayName } from '@/utils/nodeDisplay'
 import { useNodeStore } from '@/stores/node'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
 import { nodeApi, type NodeListParams } from '@/api/node'
+import {
+  NODE_PROFILE_UNKNOWN_FILTER,
+  NODE_PROFILE_UNKNOWN_FILTER_LABEL,
+  profileOptionLabel,
+} from '@/utils/deviceIdentity'
 import { useWebSocketStore, type WebSocketMessage } from '@/stores/websocket'
 import { WS_EVENT } from '@/events/events'
 
@@ -26,6 +32,7 @@ export function useNodeList() {
   const router = useRouter()
   const route = useRoute()
   const nodeStore = useNodeStore()
+  const deviceProfileStore = useDeviceProfileStore()
   const wsStore = useWebSocketStore()
 
   // 状态
@@ -35,7 +42,8 @@ export function useNodeList() {
   const viewMode = ref<'grid' | 'list'>('grid')
   const searchKeyword = ref('')
   const statusFilter = ref('')
-  const modelFilter = ref('')
+  // 硬件档位筛选：目录六档 + 合成「待识别（unknown）」；旧 model 参数不再由本页发送
+  const profileFilter = ref('')
 
   const routeSearch = typeof route.query.search === 'string' ? route.query.search : ''
   const routeStatus = typeof route.query.status === 'string' ? route.query.status : ''
@@ -80,7 +88,7 @@ export function useNodeList() {
     const params: NodeListParams = { page: currentPage.value, page_size: pageSize.value }
     if (debouncedSearch.value.trim()) params.search = debouncedSearch.value.trim()
     if (statusFilter.value) params.status = statusFilter.value
-    if (modelFilter.value) params.model = modelFilter.value
+    if (profileFilter.value) params.profile = profileFilter.value
     return params
   }
   // 首屏缓存读取必须在 nodes 声明之后 —— 它现在要拿 getListParams() 的结果。
@@ -90,7 +98,7 @@ export function useNodeList() {
   const refreshing = ref(false)
   nodes.value = initialCache?.items || []
 
-  const hasActiveFilters = computed(() => Boolean(searchKeyword.value || statusFilter.value || modelFilter.value))
+  const hasActiveFilters = computed(() => Boolean(searchKeyword.value || statusFilter.value || profileFilter.value))
 
   // 统计数据
   const stats = reactive({
@@ -100,11 +108,26 @@ export function useNodeList() {
     warning: 0,
   })
 
-  // 型号选项
-  const modelOptions = computed(() => {
-    const models = new Set(nodes.value.map(c => c.model).filter(Boolean))
-    return Array.from(models)
+  // 硬件档位选项：来自档位目录（禁止本地写死），并合成「待识别（unknown）」。
+  // 目录加载失败时 catalogReady=false（下拉禁用 + 重试），不会退化成空下拉。
+  const profileOptions = computed(() => {
+    const options = deviceProfileStore.profiles.map(profile => ({
+      value: profile.id,
+      label: profileOptionLabel(profile),
+    }))
+    options.push({ value: NODE_PROFILE_UNKNOWN_FILTER, label: NODE_PROFILE_UNKNOWN_FILTER_LABEL })
+    return options
   })
+  const profileCatalogReady = computed(() => deviceProfileStore.catalogReady)
+  const profileCatalogLoading = computed(() => deviceProfileStore.loading)
+  const profileCatalogError = computed(() => deviceProfileStore.error)
+  const selectedProfileLabel = computed(() => {
+    if (!profileFilter.value) return ''
+    return profileOptions.value.find(option => option.value === profileFilter.value)?.label || profileFilter.value
+  })
+  const retryProfileCatalog = () => {
+    void deviceProfileStore.retry()
+  }
 
   // 表格/卡片直接渲染接口返回的当前页, **不再做本地切片/过滤** (真分页)。
   // 改前这里对 nodes.value (当时是全量数组) 做本地 filter, 于是"筛选"只在当前页
@@ -192,7 +215,7 @@ export function useNodeList() {
   const clearFilters = () => {
     searchKeyword.value = ''
     statusFilter.value = ''
-    modelFilter.value = ''
+    profileFilter.value = ''
   }
 
   const handleStatClick = (status: string) => {
@@ -208,7 +231,7 @@ export function useNodeList() {
   // filterReady 门控挂载期初值: 路由 query 初始化的 search/status 已经在
   // getListParams() 首次取数时带上, 不需要再触发一次请求。
   let filterReady = false
-  watch([debouncedSearch, statusFilter, modelFilter], () => {
+  watch([debouncedSearch, statusFilter, profileFilter], () => {
     if (!filterReady) return
     currentPage.value = 1
     void fetchNodes()
@@ -267,7 +290,7 @@ export function useNodeList() {
   const otaNode = ref<any>({})
 
   const handleOTASuccess = () => {
-    ElMessage.success('OTA 升级已完成')
+    ElMessage.success('设备已重启并上报新版本')
     otaDialogVisible.value = false
     void fetchNodes(false, true)
   }
@@ -318,6 +341,7 @@ export function useNodeList() {
   let unsubscribe: (() => void) | null = null
 
   onMounted(() => {
+    void deviceProfileStore.ensureLoaded()
     fetchNodes().then(() => {
       // 首次加载后再武装筛选 watch, 避免挂载期初值触发一次多余请求。
       filterReady = true
@@ -357,8 +381,10 @@ export function useNodeList() {
   return {
     // 分页 / 视图 / 筛选
     currentPage, pageSize, total, viewMode,
-    searchKeyword, statusFilter, modelFilter,
-    hasActiveFilters, modelOptions, filteredNodes, stats,
+    searchKeyword, statusFilter, profileFilter,
+    profileOptions, profileCatalogReady, profileCatalogLoading, profileCatalogError,
+    selectedProfileLabel, retryProfileCatalog,
+    hasActiveFilters, filteredNodes, stats,
     loading, refreshing,
     // 取数与筛选
     fetchNodes, refreshData,

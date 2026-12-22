@@ -45,10 +45,14 @@ const (
 // 空库前提下它永远输出 0 行；单文件包之后也不再存在「补 sidecar 重传」这条出口，
 // 一份随时为空、且指不回任何可执行动作的清单只会让人以为还有待办。
 type FirmwareIdentityReport struct {
-	Backfilled             int `json:"backfilled"`
-	VersionOverridden      int `json:"version_overridden"`
-	Deduplicated           int `json:"deduplicated"`
-	NodeHardwareBackfilled int `json:"node_hardware_backfilled"`
+	Backfilled                int `json:"backfilled"`
+	VersionOverridden         int `json:"version_overridden"`
+	Deduplicated              int `json:"deduplicated"`
+	NodeHardwareBackfilled    int `json:"node_hardware_backfilled"`
+	FirmwareProfileBackfilled int `json:"firmware_profile_backfilled"`
+	FirmwareMarkedLegacy      int `json:"firmware_marked_legacy"`
+	VersionDeduplicated       int `json:"version_deduplicated"`
+	TaskSnapshotBackfilled    int `json:"task_snapshot_backfilled"`
 }
 
 // MigrateFirmwareIdentity 按方案 §5.6 的顺序跑完 0–6 步，全程单事务。
@@ -78,30 +82,49 @@ func MigrateFirmwareIdentity(db *gorm.DB, firmwareDir string) (FirmwareIdentityR
 		if err != nil {
 			return err
 		}
-		// 3) 按 elf_sha256 去重：保留最小 id，其余置空标 duplicate。
-		//    必须在 5) 建唯一索引之前（方案 §9.4）。
+		// 3) 固件档位回填（只处理 profile='' 的行；不完整 verified 标 legacy）。
+		profileReport, err := BackfillFirmwareProfiles(tx)
+		if err != nil {
+			return err
+		}
+		// 4) 按 elf_sha256 去重：保留最小 id，其余置空标 duplicate。
+		//    必须在建唯一索引之前（方案 §9.4）。
 		deduped, err := DedupeFirmwareIdentity(tx)
 		if err != nil {
 			return err
 		}
-		// 4) DROP stable / target_model（不可逆）。
+		// 5) 按 (profile, version) 去重：优先保留未撤回行，其次最小 id。
+		versionDeduped, err := DedupeFirmwareProfileVersion(tx)
+		if err != nil {
+			return err
+		}
+		// 6) DROP stable / target_model（不可逆）。
 		if err := DropLegacyFirmwareColumns(tx); err != nil {
 			return err
 		}
-		// 5) 建唯一部分索引 + 普通索引。
+		// 7) 建唯一部分索引 + 普通索引。
 		if err := EnsureFirmwareIdentityIndex(tx); err != nil {
 			return err
 		}
-		// 6) 回填 nodes 硬件（解析失败留空 = 未识别）。
+		// 8) 回填 nodes 硬件（只填空守卫；mismatch 等既有来源不改写）。
 		nodeBackfilled, err := BackfillNodeHardware(tx)
 		if err != nil {
 			return err
 		}
+		// 9) 回填历史 OTA 任务快照（只填空值，Unscoped 查固件）。
+		taskBackfilled, err := BackfillOTATaskSnapshots(tx)
+		if err != nil {
+			return err
+		}
 		report = FirmwareIdentityReport{
-			Backfilled:             backfilled,
-			VersionOverridden:      overridden,
-			Deduplicated:           deduped,
-			NodeHardwareBackfilled: nodeBackfilled,
+			Backfilled:                backfilled,
+			VersionOverridden:         overridden,
+			Deduplicated:              deduped,
+			NodeHardwareBackfilled:    nodeBackfilled,
+			FirmwareProfileBackfilled: profileReport.Backfilled,
+			FirmwareMarkedLegacy:      profileReport.MarkedLegacy,
+			VersionDeduplicated:       versionDeduped,
+			TaskSnapshotBackfilled:    taskBackfilled,
 		}
 		return nil
 	})
@@ -109,8 +132,9 @@ func MigrateFirmwareIdentity(db *gorm.DB, firmwareDir string) (FirmwareIdentityR
 		return FirmwareIdentityReport{}, err
 	}
 
-	logger.Infof("[firmware-migrate] done: backfilled=%d version_overridden=%d deduplicated=%d node_hw_backfilled=%d",
-		report.Backfilled, report.VersionOverridden, report.Deduplicated, report.NodeHardwareBackfilled)
+	logger.Infof("[firmware-migrate] done: backfilled=%d version_overridden=%d profile_backfilled=%d marked_legacy=%d deduplicated=%d version_deduplicated=%d node_hw_backfilled=%d task_snapshot_backfilled=%d",
+		report.Backfilled, report.VersionOverridden, report.FirmwareProfileBackfilled, report.FirmwareMarkedLegacy,
+		report.Deduplicated, report.VersionDeduplicated, report.NodeHardwareBackfilled, report.TaskSnapshotBackfilled)
 	return report, nil
 }
 
@@ -288,55 +312,19 @@ func EnsureFirmwareIdentityIndex(tx *gorm.DB) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS uq_firmwares_elf
 			ON firmwares (elf_sha256)
 			WHERE elf_sha256 <> '' AND deleted_at IS NULL`,
+		`DROP INDEX IF EXISTS uq_firmwares_profile_version`,
+		`CREATE UNIQUE INDEX uq_firmwares_profile_version
+			ON firmwares (profile, version)
+			WHERE identity_state = 'verified' AND profile <> '' AND deleted_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_firmwares_model_version
 			ON firmwares (model_key, version, channel)`,
 	}
 	for _, stmt := range statements {
 		if err := tx.Exec(stmt).Error; err != nil {
-			return fmt.Errorf("firmware identity: step 5 create index: %w", err)
+			return fmt.Errorf("firmware identity: create index: %w", err)
 		}
 	}
 	return nil
-}
-
-// BackfillNodeHardware 回填 nodes 的硬件档案（方案 §5.6 步骤 6 / RK-7）。
-//
-// 只填**能解析出来**的字段：'esp32s3'/'esp32s3p'/'esp32c6' 能定芯片与 PSRAM，
-// 容量只有串里显式带 -n8/-n16 才有。解析不出来一律留空/0 —— 闸门据此走
-// OTA_GATE_HARDWARE_UNKNOWN，由 ehomectl node hw set 更正，而不是猜。
-//
-// platform 同时被规范化（大小写/别名），因为闸门直接比较 firmware.chip != node.platform。
-func BackfillNodeHardware(tx *gorm.DB) (int, error) {
-	var nodes []models.Node
-	if err := tx.Select("id", "node_id", "platform", "model", "hw_flash_mb", "hw_psram").Find(&nodes).Error; err != nil {
-		return 0, fmt.Errorf("firmware identity: step 6 load nodes: %w", err)
-	}
-	updated := 0
-	for i := range nodes {
-		node := &nodes[i]
-		chip, flashMB, psram := firmwareid.ParseNodeHardware(node.Platform, node.Model)
-		if chip == "" {
-			continue
-		}
-		updates := map[string]interface{}{}
-		if node.Platform != chip {
-			updates["platform"] = chip
-		}
-		if node.HwFlashMB == 0 && flashMB != 0 {
-			updates["hw_flash_mb"] = flashMB
-		}
-		if node.HwPsram == "" && psram != "" {
-			updates["hw_psram"] = psram
-		}
-		if len(updates) == 0 {
-			continue
-		}
-		if err := tx.Model(&models.Node{}).Where("id = ?", node.ID).Updates(updates).Error; err != nil {
-			return updated, fmt.Errorf("firmware identity: step 6 backfill node %s: %w", node.NodeID, err)
-		}
-		updated++
-	}
-	return updated, nil
 }
 
 // ResolveFirmwareBinaryPath 由存储元数据解析磁盘路径。

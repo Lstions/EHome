@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"ehome/backend/internal/deviceprofile"
 	"ehome/backend/internal/drivers"
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/nodemgr"
@@ -83,6 +84,20 @@ func registerNodeRoutes(v1 *gin.RouterGroup, db *gorm.DB, nodeMgr *nodemgr.Manag
 		if st := strings.TrimSpace(c.Query("status")); st != "" {
 			q = q.Where("status = ?", st)
 		}
+		if profile := strings.TrimSpace(c.Query("profile")); profile != "" {
+			if profile == "unknown" {
+				known := make([]string, 0, len(deviceprofile.Default().List()))
+				for _, p := range deviceprofile.Default().List() {
+					known = append(known, p.ID)
+				}
+				q = q.Where("(hw_profile IS NULL OR hw_profile = '' OR hw_profile NOT IN ?)", known)
+			} else if _, ok := deviceprofile.Lookup(profile); ok {
+				q = q.Where("hw_profile = ?", profile)
+			} else {
+				Error(c, http.StatusBadRequest, fmt.Sprintf("profile must be one of c6-n8/c6-n16/s3-n8/s3-n16/s3p-n8/s3p-n16 or unknown (got %q)", profile))
+				return
+			}
+		}
 		if model := strings.TrimSpace(c.Query("model")); model != "" {
 			q = q.Where("model = ?", model)
 		}
@@ -91,7 +106,8 @@ func registerNodeRoutes(v1 *gin.RouterGroup, db *gorm.DB, nodeMgr *nodemgr.Manag
 		// 同一写法)。
 		if search := strings.TrimSpace(c.Query("search")); search != "" {
 			like := "%" + strings.ToLower(search) + "%"
-			q = q.Where("LOWER(name) LIKE ? OR LOWER(model) LIKE ?", like, like)
+			q = q.Where("(LOWER(name) LIKE ? OR LOWER(node_id) LIKE ? OR LOWER(hw_profile) LIKE ? OR LOWER(model) LIKE ?)",
+				like, like, like, like)
 		}
 		var total int64
 		if err := q.Count(&total).Error; err != nil {

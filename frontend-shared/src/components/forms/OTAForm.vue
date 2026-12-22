@@ -15,6 +15,7 @@
           placeholder="请选择固件版本"
           style="width: 100%;"
           :loading="firmwaresLoading"
+          data-testid="ota-firmware-select"
         >
           <!-- 置灰来源只有一个：后端逐行给的 `compatible`（带 node_id 查询时，T1b.1）。
                单一模式 —— 命中即置灰，不给「先选了再被 409 拒绝」的机会；但仍展示原因。 -->
@@ -31,11 +32,29 @@
             </div>
           </el-option>
         </el-select>
+        <p v-if="noRecommendation" class="ota-hint" data-testid="ota-no-recommendation">
+          当前没有推荐固件（无兼容的稳定版本），请手动选择并确认兼容性。
+        </p>
       </el-form-item>
 
       <el-form-item label="当前版本">
         <el-input :value="currentVersion" disabled />
       </el-form-item>
+
+      <!-- 节点硬件档位不可用（待识别/目录外/unknown/mismatch）：禁用创建任务并给出修复提示 -->
+      <el-alert
+        v-if="hardwareIssue"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="ota-hardware-issue"
+        data-testid="ota-hardware-issue"
+        title="节点硬件档位不可用于升级"
+      >
+        <template #default>
+          <p class="gate-hard-hint">{{ hardwareIssue }}</p>
+        </template>
+      </el-alert>
 
       <!--
         固件信息区必须是单列：MD5 是 64 字符且无自然断点的长串，两列布局时它会把
@@ -72,9 +91,13 @@
               <ul class="gate-reasons">
                 <li v-for="(reason, index) in gateIssue.reasonTexts" :key="index">{{ reason }}</li>
               </ul>
-              <div v-if="gateIssue.fix" class="gate-fix">
-                <span>按提示更正节点硬件档案后重试：</span>
-                <code class="gate-fix-cmd">{{ gateIssue.fix }}</code>
+              <p v-if="gateIssue.nodeHwProfile || gateIssue.nodeHwLegacy || gateIssue.firmwareProfile" class="gate-fields" data-testid="ota-gate-fields">
+                节点档位：{{ gateIssue.nodeHwProfile || gateIssue.nodeHwLegacy || '待识别' }}<template v-if="gateIssue.nodeHwSource">（{{ hwSourceText(gateIssue.nodeHwSource) }}）</template><template v-if="gateIssue.firmwareProfile">；固件档位：{{ gateIssue.firmwareProfile }}</template>
+              </p>
+              <p v-if="gateIssue.hardwareHint" class="gate-hard-hint" data-testid="ota-gate-hardware-hint">{{ gateIssue.hardwareHint }}</p>
+              <div v-if="gateFixCommand" class="gate-fix">
+                <span>按命令更正后重试：</span>
+                <code class="gate-fix-cmd">{{ gateFixCommand }}</code>
               </div>
             </template>
           </el-alert>
@@ -95,7 +118,7 @@
             />
           </template>
           <p v-else class="gate-hard-hint">
-            硬件类不匹配不支持强制升级，请按上面的命令更正数据后重试。
+            {{ gateFixCommand ? '硬件类不匹配不支持强制升级，请按上面的命令更正数据后重试。' : '硬件类不匹配不支持强制升级，请先按上述说明处理硬件档位后重试。' }}
           </p>
         </div>
       </el-form-item>
@@ -141,7 +164,7 @@
       <el-button
         type="primary"
         :loading="upgradeStatus === 'uploading' || upgradeStatus === 'upgrading'"
-        :disabled="!form.firmware_id || upgradeStatus === 'completed' || !forceReady"
+        :disabled="!form.firmware_id || upgradeStatus === 'completed' || !forceReady || Boolean(hardwareIssue)"
         data-testid="ota-start"
         @click="handleStart"
       >
@@ -164,7 +187,15 @@ import {
   type Firmware,
 } from '@/api/firmware'
 import { useFirmwareStore } from '@/stores/firmware'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
 import { UNKNOWN, formatFileSize } from '@/utils/format'
+import {
+  NODE_HW_MISMATCH_HINT,
+  NODE_HW_UNKNOWN_HINT,
+  hwSourceText,
+  isExecutableFixCommand,
+  nodeHardwareIssue,
+} from '@/utils/deviceIdentity'
 
 /**
  * OTA 任务状态 → 中文文案。
@@ -185,14 +216,14 @@ const OTA_STATUS_TEXT: Record<string, string> = {
   verifying: '正在校验固件...',
   flashing: '正在刷写固件...',
   installing: '正在安装固件...',
-  success: '升级完成',
-  completed: '升级完成',
+  success: '升级完成（设备已重启并上报新版本）',
+  completed: '升级完成（设备已重启并上报新版本）',
   failed: '升级失败',
   timeout: '升级超时',
   needs_retry: '需要重试',
 }
 
-/** 成功终态：停止轮询并提示"等待设备重启"。 */
+/** 成功终态：停止轮询并提示"设备已重启并上报新版本"（以 Hello 对账为准）。 */
 const OTA_TERMINAL_SUCCESS = new Set(['success', 'completed'])
 
 /**
@@ -207,13 +238,17 @@ const OTA_TERMINAL_FAILURE = new Set(['failed', 'timeout', 'needs_retry'])
 const props = withDefaults(defineProps<{
   visible: boolean
   collectorId: string
-  collectorModel?: string
   currentFirmwareVersion?: string
+  /** 节点当前硬件档位（来自节点列表/详情，不再额外请求节点详情） */
+  hwProfile?: string
+  /** 节点档位来源：reported / manual / backfill / mismatch / unknown */
+  hwSource?: string
 }>(), {
   visible: false,
   collectorId: '',
-  collectorModel: 'ESP32-S3',
-  currentFirmwareVersion: ''
+  currentFirmwareVersion: '',
+  hwProfile: '',
+  hwSource: '',
 })
 
 const emit = defineEmits<{
@@ -267,14 +302,32 @@ interface GateIssue {
   reasons: string[]
   reasonTexts: string[]
   fix: string
+  message: string
+  /** 409 data.node_hw.profile（兼容旧字段回退为空） */
+  nodeHwProfile: string
+  /** 409 data.node_hw.hw_source */
+  nodeHwSource: string
+  /** 旧后端 node_hw.chip/flash_mb/psram 的展示回退 */
+  nodeHwLegacy: string
+  /** 409 data.firmware.profile（兼容旧 build_profile/model_key） */
+  firmwareProfile: string
+  /** mismatch / 待识别等硬件修复说明（不随 fix 命令块消失） */
+  hardwareHint: string
   forceable: boolean
 }
 
 const gateIssue = ref<GateIssue | null>(null)
 
+const profileStore = useDeviceProfileStore()
+/** 节点硬件档位不可用（待识别/目录外/unknown/mismatch）→ 禁用创建任务 */
+const hardwareIssue = computed(() =>
+  nodeHardwareIssue(props.hwProfile, props.hwSource, profileStore.profiles),
+)
 const firmwares = ref<Firmware[]>([])
 const firmwaresLoading = ref(false)
 const selectedFirmware = ref<Firmware | null>(null)
+const recommendedFirmware = ref<Firmware | null>(null)
+const noRecommendation = computed(() => Boolean(props.collectorId) && firmwares.value.length > 0 && !recommendedFirmware.value)
 const currentVersion = computed(() => props.currentFirmwareVersion || UNKNOWN)
 
 const progress = ref(0)
@@ -299,8 +352,15 @@ const rules = {
  */
 const optionLabel = (fw: Firmware): string => {
   const profile = firmwareProfileText(fw)
-  return profile ? `${fw.version} - ${profile}` : `${fw.version} - ${fw.filename}`
+  const base = profile ? `${fw.version} - ${profile}` : `${fw.version} - ${fw.filename}`
+  return fw.recommended ? `${base}（推荐）` : base
 }
+
+/** 仅可执行 CLI 命令才渲染命令块（mismatch 的 fix 为空串，只显示说明）。 */
+const gateFixCommand = computed(() => {
+  const fix = gateIssue.value?.fix || ''
+  return isExecutableFixCommand(fix) ? fix.trim() : ''
+})
 
 /** 置灰原因（最多展示两条，避免下拉项被撑成段落）。 */
 const optionReasonText = (fw: Firmware): string => {
@@ -335,22 +395,44 @@ const startButtonText = computed(() => (form.force && gateIssue.value ? '强制�
  */
 function readGateIssue(error: unknown): GateIssue | null {
   const response = (error as { response?: { data?: unknown } } | null)?.response
-  const envelope = response?.data as { data?: unknown } | undefined
-  const payload = envelope?.data as
-    | { reasons?: unknown; forceable?: unknown; fix?: unknown }
-    | undefined
+  const envelope = response?.data as { data?: unknown; message?: unknown } | undefined
+  const payload = envelope?.data as Record<string, unknown> | undefined
   if (!payload || typeof payload !== 'object') return null
   const reasons = Array.isArray(payload.reasons)
     ? payload.reasons.filter((item): item is string => typeof item === 'string' && item !== '')
     : []
   if (reasons.length === 0) return null
+  const str = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+  const nodeHw = (payload.node_hw && typeof payload.node_hw === 'object' ? payload.node_hw : {}) as Record<string, unknown>
+  const firmware = (payload.firmware && typeof payload.firmware === 'object' ? payload.firmware : {}) as Record<string, unknown>
+  const fix = str(payload.fix)
+  const nodeHwProfile = str(nodeHw.profile) || str(nodeHw.model_key)
+  const nodeHwSource = str(nodeHw.hw_source)
+  const legacyParts: string[] = []
+  if (str(nodeHw.chip)) legacyParts.push(str(nodeHw.chip))
+  if (typeof nodeHw.flash_mb === 'number' && nodeHw.flash_mb > 0) legacyParts.push(`${nodeHw.flash_mb}MB`)
+  if (str(nodeHw.psram)) legacyParts.push(`PSRAM ${str(nodeHw.psram)}`)
+  const nodeHwLegacy = legacyParts.join(' / ')
+  const firmwareProfile = str(firmware.profile) || str(firmware.build_profile) || str(firmware.model_key)
+  let hardwareHint = ''
+  if (nodeHwSource === 'mismatch') {
+    hardwareHint = NODE_HW_MISMATCH_HINT
+  } else if (reasons.includes('OTA_GATE_HARDWARE_UNKNOWN') && !fix) {
+    hardwareHint = nodeHwProfile ? NODE_HW_MISMATCH_HINT : NODE_HW_UNKNOWN_HINT
+  }
   const versionOnly = reasons.every((reason) =>
     (OTA_FORCEABLE_REASONS as readonly string[]).includes(reason)
   )
   return {
     reasons,
     reasonTexts: describeGateReasons(reasons),
-    fix: typeof payload.fix === 'string' ? payload.fix : '',
+    fix,
+    message: str(envelope?.message),
+    nodeHwProfile,
+    nodeHwSource,
+    nodeHwLegacy,
+    firmwareProfile,
+    hardwareHint,
     // 双重判定：后端说 forceable **且** 命中原因全是版本方向
     forceable: payload.forceable === true && versionOnly,
   }
@@ -360,6 +442,7 @@ function readGateIssue(error: unknown): GateIssue | null {
 const firmwareStore = useFirmwareStore()
 const fetchFirmwares = async () => {
   firmwaresLoading.value = true
+  void profileStore.ensureLoaded()
   try {
     // 带 node_id 查询 ⇒ 后端逐行返回 compatible / reasons（T1b.1）；
     // 极端情况下没有节点 ID（对话框以空 collectorId 打开）时退回全量列表，
@@ -367,6 +450,10 @@ const fetchFirmwares = async () => {
     const nodeId = props.collectorId
     await firmwareStore.fetchList(nodeId ? { node_id: nodeId } : undefined)
     firmwares.value = firmwareStore.list
+    // 默认选中服务端推荐项（带 node_id 时给出）；没有推荐不默认选中并提示。
+    recommendedFirmware.value = firmwares.value.find(fw => fw.recommended === true) || null
+    form.firmware_id = recommendedFirmware.value ? recommendedFirmware.value.id : null
+    selectedFirmware.value = recommendedFirmware.value
 
     if (firmwares.value.length === 0) {
       ElMessage.warning('暂无可用固件，请先上传固件')
@@ -405,6 +492,11 @@ const handleStart = async () => {
   if (valid === false) return
   if (!form.firmware_id || !selectedFirmware.value) {
     ElMessage.warning('请先选择固件版本')
+    return
+  }
+
+  if (hardwareIssue.value) {
+    ElMessage.warning(hardwareIssue.value)
     return
   }
 
@@ -488,7 +580,7 @@ const pollProgress = (collectorId: string, recordId: number, generation: number)
         progressTimer = null
         upgradeStatus.value = 'completed'
         progress.value = 100
-        addLog('升级完成！请等待设备重启...')
+        addLog('升级完成！设备已重启并上报新版本')
         emit('success')
         const closeGeneration = generation
         setTimeout(() => {
@@ -617,6 +709,21 @@ onUnmounted(() => {
   margin: 0;
   font-size: 12px;
   color: var(--el-color-warning);
+}
+.gate-fields {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-regular);
+}
+.ota-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+.ota-hardware-issue {
+  margin-bottom: 12px;
 }
 .firmware-option {
   display: flex;

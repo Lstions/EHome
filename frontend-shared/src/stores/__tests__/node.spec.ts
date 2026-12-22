@@ -372,6 +372,24 @@ describe('useNodeStore', () => {
     expect(vi.mocked(nodeApi.getList).mock.calls.length).toBe(callsAfterFirst + 1)
   })
 
+  it('不同 profile（含 unknown）不得命中同一缓存，旧 model 参数键仍独立', async () => {
+    const { nodeApi } = await import('@/api/node')
+    vi.mocked(nodeApi.getList).mockResolvedValue({ items: mockNodes, total: 2 } as any)
+
+    await store.fetchNodes({ page: 1, page_size: 20, profile: 'c6-n8' })
+    const afterProfile = vi.mocked(nodeApi.getList).mock.calls.length
+    await store.fetchNodes({ page: 1, page_size: 20, profile: 'unknown' })
+    await store.fetchNodes({ page: 1, page_size: 20, model: 'ESP32' })
+    expect(vi.mocked(nodeApi.getList).mock.calls.length).toBe(afterProfile + 2)
+    expect(store.hasCachedList({ page: 1, page_size: 20, profile: 'c6-n8' })).toBe(true)
+    expect(store.hasCachedList({ page: 1, page_size: 20, profile: 'unknown' })).toBe(true)
+    expect(store.hasCachedList({ page: 1, page_size: 20, model: 'ESP32' })).toBe(true)
+    // 同一档位再次请求命中缓存，不再发请求
+    const callsBeforeHit = vi.mocked(nodeApi.getList).mock.calls.length
+    await store.fetchNodes({ page: 1, page_size: 20, profile: 'c6-n8' })
+    expect(vi.mocked(nodeApi.getList).mock.calls.length).toBe(callsBeforeHit)
+  })
+
   it('带筛选的查询不得污染"无筛选"键 (ChannelList 节点名映射回归)', async () => {
     const { nodeApi } = await import('@/api/node')
     // 先造出"无筛选"的权威全量缓存 —— ChannelList.vue:366 就是读这个键做名称映射。

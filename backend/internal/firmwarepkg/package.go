@@ -38,7 +38,8 @@ func Open(r io.ReaderAt, size int64, limits Limits) (*Package, error) {
 	if err != nil {
 		return nil, newError(CodePkgInvalid, "not a ZIP container: %v", err)
 	}
-	if err := checkEntries(zr.File, lim); err != nil {
+	// 步骤 3：条目结构（条目数/名称/压缩方式/加密）先判，不解压任何条目。
+	if err := checkEntryStructure(zr.File, lim); err != nil {
 		return nil, err
 	}
 
@@ -56,9 +57,6 @@ func Open(r io.ReaderAt, size int64, limits Limits) (*Package, error) {
 		return nil, newError(CodePkgInvalid, "%s is not valid JSON: %v", ManifestEntry, err)
 	}
 	logUnknownManifestKeys(raw)
-	if err := manifest.validate(); err != nil {
-		return nil, err
-	}
 
 	// INV-1 收口：包内恰好两条 —— 清单 + 清单声明的 artifact，无未声明条目。
 	// 重名条目会让 len(entries) 小于 len(zr.File)，这一条同时拦住重名。
@@ -67,9 +65,17 @@ func Open(r io.ReaderAt, size int64, limits Limits) (*Package, error) {
 		entries[f.Name] = f
 	}
 	artifactFile := entries[manifest.Artifact.Name]
-	if artifactFile == nil || len(entries) != 2 {
+	if artifactFile == nil || artifactFile == manifestFile || len(entries) != 2 {
 		return nil, newError(CodePkgInvalid, "package entries are %s, want exactly %q and %q",
 			entryNames(zr.File), ManifestEntry, manifest.Artifact.Name)
+	}
+	// 步骤 4：清单字段与格式版本（高于支持版本 → FW_PKG_UNSUPPORTED）。
+	if err := manifest.validate(); err != nil {
+		return nil, err
+	}
+	// 步骤 5：声明体积/压缩比/解压总量超限 → FW_PKG_TOO_LARGE（解压 artifact 之前）。
+	if err := checkEntrySizes(zr.File, lim); err != nil {
+		return nil, err
 	}
 
 	return &Package{manifest: manifest, artifact: artifactFile}, nil
@@ -115,16 +121,15 @@ func (p *Package) ExtractArtifactTo(w io.Writer) (int64, string, error) {
 	return size, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// checkEntries 只用中央目录（不解压）就完成 INV-4 / INV-5 的全部判定。
-func checkEntries(files []*zip.File, lim Limits) error {
+// checkEntryStructure 只用中央目录（不解压）完成步骤 3：条目数/名称/压缩方式/加密。
+func checkEntryStructure(files []*zip.File, lim Limits) error {
 	if len(files) > lim.MaxEntries {
-		return newError(CodePkgTooLarge, "package has %d entries, limit is %d", len(files), lim.MaxEntries)
+		return newError(CodePkgInvalid, "package has %d entries, limit is %d", len(files), lim.MaxEntries)
 	}
 	if len(files) != 2 {
 		return newError(CodePkgInvalid, "package has %d entries, want exactly 2 (%s + artifact)", len(files), ManifestEntry)
 	}
 	seen := make(map[string]bool, len(files))
-	var total int64
 	for _, f := range files {
 		if !entryNamePattern.MatchString(f.Name) {
 			return newError(CodePkgInvalid, "entry name %q is not a flat lowercase key (^[a-z0-9][a-z0-9._-]{0,63}$)", f.Name)
@@ -141,6 +146,14 @@ func checkEntries(files []*zip.File, lim Limits) error {
 		if f.Flags&0x1 != 0 {
 			return newError(CodePkgInvalid, "entry %q is encrypted", f.Name)
 		}
+	}
+	return nil
+}
+
+// checkEntrySizes 按中央目录声明值完成步骤 5：解压总量/单条目/压缩比上限。
+func checkEntrySizes(files []*zip.File, lim Limits) error {
+	var total int64
+	for _, f := range files {
 		if f.UncompressedSize64 > uint64(lim.MaxUncompressed) {
 			return newError(CodePkgTooLarge, "entry %q declares %d uncompressed bytes, limit is %d", f.Name, f.UncompressedSize64, lim.MaxUncompressed)
 		}

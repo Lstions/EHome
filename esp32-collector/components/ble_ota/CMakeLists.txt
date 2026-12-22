@@ -16,7 +16,7 @@ else()
 endif()
 idf_component_register(SRCS ${_ehome_ble_ota_srcs}
                        INCLUDE_DIRS ${_ehome_ble_ota_inc}
-                       PRIV_REQUIRES ota esp_timer)
+                       PRIV_REQUIRES ota esp_timer fw_identity)
 
 get_target_property(_ehome_guard_type ${COMPONENT_LIB} TYPE)
 if(NOT _ehome_guard_type STREQUAL "INTERFACE_LIBRARY")

@@ -48,6 +48,21 @@ vi.mock('@/api/nodeBleAuthKey', () => ({
 
 vi.mock('@/utils/feedback', () => ({ default: mockFeedback }))
 
+// 档位目录：页面展示芯片平台/硬件档位与 FirmwareUpgrade 预检都从这里取（不写死档位表）
+vi.mock('@/stores/deviceProfile', () => ({
+  useDeviceProfileStore: () => ({
+    profiles: [
+      { id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' },
+      { id: 's3p-n16', chip: 'esp32s3', chip_id: 9, flash_mb: 16, psram: true, ota_slot_bytes: 6815744, partition_table: 'partitions/ota_16m.csv', ble_default: true, display_name: 'ESP32-S3 16MB + PSRAM' },
+    ],
+    catalogReady: true,
+    loading: false,
+    error: '',
+    ensureLoaded: vi.fn(() => Promise.resolve()),
+    retry: vi.fn(() => Promise.resolve()),
+  }),
+}))
+
 // 只替换环境探测与客户端工厂；协议常量/BleError/fromHex/encodeCertBundle 用真实实现。
 vi.mock('@/services/ble', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/ble')>()
@@ -64,7 +79,9 @@ const SUPPORTED_ENV = { supported: true, secureContext: true, ios: false, reason
 const INFO = {
   nodeId: 'node-1',
   hwModel: 'c6-n8',
+  hwProfile: 'c6-n8',
   fwVersion: '2.9.0',
+  fwElfSha256: 'e'.repeat(64),
   uptimeSec: 3660,
   wifiState: 2,
   linkState: 1,
@@ -180,8 +197,21 @@ describe('蓝牙本地管理页 — 环境与密钥', () => {
 
     expect(client.connect).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-test="ble-state"]').text()).toBe('已连接')
-    expect(wrapper.find('[data-test="ble-info-card"]').text()).toContain('c6-n8')
-    expect(wrapper.find('[data-test="ble-info-card"]').text()).toContain('2.9.0')
+    const infoCard = wrapper.find('[data-test="ble-info-card"]').text()
+    expect(infoCard).toContain('c6-n8')
+    expect(infoCard).toContain('2.9.0')
+    expect(infoCard).toContain('芯片平台')
+    expect(infoCard).toContain('ESP32-C6')
+    expect(infoCard).toContain('硬件档位')
+    expect(infoCard).not.toContain('硬件型号')
+    expect(wrapper.find('[data-test="ble-hw-profile"]').text()).toBe('c6-n8')
+    expect(wrapper.find('[data-test="ble-chip-platform"]').text()).toBe('ESP32-C6')
+    expect(wrapper.find('[data-test="ble-fw-elf-sha256"]').text()).toBe('e'.repeat(64))
+    // 传给 FirmwareUpgrade 的旧固件门控字段（hwProfile/fwVersion/fwElfSha256）
+    const upgrade = wrapper.findComponent(FirmwareUpgrade)
+    expect(upgrade.props('hwProfile')).toBe('c6-n8')
+    expect(upgrade.props('fwVersion')).toBe('2.9.0')
+    expect(upgrade.props('fwElfSha256')).toBe('e'.repeat(64))
     expect(wrapper.find('[data-test="ble-status-card"]').text()).toContain('-55 dBm')
     expect(wrapper.find('[data-test="ble-link-source"]').text()).toContain('NVS 覆盖值')
     expect((wrapper.find('#ble-link-host').element as HTMLInputElement).value).toBe('ehome.example.com')

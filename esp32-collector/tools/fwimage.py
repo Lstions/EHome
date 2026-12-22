@@ -22,6 +22,7 @@ import hashlib
 import os
 import re
 import struct
+import zlib
 
 # 镜像内偏移表：**照抄** backend/internal/firmwareid/identity.go（唯一真源）。
 OFF_MAGIC = 0x00
@@ -211,3 +212,167 @@ def sha256_file(path):
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
+
+# ============================================================================
+# 固件身份块 EHOMEID1（protocol/firmware-identity/README.md 是格式真源）
+# ============================================================================
+IDENTITY_MAGIC = b"EHOMEID1"
+IDENTITY_BLOCK_SIZE = 72
+IDENTITY_FORMAT_VERSION = 1
+IDENTITY_OFF_MAGIC = 0
+IDENTITY_OFF_FORMAT_VERSION = 8
+IDENTITY_OFF_FLAGS = 9
+IDENTITY_OFF_CHIP_ID = 10
+IDENTITY_OFF_FLASH_MB = 12
+IDENTITY_OFF_PSRAM = 14
+IDENTITY_OFF_RESERVED0 = 15
+IDENTITY_OFF_PROFILE = 16
+IDENTITY_OFF_VERSION = 32
+IDENTITY_OFF_RESERVED4 = 64
+IDENTITY_OFF_CRC32 = 68
+IDENTITY_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,14}$")
+IDENTITY_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+
+def _identity_fixed_cstr(field):
+    """定宽 C 字符串：必须有 NUL；首 NUL 之后必须全 0 且全为可打印 ASCII。"""
+    try:
+        nul = field.index(0)
+    except ValueError:
+        raise ImageError("FW_IDENTITY_INVALID", "string field has no NUL terminator")
+    if any(b != 0 for b in field[nul:]):
+        raise ImageError("FW_IDENTITY_INVALID", "non-zero byte after string NUL terminator")
+    raw = field[:nul]
+    if any(b < 0x20 or b > 0x7E for b in raw):
+        raise ImageError("FW_IDENTITY_INVALID", "non-printable/non-ASCII byte in string field")
+    return raw.decode("ascii")
+
+
+def parse_identity_block(data):
+    """解析恰好 72 字节的 EHOMEID1 身份块（结构/CRC/字符串/保留字节）。
+
+    不判目录归属（chip/profile 是否被 support 由调用方/catalog 决定）。
+    失败抛 ImageError，code=FW_IDENTITY_INVALID。
+    """
+    if not isinstance(data, (bytes, bytearray)) or len(data) != IDENTITY_BLOCK_SIZE:
+        raise ImageError("FW_IDENTITY_INVALID", "identity block must be exactly %d bytes (got %s)"
+                         % (IDENTITY_BLOCK_SIZE, len(data) if data is not None else "None"))
+    if data[IDENTITY_OFF_MAGIC:IDENTITY_OFF_MAGIC + 8] != IDENTITY_MAGIC:
+        raise ImageError("FW_IDENTITY_INVALID", "bad identity magic")
+    if data[IDENTITY_OFF_FORMAT_VERSION] != IDENTITY_FORMAT_VERSION:
+        raise ImageError("FW_IDENTITY_INVALID", "unsupported identity format version %d"
+                         % data[IDENTITY_OFF_FORMAT_VERSION])
+    if data[IDENTITY_OFF_FLAGS] != 0:
+        raise ImageError("FW_IDENTITY_INVALID", "identity flags must be 0")
+    if data[IDENTITY_OFF_PSRAM] not in (0, 1):
+        raise ImageError("FW_IDENTITY_INVALID", "identity psram byte must be 0 or 1")
+    if data[IDENTITY_OFF_RESERVED0] != 0:
+        raise ImageError("FW_IDENTITY_INVALID", "reserved byte 15 must be 0")
+    profile = _identity_fixed_cstr(data[IDENTITY_OFF_PROFILE:IDENTITY_OFF_PROFILE + 16])
+    if not IDENTITY_PROFILE_RE.match(profile):
+        raise ImageError("FW_IDENTITY_INVALID", "identity profile %r violates format" % profile)
+    version = _identity_fixed_cstr(data[IDENTITY_OFF_VERSION:IDENTITY_OFF_VERSION + 32])
+    if not IDENTITY_VERSION_RE.match(version):
+        raise ImageError("FW_IDENTITY_INVALID", "identity version %r is not X.Y.Z" % version)
+    if any(b != 0 for b in data[IDENTITY_OFF_RESERVED4:IDENTITY_OFF_RESERVED4 + 4]):
+        raise ImageError("FW_IDENTITY_INVALID", "reserved bytes 64..67 must be 0")
+    crc_expected = struct.unpack_from("<I", data, IDENTITY_OFF_CRC32)[0]
+    crc_actual = zlib.crc32(bytes(data[:IDENTITY_OFF_CRC32])) & 0xFFFFFFFF
+    if crc_actual != crc_expected:
+        raise ImageError("FW_IDENTITY_INVALID", "identity CRC mismatch (0x%08x != 0x%08x)"
+                         % (crc_actual, crc_expected))
+    chip_id = struct.unpack_from("<H", data, IDENTITY_OFF_CHIP_ID)[0]
+    flash_mb = struct.unpack_from("<H", data, IDENTITY_OFF_FLASH_MB)[0]
+    return {
+        "profile": profile,
+        "version": version,
+        "chip_id": chip_id,
+        "chip": CHIP_BY_ID.get(chip_id, "unknown"),
+        "flash_mb": flash_mb,
+        "psram": bool(data[IDENTITY_OFF_PSRAM]),
+        "format_version": data[IDENTITY_OFF_FORMAT_VERSION],
+        "flags": data[IDENTITY_OFF_FLAGS],
+    }
+
+
+class IdentityScanner:
+    """流式身份块扫描器：71 字节重叠、逐字节魔数匹配（与 C/Go/TS 同一规则）。
+
+    feed(bytes) 可分任意块（含 1/5/64/71 字节）；finish() 返回
+    (status, identity_or_None, offset) ，status ∈ "ok"/"no_identity"/"identity_invalid"。
+    """
+
+    def __init__(self):
+        self.cand = bytearray()
+        self.match_len = 0
+        self.pos = 0
+        self.valid_count = 0
+        self.valid_offset = 0
+        self.identity = None
+        self.invalid = False
+
+    def feed(self, chunk):
+        if self.invalid:
+            self.pos += len(chunk)
+            return
+        for b in chunk:
+            if self.cand:
+                self.cand.append(b)
+                if len(self.cand) == IDENTITY_BLOCK_SIZE:
+                    try:
+                        ident = parse_identity_block(bytes(self.cand))
+                    except ImageError:
+                        self.invalid = True
+                        self.pos += 1
+                        return
+                    self.valid_count += 1
+                    if self.valid_count == 1:
+                        self.valid_offset = self.pos - (IDENTITY_BLOCK_SIZE - 1)
+                        self.identity = ident
+                    else:
+                        self.invalid = True  # >1 合法块 → 损坏
+                        self.pos += 1
+                        return
+                    self.cand = bytearray()
+                    self.match_len = 0
+            elif b == IDENTITY_MAGIC[self.match_len]:
+                self.match_len += 1
+                if self.match_len == 8:
+                    self.cand = bytearray(IDENTITY_MAGIC)
+                    self.match_len = 0
+            else:
+                self.match_len = 1 if b == ord("E") else 0
+            self.pos += 1
+
+    def finish(self):
+        if self.invalid or len(self.cand) > 0:
+            return "identity_invalid", None, 0
+        if self.valid_count == 0:
+            return "no_identity", None, 0
+        if self.valid_count > 1:
+            return "identity_invalid", None, 0
+        return "ok", self.identity, self.valid_offset
+
+
+def scan_identity(data):
+    """扫描整段镜像字节：返回 (status, identity_or_None, offset)。"""
+    scanner = IdentityScanner()
+    if data:
+        scanner.feed(data)
+    return scanner.finish()
+
+
+def cross_check_identity_image(image, identity):
+    """身份块与 ESP 镜像头/app descriptor 交叉核对（芯片/Flash/版本）。"""
+    problems = []
+    if identity["chip_id"] != image["chip_id"]:
+        problems.append("chip_id 0x%04x != image 0x%04x"
+                        % (identity["chip_id"], image["chip_id"]))
+    if identity["flash_mb"] != image["flash_mb"]:
+        problems.append("flash_mb %d != image %d"
+                        % (identity["flash_mb"], image["flash_mb"]))
+    if identity["version"] != image["version"]:
+        problems.append("version %r != image %r"
+                        % (identity["version"], image["version"]))
+    if problems:
+        raise ImageError("FW_IDENTITY_CONFLICT", "; ".join(problems))

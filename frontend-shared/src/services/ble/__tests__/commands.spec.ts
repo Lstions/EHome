@@ -191,7 +191,7 @@ describe('响应帧解码', () => {
 })
 
 describe('各命令 payload 解码', () => {
-  it('GET_INFO（0x90）全部字段', () => {
+  it('GET_INFO（0x90）全部字段（含字段 19 hw_profile / 20 fw_elf_sha256）', () => {
     const frame = responseFrame(0x10, 1, (w) => {
       w.writeString(10, 'node-xyz')
       w.writeString(11, 'c6-n8')
@@ -202,6 +202,8 @@ describe('各命令 payload 解码', () => {
       w.writeVarint(16, 1)
       w.writeVarint(17, 5)
       w.writeVarint(18, 42)
+      w.writeString(19, 'c6-n8')
+      w.writeString(20, 'b'.repeat(64))
     })
     const reader = decodeResponse(frame).reader
     expect(decodeDeviceInfo(reader)).toEqual({
@@ -214,7 +216,20 @@ describe('各命令 payload 解码', () => {
       certActiveSlot: 1,
       certEpoch: 5,
       nvsFreeEntries: 42,
+      hwProfile: 'c6-n8',
+      fwElfSha256: 'b'.repeat(64),
     })
+  })
+
+  it('旧固件 GET_INFO 缺字段 19/20：hwProfile/fwElfSha256 为 undefined', () => {
+    const frame = responseFrame(0x10, 1, (w) => {
+      w.writeString(10, 'node-old')
+      w.writeString(11, 'c6-n8')
+      w.writeString(12, '2.0.0')
+    })
+    const info = decodeDeviceInfo(decodeResponse(frame).reader)
+    expect(info.hwProfile).toBeUndefined()
+    expect(info.fwElfSha256).toBeUndefined()
   })
 
   it('GET_STATUS（0x91）含负 RSSI（32 位补码 varint）', () => {

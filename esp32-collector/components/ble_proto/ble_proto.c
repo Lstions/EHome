@@ -479,6 +479,8 @@ static void cmd_get_info(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
     info.node_id[sizeof info.node_id - 1] = '\0';
     info.hw_model[sizeof info.hw_model - 1] = '\0';
     info.fw_version[sizeof info.fw_version - 1] = '\0';
+    info.hw_profile[sizeof info.hw_profile - 1] = '\0';
+    info.fw_elf_sha256[sizeof info.fw_elf_sha256 - 1] = '\0';
     if (frame_encode_string(&r.enc, 10, info.node_id) != FRAME_OK ||
         frame_encode_string(&r.enc, 11, info.hw_model) != FRAME_OK ||
         frame_encode_string(&r.enc, 12, info.fw_version) != FRAME_OK ||
@@ -487,7 +489,9 @@ static void cmd_get_info(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
         frame_encode_varint(&r.enc, 15, info.link_state) != FRAME_OK ||
         frame_encode_varint(&r.enc, 16, info.cert_active_slot) != FRAME_OK ||
         frame_encode_varint(&r.enc, 17, info.cert_epoch) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 18, info.nvs_free_entries) != FRAME_OK) {
+        frame_encode_varint(&r.enc, 18, info.nvs_free_entries) != FRAME_OK ||
+        frame_encode_string(&r.enc, 19, info.hw_profile) != FRAME_OK ||
+        frame_encode_string(&r.enc, 20, info.fw_elf_sha256) != FRAME_OK) {
         r.overflow = true;
     }
     resp_send(&r);
@@ -817,6 +821,27 @@ static const char *ota_begin_err_code(esp_err_t err)
     }
 }
 
+/* OTA_STATUS.last_error -> 可读短码（12–18 与 OTA_LOCAL_ERR / BLE_OTA_ERR 数值对齐）。
+ * OTA_END 失败时优先按 last_error 映射，前端按同一码表展示；返回 NULL 表示未知。 */
+static const char *ota_last_error_code(uint32_t last_error)
+{
+    switch (last_error) {
+    case 3:  return "too_large";
+    case 5:  return "flash_error";
+    case 6:  return "sha_mismatch";
+    case 7:  return "image_invalid";
+    case 11: return "incomplete";
+    case 12: return "identity_missing";
+    case 13: return "identity_invalid";
+    case 14: return "identity_conflict";
+    case 15: return "profile_mismatch";
+    case 16: return "hardware_mismatch";
+    case 17: return "version_mismatch";
+    case 18: return "size_mismatch";
+    default: return NULL;
+    }
+}
+
 static const char *ota_end_err_code(esp_err_t err)
 {
     switch (err) {
@@ -954,7 +979,16 @@ static void cmd_ota_end(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
     ble_resp_t r;
     resp_begin(&r, p, BLE_OP_OTA_END, req_id, err == ESP_OK, BLE_F_ERROR);
     if (err != ESP_OK) {
-        resp_error(&r, ota_end_err_code(err));
+        const char *code = NULL;
+        /* 失败原因透出：读 OTA_STATUS.last_error（已在失败前写入）映射新错误码短码 */
+        if (p->cfg.ops.ota_status != NULL) {
+            ble_ota_status_info_t st;
+            memset(&st, 0, sizeof st);
+            if (p->cfg.ops.ota_status(p->cfg.ops.ctx, &st) == ESP_OK) {
+                code = ota_last_error_code(st.last_error);
+            }
+        }
+        resp_error(&r, code != NULL ? code : ota_end_err_code(err));
         resp_send(&r);
         return;
     }

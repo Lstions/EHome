@@ -82,10 +82,57 @@ export async function computeFirmwareSha256(file: Blob | Uint8Array): Promise<st
   return sha256Hex(bytes)
 }
 
-/** OTA_STATUS 的 last_error 展示文案（0=无错误；设备未定义短码统一显示原始码）。 */
+/**
+ * BLE OTA 错误码（OTA_LOCAL_ERR_* 与 BLE_OTA_ERR_* 数值对齐；方案 §3.6）。
+ * 12–18 为身份/校验细分错误，3/6/7/11 沿用既有码。
+ */
+export const OTA_ERROR_CODE = {
+  NONE: 0,
+  NOT_RUNNING: 1,
+  BUSY: 2,
+  TOO_LARGE: 3,
+  OFFSET_MISMATCH: 4,
+  FLASH_ERROR: 5,
+  SHA_MISMATCH: 6,
+  IMAGE_INVALID: 7,
+  QUEUE_FULL: 8,
+  TIMEOUT: 9,
+  INVALID_PARAM: 10,
+  INCOMPLETE: 11,
+  IDENTITY_MISSING: 12,
+  IDENTITY_INVALID: 13,
+  IDENTITY_CONFLICT: 14,
+  PROFILE_MISMATCH: 15,
+  HARDWARE_MISMATCH: 16,
+  VERSION_MISMATCH: 17,
+  SIZE_MISMATCH: 18,
+} as const
+
+const OTA_ERROR_LABELS: Record<number, string> = {
+  [OTA_ERROR_CODE.NOT_RUNNING]: '升级会话未开始',
+  [OTA_ERROR_CODE.BUSY]: '设备忙（已有升级进行中）',
+  [OTA_ERROR_CODE.TOO_LARGE]: '固件超过升级分区容量',
+  [OTA_ERROR_CODE.OFFSET_MISMATCH]: '固件数据偏移不一致',
+  [OTA_ERROR_CODE.FLASH_ERROR]: 'Flash 写入/擦除失败',
+  [OTA_ERROR_CODE.SHA_MISMATCH]: '固件 SHA-256 校验不一致',
+  [OTA_ERROR_CODE.IMAGE_INVALID]: '镜像格式或校验和非法',
+  [OTA_ERROR_CODE.QUEUE_FULL]: '设备接收队列已满',
+  [OTA_ERROR_CODE.TIMEOUT]: '设备接收超时',
+  [OTA_ERROR_CODE.INVALID_PARAM]: '升级参数非法',
+  [OTA_ERROR_CODE.INCOMPLETE]: '固件尚未传完',
+  [OTA_ERROR_CODE.IDENTITY_MISSING]: '固件缺少身份块',
+  [OTA_ERROR_CODE.IDENTITY_INVALID]: '固件身份块损坏',
+  [OTA_ERROR_CODE.IDENTITY_CONFLICT]: '身份块与镜像头/清单不一致',
+  [OTA_ERROR_CODE.PROFILE_MISMATCH]: '固件档位与设备档位不一致',
+  [OTA_ERROR_CODE.HARDWARE_MISMATCH]: '镜像与设备硬件（芯片/Flash/PSRAM）不一致',
+  [OTA_ERROR_CODE.VERSION_MISMATCH]: '固件版本不一致',
+  [OTA_ERROR_CODE.SIZE_MISMATCH]: '固件大小与镜像/声明不符',
+}
+
+/** OTA_STATUS 的 last_error 展示文案（0=无错误；未定义短码显示原始码）。 */
 export function otaErrorLabel(code: number): string {
   if (!code) return '无错误'
-  return `设备错误码 ${code}`
+  return OTA_ERROR_LABELS[code] ?? `设备错误码 ${code}`
 }
 
 /** 是否 OTA 命令 opcode（0x40~0x43）。 */
@@ -392,6 +439,29 @@ export async function runOtaUpload(options: OtaUploadOptions): Promise<OtaUpload
       // 失败/取消时的终止是尽力而为：连接已断或设备已进失败态都无需覆盖原错误。
     }
   }
+  /**
+   * OTA_END 失败后的原因透出（方案 §3.6）：设备在 OTA_END 响应前把细分错误写入
+   * OTA_STATUS.last_error；追加一次 OTA_STATUS 查询并按码映射文案，查询失败再退回通用错误。
+   */
+  const describeEndFailure = async (
+    fallbackMessage: string,
+    fallbackError?: unknown,
+  ): Promise<BleError> => {
+    let label = ''
+    try {
+      const status = await options.status()
+      if (status && Number.isSafeInteger(status.lastError) && status.lastError > 0) {
+        label = otaErrorLabel(status.lastError)
+      }
+    } catch {
+      // 查询失败：退回通用错误/OTA_END 原始错误，不掩盖失败本身。
+    }
+    if (label) {
+      return new BleError('device-error', `固件校验失败：${label}`, { detail: 'ota-verify-failed' })
+    }
+    if (isBleError(fallbackError)) return fallbackError
+    return new BleError('device-error', fallbackMessage, { detail: 'ota-verify-failed' })
+  }
 
   try {
     const sha256 = normalizeSha256Hex(options.sha256)
@@ -485,13 +555,18 @@ export async function runOtaUpload(options: OtaUploadOptions): Promise<OtaUpload
 
     checkCancelled()
     emitPhase('verify')
-    const endResult = await options.end(sha256)
+    let endResult: OtaEndResult
+    try {
+      endResult = await options.end(sha256)
+    } catch (endError) {
+      const generic =
+        endError instanceof Error && endError.message ? endError.message : 'OTA_END 失败'
+      throw await describeEndFailure(generic, endError)
+    }
     // OTA_END 已发出后不再响应取消：设备可能已校验并切换启动分区，
     // 此时误报“已取消”会与设备实际状态相反；等待 END 结果为准。
     if (!endResult.verified) {
-      throw new BleError('device-error', '固件校验未通过（设备返回 verified=0）', {
-        detail: 'ota-verify-failed',
-      })
+      throw await describeEndFailure('固件校验未通过（设备返回 verified=0）')
     }
     if (endResult.bytes !== totalSize) {
       throw new BleError(

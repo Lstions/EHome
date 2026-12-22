@@ -37,7 +37,7 @@
       <div class="toolbar-left">
         <el-input
           v-model="searchKeyword"
-          placeholder="搜索名称/型号"
+          placeholder="搜索名称 / 节点 ID / 硬件档位"
           prefix-icon="Search"
           clearable
           class="search-input"
@@ -53,11 +53,28 @@
           <el-option label="离线" value="offline" />
         </el-select>
         
-        <!-- 型号选项来自**当前页**的 model 去重 (服务端无独立 facet 端点)。
-             不是全库清单, 因此改选型号后需用搜索框做全库检索。 -->
-        <el-select v-model="modelFilter" placeholder="型号筛选" clearable style="min-width: 120px;">
-          <el-option v-for="model in modelOptions" :key="model" :label="model" :value="model" />
+        <!-- 硬件档位选项来自档位目录（/api/v1/device-profiles），另合成「待识别（unknown）」。
+             目录加载失败时禁用下拉并显示重试入口，不渲染空下拉。 -->
+        <el-select
+          v-model="profileFilter"
+          :placeholder="profileCatalogError ? '档位目录加载失败' : '硬件档位筛选'"
+          clearable
+          :disabled="!profileCatalogReady"
+          :loading="profileCatalogLoading"
+          style="min-width: 160px;"
+          data-testid="node-profile-filter"
+        >
+          <el-option
+            v-for="option in profileOptions"
+            :key="option.value"
+            :label="option.label"
+            :value="option.value"
+          />
         </el-select>
+        <span v-if="profileCatalogError" class="catalog-error" data-testid="node-profile-catalog-error">
+          {{ profileCatalogError }}
+          <el-button link type="primary" data-testid="node-profile-catalog-retry" @click="retryProfileCatalog">重试</el-button>
+        </span>
       </div>
       
       <div class="toolbar-right">
@@ -85,7 +102,7 @@
       <span class="active-filters-label">当前筛选：</span>
       <el-tag v-if="searchKeyword" closable @close="searchKeyword = ''">关键词：{{ searchKeyword }}</el-tag>
       <el-tag v-if="statusFilter" closable @close="statusFilter = ''">状态：{{ statusFilter === 'online' ? '在线' : '离线' }}</el-tag>
-      <el-tag v-if="modelFilter" closable @close="modelFilter = ''">型号：{{ modelFilter }}</el-tag>
+      <el-tag v-if="profileFilter" closable @close="profileFilter = ''">硬件档位：{{ selectedProfileLabel }}</el-tag>
       <el-button text type="primary" @click="clearFilters">清除全部</el-button>
     </div>
 
@@ -180,8 +197,9 @@
     <OTAForm
       :visible="otaDialogVisible"
       :collector-id="otaNode.node_id"
-      :collector-model="otaNode.model"
       :current-firmware-version="otaNode.firmware_version"
+      :hw-profile="otaNode.hw_profile || ''"
+      :hw-source="otaNode.hw_source || ''"
       @success="handleOTASuccess"
       @update:visible="otaDialogVisible = $event"
     />
@@ -211,8 +229,10 @@ import { useNodeList } from './composables/useNodeList'
  */
 const {
   currentPage, pageSize, total, viewMode,
-  searchKeyword, statusFilter, modelFilter,
-  hasActiveFilters, modelOptions, filteredNodes, stats,
+  searchKeyword, statusFilter, profileFilter,
+  profileOptions, profileCatalogReady, profileCatalogLoading, profileCatalogError,
+  selectedProfileLabel, retryProfileCatalog,
+  hasActiveFilters, filteredNodes, stats,
   loading, refreshing,
   addDialogVisible, addForm, addSubmitting,
   otaDialogVisible, otaNode,
@@ -334,6 +354,11 @@ const {
 .active-filters-label {
   color: var(--el-text-color-secondary);
   font-size: 13px;
+}
+
+.catalog-error {
+  font-size: 12px;
+  color: var(--el-color-danger);
 }
 
 /* 卡片网格 */

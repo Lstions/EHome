@@ -1128,13 +1128,29 @@ describe('firmwareApi', () => {
     sessionStorage.clear()
   })
 
-  it('getList returns list', async () => {
-    mockClient.get.mockResolvedValue({ data: [{ id: 1, version: '1.0' }] })
-    // M0 契约：model/status 参数已删除，改为 chip/flash_mb/channel/q/node_id
-    const res = await firmwareApi.getList({ chip: 'esp32s3' })
+  it('getList returns list and forwards profile/channel/q/node_id/include_withdrawn', async () => {
+    mockClient.get.mockResolvedValue({ data: [{ id: 1, version: '1.0', profile: 's3p-n16' }] })
+    const res = await firmwareApi.getList({
+      profile: 's3p-n16',
+      node_id: 'F0F5BD02F35C',
+      channel: 'stable',
+      q: '3.1',
+      include_withdrawn: true,
+    })
     expect(res.list).toHaveLength(1)
+    expect(res.list[0].profile).toBe('s3p-n16')
     expect(res.total).toBe(1)
-    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/firmwares', { params: { chip: 'esp32s3' } })
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/firmwares', {
+      params: { profile: 's3p-n16', node_id: 'F0F5BD02F35C', channel: 'stable', q: '3.1', include_withdrawn: true },
+    })
+  })
+
+  it('getList 兼容窗口仍接受已弃用的 chip/flash_mb 参数', async () => {
+    mockClient.get.mockResolvedValue({ data: [{ id: 2, version: '2.0.0', profile: 'c6-n8' }] })
+    await firmwareApi.getList({ chip: 'esp32c6', flash_mb: 8 })
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/firmwares', {
+      params: { chip: 'esp32c6', flash_mb: 8 },
+    })
   })
 
   it('getList with null data returns empty', async () => {
@@ -1190,6 +1206,28 @@ describe('firmwareApi', () => {
     expect(mockClient.post).toHaveBeenCalledWith('/api/v1/firmwares/7/download-ticket')
     expect(ticket.url).toContain('signature=s')
     expect(ticket.expires_at).toBe('2026-11-19T12:00:00Z')
+  })
+})
+
+// ─── device profiles ───
+import { deviceProfileApi } from '../deviceProfile'
+
+describe('deviceProfileApi', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('list GET /api/v1/device-profiles 返回目录数组', async () => {
+    const profiles = [{ id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' }]
+    mockClient.get.mockResolvedValue({ data: profiles })
+    const res = await deviceProfileApi.list()
+    expect(res).toEqual(profiles)
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/device-profiles')
+  })
+
+  it('list 对非数组/缺 id 的异常响应 fail-closed 为空数组', async () => {
+    mockClient.get.mockResolvedValue({ data: null })
+    expect(await deviceProfileApi.list()).toEqual([])
+    mockClient.get.mockResolvedValue({ data: [null, { id: '' }, { id: 'c6-n8' }] })
+    expect(await deviceProfileApi.list()).toEqual([{ id: 'c6-n8' }])
   })
 })
 
@@ -1287,11 +1325,23 @@ describe('nodeApi', () => {
     expect(res.page_size).toBe(10)
   })
 
-  it('getList 转发服务端筛选参数 (search/status/model)', async () => {
+  it('getList 转发服务端筛选参数 (search/status/profile/unknown)', async () => {
     mockClient.get.mockResolvedValue({ data: { items: [], total: 0 } })
-    await nodeApi.getList({ search: 'esp32', status: 'online', model: 'ESP32-C6', page: 2 })
+    await nodeApi.getList({ search: 's3p', status: 'online', profile: 's3p-n16', page: 2 })
     expect(mockClient.get).toHaveBeenCalledWith('/api/v1/nodes', {
-      params: { search: 'esp32', status: 'online', model: 'ESP32-C6', page: 2 },
+      params: { search: 's3p', status: 'online', profile: 's3p-n16', page: 2 },
+    })
+    await nodeApi.getList({ profile: 'unknown', page: 1 })
+    expect(mockClient.get).toHaveBeenLastCalledWith('/api/v1/nodes', {
+      params: { profile: 'unknown', page: 1 },
+    })
+  })
+
+  it('getList 兼容窗口仍接受旧 model 参数', async () => {
+    mockClient.get.mockResolvedValue({ data: { items: [], total: 0 } })
+    await nodeApi.getList({ model: 'ESP32-C6', page: 1 })
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/nodes', {
+      params: { model: 'ESP32-C6', page: 1 },
     })
   })
 

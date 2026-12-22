@@ -3,14 +3,15 @@ import type { Firmware, FirmwareListParams } from '@/api/firmware'
 /**
  * 固件页的筛选条件与分页口径（纯函数，便于单测；组件只做绑定）。
  *
- * 筛选字段与后端 §4.3 契约一一对应：`node_id` / `chip` / `flash_mb` / `channel` /
- * `q` / `include_withdrawn`。旧的 `status` / `model` 已从契约删除，这里**不再出现**。
+ * 筛选字段与后端 §4.3 契约一一对应：`node_id` / `profile` / `channel` /
+ * `q` / `include_withdrawn`。主筛选改为硬件档位（目录 id），不再单独按
+ * chip/flash 过滤；旧的 `status` / `model` 已从契约删除，这里**不再出现**。
  */
 export interface FirmwareFilters {
   /** 按节点视角看兼容性（后端据此逐行给 compatible / reasons） */
   node_id: string
-  chip: string
-  flash_mb: string
+  /** 硬件档位目录 id（空串=全部） */
+  profile: string
   channel: string
   q: string
   include_withdrawn: boolean
@@ -19,8 +20,7 @@ export interface FirmwareFilters {
 export function createFirmwareFilters(): FirmwareFilters {
   return {
     node_id: '',
-    chip: '',
-    flash_mb: '',
+    profile: '',
     channel: '',
     q: '',
     include_withdrawn: false,
@@ -31,8 +31,7 @@ export function createFirmwareFilters(): FirmwareFilters {
 export function hasActiveFirmwareFilters(filters: FirmwareFilters): boolean {
   return Boolean(
     filters.node_id.trim() ||
-    filters.chip ||
-    filters.flash_mb ||
+    filters.profile ||
     filters.channel ||
     filters.q.trim()
   )
@@ -46,8 +45,7 @@ export function buildFirmwareListParams(filters: FirmwareFilters): FirmwareListP
   const params: FirmwareListParams = { include_withdrawn: filters.include_withdrawn }
   const nodeId = filters.node_id.trim()
   if (nodeId) params.node_id = nodeId
-  if (filters.chip) params.chip = filters.chip
-  if (filters.flash_mb) params.flash_mb = Number(filters.flash_mb)
+  if (filters.profile) params.profile = filters.profile
   const q = filters.q.trim()
   if (q) params.q = q
   if (filters.channel) params.channel = filters.channel

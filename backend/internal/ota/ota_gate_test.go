@@ -35,6 +35,8 @@ func newGateFixture(t *testing.T, nodeID string) (*gorm.DB, *Manager, *models.No
 		Model:           "esp32c6",
 		Platform:        firmwareid.ChipC6,
 		FirmwareVersion: "1.0.0",
+		HwProfile:       "c6-n8",
+		HwSource:        firmwareid.HwSourceReported,
 		HwFlashMB:       8,
 		HwPsram:         firmwareid.PSRAMNo,
 		Status:          "online",
@@ -51,6 +53,7 @@ func newGateFixture(t *testing.T, nodeID string) (*gorm.DB, *Manager, *models.No
 		Chip:          firmwareid.ChipC6,
 		FlashMB:       8,
 		Psram:         firmwareid.PSRAMNo,
+		Profile:       "c6-n8",
 		ModelKey:      "esp32c6-n8",
 		ElfSHA256:     strings.Repeat("a", 64),
 		Channel:       models.FirmwareChannelStable,
@@ -96,7 +99,7 @@ func countRows(t *testing.T, db *gorm.DB, model interface{}) int64 {
 // 这里断言的是 Manager 侧两条：typed GateError 可 errors.As；任务行与审计行都是 0。
 func TestCreateTaskWithOptions_RejectsWithoutRow(t *testing.T) {
 	db, mgr, _, fw := newGateFixture(t, "GATE-1")
-	if err := db.Model(&models.Firmware{}).Where("id = ?", fw.ID).Update("chip", firmwareid.ChipS3).Error; err != nil {
+	if err := db.Model(&models.Firmware{}).Where("id = ?", fw.ID).Update("profile", "s3-n8").Error; err != nil {
 		t.Fatalf("make firmware incompatible: %v", err)
 	}
 
@@ -128,8 +131,8 @@ func TestCreateTaskWithOptions_RejectsWithoutRow(t *testing.T) {
 // TestCreateTaskWithOptions_ForceDoesNotBypassHardware 守「force 仅 9/10」（方案 §2.4 R5）。
 func TestCreateTaskWithOptions_ForceDoesNotBypassHardware(t *testing.T) {
 	db, mgr, node, fw := newGateFixture(t, "GATE-2")
-	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_flash_mb", 0).Error; err != nil {
-		t.Fatalf("clear node flash profile: %v", err)
+	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_source", "unknown").Error; err != nil {
+		t.Fatalf("mark node hardware unknown: %v", err)
 	}
 
 	_, err := mgr.CreateTaskWithOptions(CreateTaskOptions{
@@ -298,6 +301,7 @@ func TestAutoRollbackUsesSystemSource(t *testing.T) {
 	now := time.Now()
 	node := &models.Node{
 		NodeID: "GATE-7", Platform: firmwareid.ChipC6, FirmwareVersion: "1.0.0",
+		HwProfile: "c6-n8", HwSource: firmwareid.HwSourceReported,
 		HwFlashMB: 8, HwPsram: firmwareid.PSRAMNo, Status: "online",
 	}
 	if err := db.Create(node).Error; err != nil {
@@ -305,7 +309,7 @@ func TestAutoRollbackUsesSystemSource(t *testing.T) {
 	}
 	stable := &models.Firmware{
 		Version: "0.9.0", Checksum: "sum", URL: "http://example/old.bin", SizeBytes: 1024,
-		Chip: firmwareid.ChipC6, FlashMB: 8, Psram: firmwareid.PSRAMNo, ModelKey: "esp32c6-n8",
+		Chip: firmwareid.ChipC6, FlashMB: 8, Psram: firmwareid.PSRAMNo, Profile: "c6-n8", ModelKey: "esp32c6-n8",
 		ElfSHA256: strings.Repeat("b", 64), IdentityState: firmwareid.IdentityVerified,
 	}
 	if err := db.Create(stable).Error; err != nil {
@@ -383,7 +387,7 @@ func gateCounterValue(t *testing.T, name string, labels map[string]string) float
 func TestCreateTaskWithOptions_GateRejectionMetric(t *testing.T) {
 	db, mgr, node, fw := newGateFixture(t, "GATE-METRIC-1")
 	// 制造第 4 条（chip 不匹配）。
-	if err := db.Model(&models.Firmware{}).Where("id = ?", fw.ID).Update("chip", firmwareid.ChipS3).Error; err != nil {
+	if err := db.Model(&models.Firmware{}).Where("id = ?", fw.ID).Update("profile", "s3-n8").Error; err != nil {
 		t.Fatalf("make firmware incompatible: %v", err)
 	}
 
@@ -402,8 +406,8 @@ func TestCreateTaskWithOptions_GateRejectionMetric(t *testing.T) {
 	// 另一个 reason 是独立序列：这才让「按分支建看板」成立。
 	otherLabels := map[string]string{"reason": firmwareid.GateHardwareUnknown}
 	otherBefore := gateCounterValue(t, "ehome_ota_gate_rejected_total", otherLabels)
-	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_flash_mb", 0).Error; err != nil {
-		t.Fatalf("clear node flash profile: %v", err)
+	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_source", "unknown").Error; err != nil {
+		t.Fatalf("mark node hardware unknown: %v", err)
 	}
 	if _, err := mgr.CreateTaskWithOptions(CreateTaskOptions{NodeID: node.NodeID, FirmwareID: fw.ID}); err == nil {
 		t.Fatal("expected hardware-unknown rejection")
@@ -540,7 +544,7 @@ func seedPreviousSuccess(t *testing.T, db *gorm.DB, nodeID, version string) *mod
 	now := time.Now()
 	fw := &models.Firmware{
 		Version: version, Checksum: "sum", URL: "http://example/prev.bin", SizeBytes: 1024,
-		Chip: firmwareid.ChipC6, FlashMB: 8, Psram: firmwareid.PSRAMNo, ModelKey: "esp32c6-n8",
+		Chip: firmwareid.ChipC6, FlashMB: 8, Psram: firmwareid.PSRAMNo, Profile: "c6-n8", ModelKey: "esp32c6-n8",
 		ElfSHA256: strings.Repeat("c", 64), IdentityState: firmwareid.IdentityVerified,
 	}
 	if err := db.Create(fw).Error; err != nil {

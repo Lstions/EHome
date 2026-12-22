@@ -69,7 +69,7 @@ func usage() {
 		"       ehomectl retire-logical-device\n" +
 		retireUsageLine() +
 		firmwareUsage + "\n" +
-		"       ehomectl node hw set --id <node_id> --flash-mb 8|16 --psram yes|no\n" +
+		"       ehomectl node hw set --id <node_id> --profile <profile_id> [--flash-mb 8|16 --psram yes|no (deprecated)]\n" +
 		"       ehomectl node hw backfill\n" +
 		"       ehomectl ota gate-check --all | --node <node_id>\n" +
 		"       ehomectl command-intervals cleanup")

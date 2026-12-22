@@ -36,6 +36,7 @@ function makeFirmware(patch: Partial<Firmware> = {}): Firmware {
     size_bytes: 1024,
     url: '/api/v1/firmwares/1/download',
     created_at: '2026-11-18T00:00:00Z',
+    profile: 'c6-n8',
     chip: 'esp32c6',
     flash_mb: 8,
     psram: 'no',
@@ -52,13 +53,17 @@ describe('firmwarePage · 筛选参数', () => {
     expect(buildFirmwareListParams(createFirmwareFilters())).toEqual({ include_withdrawn: false })
   })
 
-  it('逐字段映射到契约参数（node_id/chip/flash_mb/channel/q）', () => {
-    const filters = { ...createFirmwareFilters(), node_id: ' F0F5BD02F35C ', chip: 'esp32s3', flash_mb: '16', channel: 'beta', q: ' s3p ', include_withdrawn: true }
+  it('筛选字段只含档位/渠道/关键词/节点（不再有 chip/flash_mb）', () => {
+    const filters = createFirmwareFilters()
+    expect(Object.keys(filters).sort()).toEqual(['channel', 'include_withdrawn', 'node_id', 'profile', 'q'])
+  })
+
+  it('逐字段映射到契约参数（node_id/profile/channel/q）', () => {
+    const filters = { ...createFirmwareFilters(), node_id: ' F0F5BD02F35C ', profile: 's3p-n16', channel: 'beta', q: ' s3p ', include_withdrawn: true }
     expect(buildFirmwareListParams(filters)).toEqual({
       include_withdrawn: true,
       node_id: 'F0F5BD02F35C',
-      chip: 'esp32s3',
-      flash_mb: 16,
+      profile: 's3p-n16',
       channel: 'beta',
       q: 's3p',
     })
@@ -134,7 +139,7 @@ describe('固件可选性（后端闸门 1/2 条的前端镜像）', () => {
 })
 
 describe('闸门原因与文案', () => {
-  it('10 条闸门机器码都有中文文案（附录 A 全覆盖）', () => {
+  it('10 条闸门机器码都有档位口径的中文文案（机器码保持不变）', () => {
     const codes = [
       'OTA_GATE_WITHDRAWN',
       'OTA_GATE_FIRMWARE_UNVERIFIED',
@@ -148,11 +153,18 @@ describe('闸门原因与文案', () => {
       'OTA_GATE_BELOW_MIN_VERSION',
     ]
     for (const code of codes) {
-      expect(FIRMWARE_ERROR_TEXT[code] ?? code).toBeTruthy()
       const text = describeGateReasons([code])[0]
       expect(text, code + ' 缺少可读文案').toBeTruthy()
       expect(text).not.toBe(code)
     }
+    expect(describeGateReasons(['OTA_GATE_MODEL_MISMATCH'])[0]).toContain('芯片平台')
+    expect(describeGateReasons(['OTA_GATE_MODEL_MISMATCH'])[0]).toContain('硬件档位')
+    expect(describeGateReasons(['OTA_GATE_FLASH_MISMATCH'])[0]).toContain('硬件档位')
+    // 待识别档位不再给出已弃用的旧 CLI 参数
+    const hardwareText = describeGateReasons(['OTA_GATE_HARDWARE_UNKNOWN'])[0]
+    expect(hardwareText).not.toContain('--flash-mb')
+    expect(hardwareText).not.toContain('--psram')
+    expect(hardwareText).toContain('档位')
   })
 
   it('身份未验证的闸门文案指向 .ehfw，不再指回已废弃的 .meta.json', () => {
@@ -172,7 +184,7 @@ describe('闸门原因与文案', () => {
 })
 
 describe('上传与撤回/删除的错误文案', () => {
-  it('6 条 FW_PKG_* 都有逐字文案，且指向可执行的下一步（§5.3 建议列）', () => {
+  it('6 条 FW_PKG_* + 5 条身份/档位新错误码都有逐字文案，且指向可执行的下一步', () => {
     const codes = [
       'FW_PKG_REQUIRED',
       'FW_PKG_INVALID',
@@ -180,6 +192,11 @@ describe('上传与撤回/删除的错误文案', () => {
       'FW_PKG_DIGEST_MISMATCH',
       'FW_PKG_CONFLICT',
       'FW_PKG_TOO_LARGE',
+      'FW_IDENTITY_MISSING',
+      'FW_IDENTITY_INVALID',
+      'FW_IDENTITY_CONFLICT',
+      'FW_PROFILE_UNSUPPORTED',
+      'FW_VERSION_DUPLICATE',
     ]
     for (const code of codes) {
       expect(FIRMWARE_ERROR_TEXT[code], code + ' 缺少文案').toBeTruthy()
@@ -191,6 +208,13 @@ describe('上传与撤回/删除的错误文案', () => {
     // 档位冲突：保留「不一致」这个事实描述
     expect(uploadErrorMessage({ errorCode: 'FW_PKG_CONFLICT' })).toContain('不一致')
     expect(uploadErrorMessage({ errorCode: 'FW_PKG_INVALID' })).toContain('verify')
+    // 与 18 步判定链不一致的旧文案重写：既不是包也不是裸镜像
+    const notImage = FIRMWARE_ERROR_TEXT.FW_NOT_IMAGE
+    expect(notImage).toContain('.ehfw')
+    expect(notImage).toContain('0xE9')
+    expect(FIRMWARE_ERROR_TEXT.FW_CHIP_UNSUPPORTED).toContain('硬件档位目录')
+    expect(FIRMWARE_ERROR_TEXT.FW_FLASH_UNSUPPORTED).toContain('硬件档位目录')
+    expect(FIRMWARE_ERROR_TEXT.FW_PROFILE_UNSUPPORTED).toContain('档位目录')
   })
 
   it('未知错误码退回服务端 message，再退回兜底', () => {
@@ -211,10 +235,10 @@ describe('上传与撤回/删除的错误文案', () => {
 })
 
 describe('展示字段', () => {
-  it('档位优先 model_key，profile 不同时两者都显示', () => {
-    expect(firmwareProfileText(makeFirmware())).toBe('esp32c6-n8 / c6-n8')
-    expect(firmwareProfileText(makeFirmware({ build_profile: '' }))).toBe('esp32c6-n8')
-    expect(firmwareProfileText(makeFirmware({ model_key: '', build_profile: 's3p-n16' }))).toBe('s3p-n16')
+  it('档位以 profile 为准；旧行无 profile 返回空串（UI 显示未知档位）', () => {
+    expect(firmwareProfileText(makeFirmware())).toBe('c6-n8')
+    expect(firmwareProfileText(makeFirmware({ profile: '', build_profile: 'c6-n8', model_key: 'esp32c6-n8' }))).toBe('')
+    expect(firmwareProfileText(makeFirmware({ profile: 's3p-n16', model_key: 'x', build_profile: 'y' }))).toBe('s3p-n16')
   })
 
   it('channel 未知时不显示英文枚举名', () => {

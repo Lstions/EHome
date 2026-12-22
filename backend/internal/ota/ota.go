@@ -552,6 +552,7 @@ func NewCompatRequest(node *models.Node, firmware *models.Firmware, source strin
 	req := firmwareid.CompatRequest{
 		Firmware: firmwareid.FirmwareFacts{
 			ID:             firmware.ID,
+			Profile:        firmware.Profile,
 			ModelKey:       firmware.ModelKey,
 			Chip:           firmware.Chip,
 			FlashMB:        firmware.FlashMB,
@@ -567,6 +568,8 @@ func NewCompatRequest(node *models.Node, firmware *models.Firmware, source strin
 	if node != nil {
 		req.Node = firmwareid.NodeHardware{
 			NodeID:   node.NodeID,
+			Profile:  node.HwProfile,
+			HwSource: node.HwSource,
 			Platform: node.Platform,
 			FlashMB:  node.HwFlashMB,
 			Psram:    node.HwPsram,
@@ -587,6 +590,8 @@ func (m *Manager) createTaskRecord(opts CreateTaskOptions, firmware *models.Firm
 		NodeID:      opts.NodeID,
 		FirmwareID:  opts.FirmwareID,
 		ToVersion:   firmware.Version,
+		ToProfile:   firmware.Profile,
+		ToElfSHA256: firmware.ElfSHA256,
 		Status:      StatusPending,
 		Progress:    0,
 		Forced:      forced,
@@ -953,9 +958,12 @@ func (m *Manager) HandleOtaProgress(deviceID string, payload []byte) {
 		// downloading → installing (could also be after verifying, but that's a server-only state)
 		task.Status = StatusInstalling
 	case WireSuccess:
-		task.Status = StatusSuccess
+		// §3.6：wire status=2 不再直接置任务 success；只更新进度并保持非终态，
+		// 终态统一由 Hello 对账（版本 + elf_sha256 + profile）产生。
+		task.Status = originalStatus
 		task.Progress = 100
-		task.CompletedAt = &now
+		logger.Warnf("[%s] OtaProgress status=2 ignored for terminal transition (ota_id=%s, status=%s); awaiting Hello reconciliation",
+			deviceID, taskID, originalStatus)
 	case WireFailed:
 		task.Status = StatusFailed
 		if errorMsg != "" {
@@ -1018,18 +1026,35 @@ const helloCompletionErrorMsg = "auto-completed via Hello"
 // （§6.6 自己写明的兜底路径）。
 var rollbackDetectableStates = []string{StatusVerifying, StatusInstalling}
 
-// HandleHelloOTACompletion reconciles in-flight OTA tasks when a device Hello reports
-// its running firmware version (docs §6.2 / §6.4.3 / §6.6).
-//
-// 三条出口：
-//  1. 版本相等且任务**已离开 pending** → 条件更新为 success（补完成，AC-10）；
-//  2. 版本相等但仍是 pending → 只记日志，不判成功（从未开始的任务不能凭版本相等成功）；
-//  3. 版本不相等 → 设备回滚识别：已进入写入阶段 + 当前版本 == 上一个成功版本
-//     → 条件更新为 failed(device rolled back)，且不触发 AutoRollback（§6.6）。
-//
-// 用条件更新（WHERE id + node_id + status）而不是整行 Save：读与写之间设备可能
-// 又推进了状态，RowsAffected != 1 时绝不覆盖（AC-10 的并发判据）。
+// HelloOTAIdentity 是 Hello 字段组 10–13 提供的运行身份（仅当字段组存在时 GroupPresent=true）。
+type HelloOTAIdentity struct {
+	GroupPresent bool
+	Profile      string
+	ElfSHA256    string // 64 位小写 hex
+}
+
+const errorMsgBuildIdentityMismatch = "device build identity mismatch"
+
+// HandleHelloOTACompletion 保留旧签名（无 Hello 身份字段组的旧固件）→ 版本号兜底。
 func (m *Manager) HandleHelloOTACompletion(collectorID string, deviceID, firmwareVersion string) {
+	m.HandleHelloOTACompletionWithIdentity(collectorID, deviceID, firmwareVersion, HelloOTAIdentity{})
+}
+
+// HandleHelloOTACompletionWithIdentity reconciles in-flight OTA tasks when a device Hello reports
+// its running firmware version (and optional identity group 10–13).
+//
+// 成功条件（§3.6）：
+//   - 版本相等且任务已离开 pending；
+//   - 字段组存在且 task.ToElfSHA256 非空时要求 elf 匹配；空快照跳过 elf 比对并告警；
+//   - 字段组存在且 task.ToProfile 非空时要求 hello.hw_profile 等于快照；
+//   - 字段 13 缺失（旧固件）时保留版本号判定。
+//
+// 失败：进入 verifying/installing 后，版本相等但 elf 与非空快照不一致 → failed
+// 并记录 "device build identity mismatch"；下载阶段不触发该失败。
+//
+// 用条件更新（WHERE id + node_id + status）而不是整行 Save：并发下 RowsAffected != 1
+// 时绝不覆盖（AC-10）。
+func (m *Manager) HandleHelloOTACompletionWithIdentity(collectorID string, deviceID, firmwareVersion string, identity HelloOTAIdentity) {
 	if collectorID == "" {
 		return
 	}
@@ -1054,6 +1079,30 @@ func (m *Manager) HandleHelloOTACompletion(collectorID string, deviceID, firmwar
 		logger.Warnf("[%s] OTA %s not completed via Hello: task never left pending (reason=hello_without_progress)",
 			deviceID, task.OtaID)
 		return
+	}
+
+	if identity.GroupPresent {
+		if task.ToElfSHA256 != "" && identity.ElfSHA256 != task.ToElfSHA256 {
+			if slices.Contains(rollbackDetectableStates, task.Status) {
+				m.failHelloCompletion(&task, deviceID, errorMsgBuildIdentityMismatch)
+				return
+			}
+			logger.Warnf("[%s] OTA %s Hello completion deferred: device elf_sha256 %s… != task snapshot %s… (status=%s)",
+				deviceID, task.OtaID, shortHex(identity.ElfSHA256), shortHex(task.ToElfSHA256), task.Status)
+			return
+		}
+		if task.ToElfSHA256 == "" {
+			logger.Warnf("[%s] OTA %s has empty to_elf_sha256 snapshot; skipping elf comparison and falling back to version reconciliation",
+				deviceID, task.OtaID)
+		}
+		if task.ToProfile != "" && identity.Profile != task.ToProfile {
+			logger.Warnf("[%s] OTA %s Hello completion skipped: hello hw_profile %q != task to_profile %q",
+				deviceID, task.OtaID, identity.Profile, task.ToProfile)
+			return
+		}
+		if task.ToProfile == "" {
+			logger.Warnf("[%s] OTA %s has empty to_profile snapshot; skipping profile comparison", deviceID, task.OtaID)
+		}
 	}
 
 	now := time.Now()
@@ -1086,6 +1135,46 @@ func (m *Manager) HandleHelloOTACompletion(collectorID string, deviceID, firmwar
 	}
 	logger.Infof("[%s] OTA %s auto-completed via Hello (firmware_version=%s)",
 		deviceID, task.OtaID, firmwareVersion)
+}
+
+// failHelloCompletion 把已进入写入阶段但运行构建身份不符的任务置 failed。
+func (m *Manager) failHelloCompletion(task *models.OTATask, deviceID, reason string) {
+	now := time.Now()
+	result := m.db.Model(&models.OTATask{}).
+		Where("id = ? AND node_id = ? AND status = ?", task.ID, task.NodeID, task.Status).
+		Updates(map[string]interface{}{
+			"status":       StatusFailed,
+			"error_msg":    reason,
+			"completed_at": &now,
+		})
+	if result.Error != nil {
+		logger.Errorf("[%s] OTA %s Hello failure reconcile failed: %v", deviceID, task.OtaID, result.Error)
+		return
+	}
+	if result.RowsAffected != 1 {
+		logger.Warnf("[%s] OTA %s Hello failure reconcile skipped: concurrent change (read_status=%s rows=%d)",
+			deviceID, task.OtaID, task.Status, result.RowsAffected)
+		return
+	}
+	if m.wsHub != nil {
+		m.wsHub.BroadcastEvent(events.OTAProgress, map[string]interface{}{
+			"ota_id":    task.OtaID,
+			"status":    StatusFailed,
+			"progress":  task.Progress,
+			"device_id": deviceID,
+			"reason":    "hello_identity_mismatch",
+		})
+	}
+	logger.Warnf("[%s] OTA %s failed: %s (snapshot elf=%s…, hello version=%s)",
+		deviceID, task.OtaID, reason, shortHex(task.ToElfSHA256), task.ToVersion)
+}
+
+// shortHex 只用于日志缩短 64 位摘要。
+func shortHex(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
 }
 
 // handleDeviceRollback 识别「设备自动回滚」（方案 §6.6）。

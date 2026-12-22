@@ -73,8 +73,8 @@ func TestGateRejectionMetric_HTTPPath(t *testing.T) {
 	r, db, _ := setupOTATestWithDownlink(t, &envelopeDownlinkStub{})
 	node := seedGateHTTPNode(t, db, "NODE-METRIC-GATE", "1.0.0")
 	fw := seedGateHTTPFirmware(t, db, gateFirmwareSeed{Version: "2.0.0"})
-	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_flash_mb", 0).Error; err != nil {
-		t.Fatalf("clear node flash profile: %v", err)
+	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_source", firmwareid.HwSourceUnknown).Error; err != nil {
+		t.Fatalf("mark node hardware unknown: %v", err)
 	}
 
 	labels := map[string]string{"reason": firmwareid.GateHardwareUnknown}

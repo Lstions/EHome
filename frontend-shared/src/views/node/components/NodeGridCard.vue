@@ -17,7 +17,7 @@
         </div>
         <div class="collector-meta">
           <h3>{{ nodeDisplayName(node) }}</h3>
-          <span class="model">{{ node.model || '未知型号' }}</span>
+          <span class="model" data-test="node-card-chip">芯片平台：{{ chipText }}</span>
         </div>
       </div>
       <div class="status-tag" :class="node.status">
@@ -32,9 +32,18 @@
         <span class="value">{{ node.node_id }}</span>
       </div>
       <div class="info-row">
-        <span class="label">固件版本</span>
+        <span class="label">硬件档位</span>
+        <span class="value" data-test="node-card-profile">{{ profileText }}</span>
+      </div>
+      <div class="info-row">
+        <span class="label">档位来源</span>
+        <span class="value">{{ sourceText }}</span>
+      </div>
+      <div class="info-row">
+        <span class="label">当前版本</span>
         <el-tag size="small">{{ node.firmware_version || '未知' }}</el-tag>
       </div>
+      <p v-if="mismatchHint" class="mismatch-hint" data-test="node-card-mismatch">{{ mismatchHint }}</p>
       <div class="info-row">
         <span class="label">连接质量</span>
         <div class="quality-bar" v-if="node.status === 'online'">
@@ -72,9 +81,17 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Cpu, Setting, Upload, Delete } from '@element-plus/icons-vue'
 import { nodeDisplayName } from '@/utils/nodeDisplay'
 import { getQualityColor } from '@/utils/theme'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
+import {
+  NODE_HW_MISMATCH_HINT,
+  hwSourceText,
+  nodeChipPlatformText,
+  nodeProfileLabel,
+} from '@/utils/deviceIdentity'
 import { formatRelativeTime } from '../nodeListFormat'
 
 /**
@@ -86,13 +103,23 @@ import { formatRelativeTime } from '../nodeListFormat'
  * 所以模板文本与拆分前逐字一致，可点击语义门禁（role/tabindex/aria-label/keydown）
  * 也仍然钉在同一个 <el-card> 开标签上。
  */
-defineProps<{ node: any }>()
+const props = defineProps<{ node: any }>()
 
 const emit = defineEmits<{
   (e: 'open', nodeId: string): void
   (e: 'quick-action', action: string, node: any): void
   (e: 'delete', node: any): void
 }>()
+
+const profileStore = useDeviceProfileStore()
+const chipText = computed(() => nodeChipPlatformText(props.node, profileStore.profiles))
+const profileText = computed(() =>
+  nodeProfileLabel(props.node?.hw_profile, profileStore.profiles, { catalogUnavailable: Boolean(profileStore.error) }),
+)
+const sourceText = computed(() => hwSourceText(props.node?.hw_source))
+const mismatchHint = computed(() =>
+  String(props.node?.hw_source || '').trim() === 'mismatch' ? NODE_HW_MISMATCH_HINT : '',
+)
 
 // 纯转发：行为与拆分前一致（路由跳转/开对话框/删除确认都由页面 composable 负责）。
 const goToDetail = (nodeId: string) => emit('open', nodeId)
@@ -202,6 +229,13 @@ const handleDelete = (node: any) => emit('delete', node)
 .info-row .value.time {
   color: var(--el-text-color-secondary);
   font-size: 12px;
+}
+
+.mismatch-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-color-warning);
 }
 
 .card-footer {

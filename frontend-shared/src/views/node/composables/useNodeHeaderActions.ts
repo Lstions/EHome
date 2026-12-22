@@ -115,7 +115,7 @@ export function useNodeHeaderActions(options: HeaderOptions) {
   }
 
   function handleOTASuccess() {
-    ElMessage.success('OTA 升级已完成')
+    ElMessage.success('设备已重启并上报新版本')
     showOTADialog.value = false
     void options.fetchDetail()
   }

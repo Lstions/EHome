@@ -67,22 +67,28 @@ void *heap_caps_malloc(size_t size, unsigned caps)
 }
 
 /* ==================================================================== */
-/* ota_local 假实现                                                      */
+/* ota_local 假实现（新契约：finish 只校验并输出身份；commit_boot 切分区）   */
 /* ==================================================================== */
 #define FAKE_PART_SIZE 65536u
 static uint32_t g_part_size;
 static bool g_http_busy;
 static bool g_local_open;
 static esp_err_t g_local_begin_err;
-static esp_err_t g_local_finish_err;
+static fw_validate_result_t g_finish_result;
+static esp_err_t g_commit_err;
 static bool g_fail_write;
 static uint32_t g_local_total;
 static uint32_t g_local_written;
 static uint8_t g_img[FAKE_PART_SIZE];
 static uint8_t g_local_sha[32];
 static char g_local_version[32];
+static const char *g_parsed_version = "3.1.0";
 static bool g_boot_set;
-static int g_begin_calls, g_write_calls, g_finish_calls, g_abort_calls;
+static bool g_commit_called;
+static bool g_mark_aborted_called;
+static int g_begin_calls, g_write_calls, g_finish_calls, g_abort_calls, g_commit_calls;
+static void (*g_during_finish_hook)(void);
+static void (*g_during_write_hook)(void);
 
 uint32_t ota_local_partition_size(void) { return g_part_size; }
 
@@ -111,6 +117,9 @@ esp_err_t ota_local_begin(uint64_t total_size, const uint8_t sha256[32],
 esp_err_t ota_local_write(const uint8_t *data, size_t len)
 {
     if (!g_local_open) return ESP_ERR_INVALID_STATE;
+    void (*whook)(void) = g_during_write_hook;
+    g_during_write_hook = NULL;
+    if (whook != NULL) whook();
     g_write_calls++;
     if (g_fail_write) {
         g_local_open = false;
@@ -125,15 +134,41 @@ esp_err_t ota_local_write(const uint8_t *data, size_t len)
     return ESP_OK;
 }
 
-esp_err_t ota_local_finish(void)
+fw_validate_result_t ota_local_finish(fw_image_identity_t *out_identity)
 {
     g_finish_calls++;
-    if (!g_local_open) return ESP_ERR_INVALID_STATE;
+    void (*hook)(void) = g_during_finish_hook;
+    g_during_finish_hook = NULL;
+    if (hook != NULL) hook();
+    if (out_identity != NULL) memset(out_identity, 0, sizeof *out_identity);
+    if (!g_local_open) return FW_VALIDATE_IMAGE_INVALID;
     g_local_open = false;
-    if (g_local_finish_err != ESP_OK) return g_local_finish_err;
-    if (g_local_written != g_local_total) return ESP_ERR_INVALID_SIZE;
+    if (g_finish_result != FW_VALIDATE_OK) return g_finish_result;
+    if (g_local_written != g_local_total) return FW_VALIDATE_SIZE_MISMATCH;
+    if (out_identity != NULL) {
+        strcpy(out_identity->profile, "s3p-n16");
+        snprintf(out_identity->version, sizeof out_identity->version, "%s",
+                 g_parsed_version != NULL ? g_parsed_version : "");
+        out_identity->chip_id = 9;
+        out_identity->flash_mb = 16;
+        out_identity->psram = true;
+    }
+    return FW_VALIDATE_OK;
+}
+
+esp_err_t ota_local_commit_boot(void)
+{
+    g_commit_calls++;
+    g_commit_called = true;
+    if (g_commit_err != ESP_OK) return g_commit_err;
     g_boot_set = true;
     return ESP_OK;
+}
+
+void ota_local_mark_aborted(void)
+{
+    g_mark_aborted_called = true;
+    g_local_open = false;
 }
 
 void ota_local_abort(void)
@@ -156,12 +191,18 @@ static void reset_fakes(void)
     g_http_busy = false;
     g_local_open = false;
     g_local_begin_err = ESP_OK;
-    g_local_finish_err = ESP_OK;
+    g_finish_result = FW_VALIDATE_OK;
+    g_commit_err = ESP_OK;
     g_fail_write = false;
     g_local_total = 0;
     g_local_written = 0;
     g_boot_set = false;
-    g_begin_calls = g_write_calls = g_finish_calls = g_abort_calls = 0;
+    g_commit_called = false;
+    g_mark_aborted_called = false;
+    g_during_finish_hook = NULL;
+    g_during_write_hook = NULL;
+    g_parsed_version = "3.1.0";
+    g_begin_calls = g_write_calls = g_finish_calls = g_abort_calls = g_commit_calls = 0;
     g_alloc_fail = false;
     g_alloc_calls = 0;
     g_alloc_caps = 0;
@@ -389,10 +430,11 @@ static void test_transfer_finish_and_sha(void)
     CHECK(st.state == BLE_OTA_STATE_DONE && st.last_error == 0 &&
           st.bytes_received == 2000 && st.bytes_written == 2000,
           "DONE status");
-    CHECK(g_boot_set && g_finish_calls == 1 && g_abort_calls == 0,
-          "boot partition set, no abort on success");
+    CHECK(g_boot_set && g_commit_called && g_finish_calls == 1 && g_abort_calls == 0,
+          "boot partition set via commit, no abort on success");
     CHECK(!ble_ota_active(), "inactive after done");
-    CHECK(strcmp(ble_ota_version(), "2.10.0") == 0, "version after finish");
+    CHECK(strcmp(ble_ota_version(), "3.1.0") == 0,
+          "version after finish is parsed image version");
     /* DONE 上 abort 不改状态 */
     ble_ota_abort();
     ble_ota_process_pending();
@@ -476,25 +518,39 @@ static void test_queue_full_and_finish_failures(void)
     CHECK(!g_boot_set, "no boot switch on END sha mismatch");
     ble_ota_process_pending();
 
-    /* 本地 finish 错误映射 */
-    struct { esp_err_t local_err; uint32_t expect_code; } cases[] = {
-        { ESP_ERR_INVALID_CRC, BLE_OTA_ERR_SHA_MISMATCH },
-        { ESP_ERR_INVALID_RESPONSE, BLE_OTA_ERR_IMAGE_INVALID },
-        { ESP_FAIL, BLE_OTA_ERR_FLASH_ERROR },
+    /* 统一校验结果 -> BLE last_error 12–18 对齐映射（确定性失败不切分区） */
+    struct { fw_validate_result_t vr; uint32_t expect_code; } cases[] = {
+        { FW_VALIDATE_NO_IDENTITY, BLE_OTA_ERR_IDENTITY_MISSING },
+        { FW_VALIDATE_IDENTITY_INVALID, BLE_OTA_ERR_IDENTITY_INVALID },
+        { FW_VALIDATE_IDENTITY_CONFLICT, BLE_OTA_ERR_IDENTITY_CONFLICT },
+        { FW_VALIDATE_PROFILE_MISMATCH, BLE_OTA_ERR_PROFILE_MISMATCH },
+        { FW_VALIDATE_HARDWARE_MISMATCH, BLE_OTA_ERR_HARDWARE_MISMATCH },
+        { FW_VALIDATE_VERSION_MISMATCH, BLE_OTA_ERR_VERSION_MISMATCH },
+        { FW_VALIDATE_SIZE_MISMATCH, BLE_OTA_ERR_SIZE_MISMATCH },
+        { FW_VALIDATE_SLOT_EXCEEDED, BLE_OTA_ERR_TOO_LARGE },
+        { FW_VALIDATE_SHA_MISMATCH, BLE_OTA_ERR_SHA_MISMATCH },
+        { FW_VALIDATE_IMAGE_INVALID, BLE_OTA_ERR_IMAGE_INVALID },
+        { FW_VALIDATE_IO_ERROR, BLE_OTA_ERR_FLASH_ERROR },
     };
     ble_ota_deinit();
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         reset_fakes();
         CHECK(ble_ota_init() == ESP_OK, "reinit for finish error case %u", (unsigned)i);
-        g_local_finish_err = cases[i].local_err;
+        g_finish_result = cases[i].vr;
         CHECK(ble_ota_begin(100, sha, "v", NULL) == ESP_OK, "begin finish err case");
         CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push finish err case");
         esp_err_t ferr = ble_ota_finish();
-        CHECK(ferr == cases[i].local_err, "local finish error propagated");
+        CHECK(ferr != ESP_OK, "validation error propagated (case %u)", (unsigned)i);
         ble_ota_status(&st);
         CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == cases[i].expect_code,
-              "local finish error mapped to last_error %u", (unsigned)cases[i].expect_code);
-        CHECK(!g_boot_set, "no boot switch on local finish error");
+              "validation error mapped to last_error %u got %u",
+              (unsigned)cases[i].expect_code, (unsigned)st.last_error);
+        CHECK(!g_boot_set && !g_commit_called, "no boot switch on validation error");
+        /* OTA_END 重试：非接收态拒绝且不切分区 */
+        CHECK(ble_ota_finish() == ESP_ERR_INVALID_STATE, "OTA_END retry after error rejected");
+        ble_ota_status(&st);
+        CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == cases[i].expect_code &&
+              !g_commit_called, "retry does not overwrite ERROR or commit");
         ble_ota_deinit();
     }
 
@@ -582,7 +638,7 @@ static void test_timeout_and_abort(void)
     ble_ota_abort();
     ble_ota_process_pending();
 
-    /* ERROR 上 abort -> ABORTED（保留 last_error 供诊断） */
+    /* 终态 ERROR 上 abort 不改终态（状态只允许 RECEIVING→VERIFYING→DONE/ERROR/ABORTED） */
     CHECK(ble_ota_begin(200, sha, "err", NULL) == ESP_OK, "begin error then abort");
     CHECK(push_raw(0, g_payload, 10) == ESP_OK, "push 10");
     CHECK(push_raw(99, g_payload, 10) == ESP_ERR_INVALID_STATE, "force offset mismatch");
@@ -591,9 +647,9 @@ static void test_timeout_and_abort(void)
           "error before abort");
     ble_ota_abort();
     ble_ota_status(&st);
-    CHECK(st.state == BLE_OTA_STATE_ABORTED &&
+    CHECK(st.state == BLE_OTA_STATE_ERROR &&
           st.last_error == BLE_OTA_ERR_OFFSET_MISMATCH,
-          "abort from ERROR -> ABORTED keeps last_error");
+          "abort on terminal ERROR is no-op (keeps last_error)");
     ble_ota_process_pending();
 
     /* begin 时仍有挂起 abort 请求：内部先清旧句柄再开新会话。 */
@@ -605,6 +661,127 @@ static void test_timeout_and_abort(void)
     CHECK(g_abort_calls == abort_before + 1, "pending abort cleared once");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_RECEIVING, "new session is receiving");
+    ble_ota_deinit();
+}
+
+/* 验证中 abort/disconnect、切换前后 abort、commit 失败、OTA_END 重试。 */
+static bool g_hook_saw_verifying;
+static bool g_hook_saw_still_verifying_after_abort;
+static void hook_abort_during_drain(void)
+{
+    ble_ota_abort();   /* 排空队列期间 disconnect */
+}
+
+static void hook_abort_during_verify(void)
+{
+    ble_ota_status_t st;
+    ble_ota_status(&st);
+    g_hook_saw_verifying = (st.state == BLE_OTA_STATE_VERIFYING);
+    ble_ota_abort();   /* 模拟 disconnect/OTA_ABORT：只置原子中止标志 */
+    ble_ota_status(&st);
+    g_hook_saw_still_verifying_after_abort = (st.state == BLE_OTA_STATE_VERIFYING);
+}
+
+static void test_verifying_abort_disconnect_and_commit(void)
+{
+    uint8_t sha[32] = {0};
+    make_payload(400, 9);
+
+    /* 1) 验证中 abort/disconnect：不直接改终态；由 finish_checked 落 ABORTED，不切分区 */
+    start_case();
+    CHECK(ble_ota_begin(100, sha, "3.1.0", NULL) == ESP_OK, "begin verify abort");
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
+    g_hook_saw_verifying = false;
+    g_hook_saw_still_verifying_after_abort = false;
+    g_during_finish_hook = hook_abort_during_verify;
+    CHECK(ble_ota_finish_checked(NULL) == ESP_ERR_INVALID_STATE,
+          "aborted during verify -> INVALID_STATE");
+    CHECK(g_hook_saw_verifying, "abort callback observed VERIFYING state");
+    CHECK(g_hook_saw_still_verifying_after_abort,
+          "abort during VERIFYING only sets flag (state not overwritten)");
+    ble_ota_status_t st;
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ABORTED, "finish_checked lands ABORTED");
+    CHECK(g_finish_calls == 1 && !g_commit_called && !g_boot_set,
+          "no boot partition switch when aborted during verify");
+    CHECK(g_mark_aborted_called, "ota_local_mark_aborted called");
+    /* OTA_END 重试：状态保持 ABORTED，不再切分区 */
+    CHECK(ble_ota_finish_checked(NULL) == ESP_ERR_INVALID_STATE,
+          "OTA_END retry after ABORTED rejected");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ABORTED && g_finish_calls == 1 && !g_boot_set,
+          "retry leaves ABORTED and boot untouched");
+    ble_ota_deinit();
+
+    /* 1b) 队列排空阶段 abort/disconnect（VERIFYING 已置、ota_local_finish 未开始）：
+     * 只置标志，由 finish_checked 落 ABORTED，不切启动分区。 */
+    start_case();
+    CHECK(ble_ota_begin(200, sha, "3.1.0", NULL) == ESP_OK, "begin drain abort");
+    CHECK(push_raw(0, g_payload, 200) == ESP_OK, "push 200 (queued)");
+    g_during_write_hook = hook_abort_during_drain;
+    CHECK(ble_ota_finish_checked(NULL) == ESP_ERR_INVALID_STATE,
+          "abort during drain -> INVALID_STATE");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ABORTED, "abort during drain lands ABORTED");
+    CHECK(g_finish_calls == 0 && !g_commit_called && !g_boot_set,
+          "no validation/commit after abort during drain");
+    CHECK(g_mark_aborted_called, "mark_aborted called after drain abort");
+    ble_ota_deinit();
+
+    /* 2) 验证中 disconnect 且校验失败：中止优先落 ABORTED，仍不切分区 */
+    start_case();
+    CHECK(ble_ota_begin(100, sha, "3.1.0", NULL) == ESP_OK, "begin verify abort+fail");
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
+    g_finish_result = FW_VALIDATE_PROFILE_MISMATCH;
+    g_during_finish_hook = hook_abort_during_verify;
+    CHECK(ble_ota_finish_checked(NULL) == ESP_ERR_INVALID_STATE,
+          "abort wins over validation failure");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ABORTED && !g_commit_called && !g_boot_set,
+          "aborted+failure -> ABORTED, no boot switch");
+    ble_ota_deinit();
+
+    /* 3) 校验失败（未中止）：ERROR + 具体码，不切分区 */
+    start_case();
+    CHECK(ble_ota_begin(100, sha, "3.1.0", NULL) == ESP_OK, "begin verify fail");
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
+    g_finish_result = FW_VALIDATE_VERSION_MISMATCH;
+    CHECK(ble_ota_finish_checked(NULL) != ESP_OK, "validation failure propagated");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ERROR &&
+          st.last_error == BLE_OTA_ERR_VERSION_MISMATCH &&
+          !g_commit_called && !g_boot_set, "ERROR/17, no boot switch");
+    ble_ota_deinit();
+
+    /* 4) 切换启动分区已完成后的迟到 abort 不得覆盖 DONE */
+    start_case();
+    CHECK(ble_ota_begin(100, sha, "begin-ver", NULL) == ESP_OK, "begin late abort");
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
+    CHECK(ble_ota_finish_checked(NULL) == ESP_OK, "finish switches boot");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_DONE && g_boot_set && g_commit_called,
+          "DONE after commit");
+    CHECK(strcmp(ble_ota_version(), "3.1.0") == 0, "parsed version restored on DONE");
+    ble_ota_abort();  /* 迟到 abort */
+    ble_ota_process_pending();
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_DONE && !g_mark_aborted_called,
+          "late abort after DONE is ignored");
+    CHECK(ble_ota_finish_checked(NULL) == ESP_ERR_INVALID_STATE,
+          "repeated OTA_END on DONE rejected");
+    CHECK(g_commit_calls == 1 && g_boot_set, "no second boot switch");
+    ble_ota_deinit();
+
+    /* 5) commit_boot 失败：ERROR/FLASH，不声称 DONE */
+    start_case();
+    CHECK(ble_ota_begin(100, sha, "3.1.0", NULL) == ESP_OK, "begin commit fail");
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
+    g_commit_err = ESP_FAIL;
+    CHECK(ble_ota_finish_checked(NULL) == ESP_FAIL, "commit failure propagated");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ERROR &&
+          st.last_error == BLE_OTA_ERR_FLASH_ERROR && !g_boot_set,
+          "commit failure -> ERROR/FLASH, no boot switch");
     ble_ota_deinit();
 }
 
@@ -651,6 +828,7 @@ int main(void)
     test_ring_wrap();
     test_queue_full_and_finish_failures();
     test_timeout_and_abort();
+    test_verifying_abort_disconnect_and_commit();
     test_local_begin_errors();
     if (g_failures != 0) {
         printf("ble_ota_tests: %d failure(s)\n", g_failures);

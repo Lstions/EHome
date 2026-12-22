@@ -377,7 +377,20 @@ describe('OTA BULK 数据包与分块', () => {
     expect(normalizeSha256Hex(SHA.toUpperCase())).toBe(SHA)
     expect(() => normalizeSha256Hex('zz')).toThrow(BleError)
     expect(otaErrorLabel(0)).toBe('无错误')
-    expect(otaErrorLabel(9)).toContain('9')
+    expect(otaErrorLabel(3)).toContain('分区容量')
+    expect(otaErrorLabel(6)).toContain('SHA-256')
+    expect(otaErrorLabel(7)).toContain('镜像')
+    expect(otaErrorLabel(11)).toContain('尚未传完')
+    const newCodes = [12, 13, 14, 15, 16, 17, 18]
+    for (const code of newCodes) {
+      const label = otaErrorLabel(code)
+      expect(label, '新错误码 ' + code + ' 需要中文文案').not.toContain('设备错误码')
+      expect(/[\u4e00-\u9fa5]/.test(label)).toBe(true)
+    }
+    expect(otaErrorLabel(13)).toContain('身份块')
+    expect(otaErrorLabel(15)).toContain('档位')
+    expect(otaErrorLabel(9)).toContain('超时')
+    expect(otaErrorLabel(99)).toContain('设备错误码 99')
     expect(isOtaOpcode(0x40)).toBe(true)
     expect(isOtaOpcode(0x43)).toBe(true)
     expect(isOtaOpcode(0x30)).toBe(false)
@@ -593,6 +606,100 @@ describe('runOtaUpload 窗口流控与状态机', () => {
       code: 'protocol-error',
     })
     expect(wrongBytes.abortCalls).toEqual(['abort'])
+  })
+
+  it('OTA_END verified=0 失败响应：追加一次 OTA_STATUS 读取按 last_error 映射文案', async () => {
+    const h = makeHarness({
+      totalSize: 400,
+      chunkMax: 200,
+      windowBytes: 200,
+      onEnd: () => ({ verified: false, bytes: 400, version: '2.10.0' }),
+      onStatus: (sim) => ({
+        state: sim.endCalls.length > 0 ? OTA_STATE.ERROR : OTA_STATE.RECEIVING,
+        bytesReceived: sim.received,
+        bytesWritten: sim.written,
+        totalSize: sim.totalSize,
+        lastError: sim.endCalls.length > 0 ? 13 : 0,
+      }),
+    })
+    await expect(runOtaUpload(h.upload)).rejects.toMatchObject({
+      code: 'device-error',
+      detail: 'ota-verify-failed',
+      message: expect.stringContaining('固件身份块损坏'),
+    })
+    expect(h.abortCalls).toEqual(['abort'])
+    expect(h.sim.endCalls).toEqual([shaOf(h.source)])
+  })
+
+  it('OTA_END 返回错误短码：追加 OTA_STATUS 读取 last_error 映射新文案', async () => {
+    const h = makeHarness({
+      totalSize: 400,
+      chunkMax: 200,
+      windowBytes: 200,
+      onEnd: () => {
+        throw new BleError('device-error', 'image_invalid')
+      },
+      onStatus: (sim) => ({
+        state: sim.endCalls.length > 0 ? OTA_STATE.ERROR : OTA_STATE.RECEIVING,
+        bytesReceived: sim.received,
+        bytesWritten: sim.written,
+        totalSize: sim.totalSize,
+        lastError: sim.endCalls.length > 0 ? 16 : 0,
+      }),
+    })
+    await expect(runOtaUpload(h.upload)).rejects.toMatchObject({
+      code: 'device-error',
+      message: expect.stringContaining('镜像与设备硬件'),
+    })
+    expect(h.abortCalls).toEqual(['abort'])
+  })
+
+  it('OTA_END 失败后 OTA_STATUS 查询失败：退回通用错误（verified=0 / 原错误）', async () => {
+    const unverified = makeHarness({
+      totalSize: 400,
+      chunkMax: 200,
+      windowBytes: 200,
+      onEnd: () => ({ verified: false, bytes: 400, version: '2.10.0' }),
+      onStatus: (sim) => {
+        if (sim.endCalls.length > 0) throw new Error('status io error')
+        return {
+          state: OTA_STATE.RECEIVING,
+          bytesReceived: sim.received,
+          bytesWritten: sim.written,
+          totalSize: sim.totalSize,
+          lastError: 0,
+        }
+      },
+    })
+    await expect(runOtaUpload(unverified.upload)).rejects.toMatchObject({
+      code: 'device-error',
+      detail: 'ota-verify-failed',
+      message: expect.stringContaining('verified=0'),
+    })
+    expect(unverified.abortCalls).toEqual(['abort'])
+
+    const rejected = makeHarness({
+      totalSize: 400,
+      chunkMax: 200,
+      windowBytes: 200,
+      onEnd: () => {
+        throw new BleError('disconnected', '蓝牙连接已断开')
+      },
+      onStatus: (sim) => {
+        if (sim.endCalls.length > 0) throw new Error('status io error')
+        return {
+          state: OTA_STATE.RECEIVING,
+          bytesReceived: sim.received,
+          bytesWritten: sim.written,
+          totalSize: sim.totalSize,
+          lastError: 0,
+        }
+      },
+    })
+    await expect(runOtaUpload(rejected.upload)).rejects.toMatchObject({
+      code: 'disconnected',
+      message: '蓝牙连接已断开',
+    })
   })
 
   it('OTA_STATUS total_size 不一致或越界：protocol-error 并终止', async () => {

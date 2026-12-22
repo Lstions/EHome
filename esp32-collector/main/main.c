@@ -7,6 +7,7 @@
  */
 
 #include "app_state.h"
+#include "board_profile.h"
 #include "app_callbacks.h"
 #include "bus_manager.h"
 #include "hello_handshake.h"
@@ -24,6 +25,7 @@
 #include "scheduler.h"
 #include "sync_manager.h"
 #include "ota.h"
+#include "ota_local.h"   /* BLE OTA_END 真实版本 getter（ota_local_version） */
 #include "rgb_led.h"
 #include "factory_reset.h"
 #include "wifi_mgr.h"
@@ -54,6 +56,7 @@
 #include "nvs.h"
 #include "esp_ota_ops.h"
 #include "esp_log.h"
+#include "esp_app_desc.h"
 #include "esp_task_wdt.h"   /* 8.3: Task watchdog initialization */
 
 /* RGB LED pin differs by board: S3=GPIO48, C6=GPIO8 */
@@ -1259,6 +1262,20 @@ static esp_err_t ble_ops_info_get(void *ctx, ble_info_t *out)
     strlcpy(out->node_id, s->node_id, sizeof(out->node_id));
     strlcpy(out->hw_model, get_model_name(), sizeof(out->hw_model));
     strlcpy(out->fw_version, get_firmware_version(), sizeof(out->fw_version));
+    /* GET_INFO 字段 19：编译档位（旧固件缺失 ⇒ 前端禁用 BLE 升级）。 */
+    strlcpy(out->hw_profile, board_profile_compile_profile(), sizeof(out->hw_profile));
+    /* GET_INFO 字段 20：app descriptor 中的 ELF 摘要（32B → 64 位小写 hex）。 */
+    {
+        static const char kHex[] = "0123456789abcdef";
+        const esp_app_desc_t *desc = esp_app_get_description();
+        if (desc != NULL) {
+            for (int i = 0; i < 32; i++) {
+                out->fw_elf_sha256[i * 2] = kHex[(desc->app_elf_sha256[i] >> 4) & 0x0F];
+                out->fw_elf_sha256[i * 2 + 1] = kHex[desc->app_elf_sha256[i] & 0x0F];
+            }
+            out->fw_elf_sha256[64] = '\0';
+        }
+    }
     out->uptime_sec = app_state_uptime_sec_now();
     out->wifi_state = (uint8_t)wifi_mgr_get_state();
     out->link_state = ble_link_state_code();
@@ -1654,7 +1671,11 @@ static esp_err_t ble_ops_ota_end(void *ctx, const uint8_t *sha256_opt,
         memset(out, 0, sizeof *out);
         out->bytes = st.total_size;
         out->verified = 1;
-        const char *v = ble_ota_version();
+        /* OTA_END 回显从镜像解析出的真实版本（不再回显 OTA_BEGIN 入参）。 */
+        const char *v = ota_local_version();
+        if (v == NULL || v[0] == '\0') {
+            v = ble_ota_version();
+        }
         if (v != NULL) {
             strlcpy(out->version, v, sizeof out->version);
         }
@@ -1839,6 +1860,11 @@ void app_main(void)
         ESP_LOGW(TAG, "NVS unavailable: starting in degraded mode "
                       "(wifi/OTA/cert NVS reads will fail soft; partition preserved)");
     }
+
+    /* ---- Board profile (方案 §3.4)：Flash/NVS 初始化完成后探测运行时 Flash/PSRAM ----
+     * 必须在 Hello 启动前完成；编译档位来自构建期注入的身份块/CMake 事实。
+     * 运行时与编译档位不一致时如实上报并在所有 OTA 入口拒绝升级（fail-closed）。 */
+    board_profile_init();
 
     /* ---- OTA: boot validation ---- */
     /* 只**读**运行分区状态，不在这里确认（方案 §6.6）。

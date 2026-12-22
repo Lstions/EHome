@@ -324,6 +324,23 @@ def main() -> int:
     thr_all = json.loads(thr_path.read_text())
     defaults = thr_all.get("defaults", {})
 
+    # 内存门禁的 profile 键必须与档位目录（backend/internal/deviceprofile/profiles.json）
+    # 完全一致：缺项或多项都直接失败，防止新档位漏阈值或旧档位残留。
+    sys.path.insert(0, str(SCRIPT_DIR))
+    try:
+        import profile_catalog
+        catalog_ids = {item["id"] for item in profile_catalog.load_catalog()}
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: 无法读取档位目录: {exc}", file=sys.stderr)
+        return 2
+    budget_ids = set(thr_all.get("profiles", {}).keys())
+    if budget_ids != catalog_ids:
+        missing = sorted(catalog_ids - budget_ids)
+        extra = sorted(budget_ids - catalog_ids)
+        print("ERROR: mem_budget.json profiles 与档位目录不一致："
+              f"缺项={missing} 多项={extra}（目录={sorted(catalog_ids)}）", file=sys.stderr)
+        return 2
+
     map_path = find_map(PROJECT_DIR, args.profile or "", args.map)
     if map_path is None:
         print(f"ERROR: 找不到 {args.profile} 的 ehome_collector.map（可用 --map 指定）", file=sys.stderr)

@@ -58,6 +58,8 @@ frontend-shared/playwright-report/
 
 # Firmware binaries
 *.bin
+# 固件身份块黄金向量是可执行契约，随 protocol 入库；其余 .bin 产物忽略
+!protocol/firmware-identity/vectors/*.bin
 backend/firmwares/
 
 # Local dev runtime

@@ -75,6 +75,7 @@ func seedGateHTTPFirmware(t *testing.T, db *gorm.DB, seed gateFirmwareSeed) *mod
 		Chip:          seed.Chip,
 		FlashMB:       seed.FlashMB,
 		Psram:         seed.Psram,
+		Profile:       firmwareid.BuildProfile(seed.Chip, seed.FlashMB, seed.Psram == firmwareid.PSRAMYes),
 		ModelKey:      firmwareid.ModelKey(seed.Chip, seed.FlashMB),
 		ElfSHA256:     seed.Elf,
 		Channel:       seed.Channel,
@@ -102,6 +103,8 @@ func seedGateHTTPNode(t *testing.T, db *gorm.DB, nodeID, runningVersion string) 
 		Model:           "esp32c6",
 		Platform:        firmwareid.ChipC6,
 		FirmwareVersion: runningVersion,
+		HwProfile:       "c6-n8",
+		HwSource:        firmwareid.HwSourceReported,
 		HwFlashMB:       8,
 		HwPsram:         firmwareid.PSRAMNo,
 		Status:          "online",
@@ -168,9 +171,11 @@ func TestOTACreateTask_HardwareUnknownReturns409WithFix(t *testing.T) {
 	r, db, _ := setupOTATestWithDownlink(t, &envelopeDownlinkStub{})
 	fw := seedGateHTTPFirmware(t, db, gateFirmwareSeed{Version: "2.0.0"})
 	node := seedGateHTTPNode(t, db, "NODE-HW-UNKNOWN", "1.0.0")
-	// 制造「迁移后容量未识别」的真实形态（M0 迁移只能补 chip/psram）。
-	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Update("hw_flash_mb", 0).Error; err != nil {
-		t.Fatalf("clear node flash profile: %v", err)
+	// 制造「硬件档案未识别」形态：清零档位/来源与旧投影。
+	if err := db.Model(&models.Node{}).Where("id = ?", node.ID).Updates(map[string]interface{}{
+		"hw_profile": "", "hw_source": firmwareid.HwSourceUnknown, "hw_flash_mb": 0, "hw_psram": "",
+	}).Error; err != nil {
+		t.Fatalf("clear node hardware profile: %v", err)
 	}
 
 	w := httptest.NewRecorder()
@@ -193,8 +198,14 @@ func TestOTACreateTask_HardwareUnknownReturns409WithFix(t *testing.T) {
 	if env.Data.NodeHW.FlashMB != 0 {
 		t.Errorf("data.node_hw.flash_mb = %d, want 0", env.Data.NodeHW.FlashMB)
 	}
-	if !strings.Contains(env.Data.Fix, "ehomectl node hw set --id NODE-HW-UNKNOWN") {
-		t.Errorf("data.fix = %q, want the node hw set command", env.Data.Fix)
+	if env.Data.NodeHW.Profile != "" || env.Data.NodeHW.HwSource != "unknown" {
+		t.Errorf("data.node_hw profile/hw_source = %q/%q, want \"\"/unknown", env.Data.NodeHW.Profile, env.Data.NodeHW.HwSource)
+	}
+	if env.Data.Firmware.Profile != "c6-n8" {
+		t.Errorf("data.firmware.profile = %q, want c6-n8", env.Data.Firmware.Profile)
+	}
+	if !strings.Contains(env.Data.Fix, "ehomectl node hw set --id NODE-HW-UNKNOWN --profile") {
+		t.Errorf("data.fix = %q, want the node hw set --profile command", env.Data.Fix)
 	}
 	if got := countGateTasks(t, db); got != 0 {
 		t.Errorf("gate rejection must not create a task row, got %d", got)
@@ -302,7 +313,7 @@ func TestOTACreateTask_ForceDoesNotBypassHardware(t *testing.T) {
 	fw := seedGateHTTPFirmware(t, db, gateFirmwareSeed{Version: "2.0.0"})
 	node := seedGateHTTPNode(t, db, "NODE-FORCE-HW", "1.0.0")
 	// 芯片档位不匹配（固件 s3 刷 c6 节点）—— 属硬件类，不可 force。
-	if err := db.Model(&models.Firmware{}).Where("id = ?", fw.ID).Update("chip", firmwareid.ChipS3).Error; err != nil {
+	if err := db.Model(&models.Firmware{}).Where("id = ?", fw.ID).Update("profile", "s3-n8").Error; err != nil {
 		t.Fatalf("make firmware incompatible: %v", err)
 	}
 

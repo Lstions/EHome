@@ -1,0 +1,68 @@
+[
+  {
+    "id": "c6-n8",
+    "chip": "esp32c6",
+    "chip_id": 13,
+    "flash_mb": 8,
+    "psram": false,
+    "ota_slot_bytes": 3670016,
+    "partition_table": "partitions/ota_8m.csv",
+    "ble_default": true,
+    "display_name": "ESP32-C6 8MB"
+  },
+  {
+    "id": "c6-n16",
+    "chip": "esp32c6",
+    "chip_id": 13,
+    "flash_mb": 16,
+    "psram": false,
+    "ota_slot_bytes": 6815744,
+    "partition_table": "partitions/ota_16m.csv",
+    "ble_default": true,
+    "display_name": "ESP32-C6 16MB"
+  },
+  {
+    "id": "s3-n8",
+    "chip": "esp32s3",
+    "chip_id": 9,
+    "flash_mb": 8,
+    "psram": false,
+    "ota_slot_bytes": 3670016,
+    "partition_table": "partitions/ota_8m.csv",
+    "ble_default": false,
+    "display_name": "ESP32-S3 8MB"
+  },
+  {
+    "id": "s3-n16",
+    "chip": "esp32s3",
+    "chip_id": 9,
+    "flash_mb": 16,
+    "psram": false,
+    "ota_slot_bytes": 6815744,
+    "partition_table": "partitions/ota_16m.csv",
+    "ble_default": false,
+    "display_name": "ESP32-S3 16MB"
+  },
+  {
+    "id": "s3p-n8",
+    "chip": "esp32s3",
+    "chip_id": 9,
+    "flash_mb": 8,
+    "psram": true,
+    "ota_slot_bytes": 3670016,
+    "partition_table": "partitions/ota_8m.csv",
+    "ble_default": true,
+    "display_name": "ESP32-S3 8MB + PSRAM"
+  },
+  {
+    "id": "s3p-n16",
+    "chip": "esp32s3",
+    "chip_id": 9,
+    "flash_mb": 16,
+    "psram": true,
+    "ota_slot_bytes": 6815744,
+    "partition_table": "partitions/ota_16m.csv",
+    "ble_default": true,
+    "display_name": "ESP32-S3 16MB + PSRAM"
+  }
+]

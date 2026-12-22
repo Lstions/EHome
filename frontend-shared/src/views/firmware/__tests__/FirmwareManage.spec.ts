@@ -32,6 +32,19 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
+vi.mock('@/stores/deviceProfile', () => ({
+  useDeviceProfileStore: () => ({
+    profiles: [
+      { id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' },
+    ],
+    catalogReady: true,
+    loading: false,
+    error: '',
+    ensureLoaded: vi.fn(() => Promise.resolve()),
+    retry: vi.fn(() => Promise.resolve()),
+  }),
+}))
+
 const stubs = {
   PageHeader: { template: '<div class="page-header"><slot /><slot name="extra" /></div>' },
   'el-card': { template: '<div class="el-card"><slot /><slot name="header" /></div>' },

@@ -284,6 +284,7 @@ import { useBreadcrumbStore } from '@/stores/breadcrumb'
 import { useWebSocketStore } from '@/stores/websocket'
 import { useNodeStore } from '@/stores/node'
 import { useEdgeDeviceStore } from '@/stores/edgeDevice'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
 import { useAppUpdateStore } from '@/stores/appUpdate'
 // NotificationHandle 是 ElNotification() 的返回类型：m-2 需要保存实例以便显式关闭
 // （duration: 0 的提示没有自动关闭路径，路由跳转也不会清掉挂在 body 上的浮层）。
@@ -301,6 +302,7 @@ const breadcrumbStore = useBreadcrumbStore()
 const wsStore = useWebSocketStore()
 const nodeStore = useNodeStore()
 const edgeDeviceStore = useEdgeDeviceStore()
+const deviceProfileStore = useDeviceProfileStore()
 
 // 通知中心的数据面（REST 拉取 / WS 实时推送 / 已读同步）整体搬到 composable，
 // 页面只保留：模板绑定、onMounted 订阅、onUnmounted 退订。
@@ -391,6 +393,8 @@ let preloadTimer: ReturnType<typeof setTimeout> | null = null
 const warmPrimaryListData = () => Promise.allSettled([
   nodeStore.fetchNodes({ page: 1, page_size: 20 }),
   edgeDeviceStore.fetchList({ page: 1, page_size: 24 }),
+  // 登录后的已认证外壳预热档位目录：会话内缓存，节点/固件/OTA/BLE 页直接复用。
+  deviceProfileStore.ensureLoaded(),
 ])
 
 /**

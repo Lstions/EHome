@@ -37,8 +37,13 @@ const OtaCmdFieldSequence uint8 = 6
 // Hello v2.6 correlation fields. A zero/absent nonce is the legacy mode;
 // non-zero values are echoed by HelloAck but are not authentication data.
 const (
-	HelloFieldProtocolVersion   uint8 = 8
-	HelloFieldHandshakeNonce    uint8 = 9
+	HelloFieldProtocolVersion uint8 = 8
+	HelloFieldHandshakeNonce  uint8 = 9
+	// Hello 可选身份字段组 10–13（整组出现/整组缺省；见 docs/协议/二进制帧协议.md）。
+	HelloFieldHwProfile         uint8 = 10
+	HelloFieldFlashMB           uint8 = 11
+	HelloFieldPsram             uint8 = 12
+	HelloFieldElfSHA256         uint8 = 13
 	HelloAckFieldHandshakeNonce uint8 = 3
 )
 

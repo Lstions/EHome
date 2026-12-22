@@ -1,15 +1,15 @@
 /**
  * @file ota_local.h
- * @brief BLE 本地固件升级的镜像写入 API（方案 §6.6）
+ * @brief BLE 本地固件升级的镜像写入/统一校验 API（方案 §3.6 / §4.3）
  *
  * 与 HTTP ota_start() 共用“同一时刻仅一个 OTA 在跑”的互斥：
  *   - HTTP OTA 运行中：ota_local_begin() 返回 ESP_ERR_INVALID_STATE；
  *   - 本地 OTA 接收/校验中：ota_start() 返回 ESP_ERR_INVALID_STATE。
  *
- * 生命周期：begin → write* → finish（校验 SHA-256 + esp_ota_end + 设置启动分区）
- * 或 abort（释放 esp_ota 句柄，不切换启动分区）。finish 与 abort 幂等语义：
- *   - finish 仅在 RECEIVING 且字节数完整时有效；失败置 ERROR 且不切启动分区；
- *   - abort 对非活动会话是 no-op（保留 DONE/ERROR/ABORTED 状态）。
+ * 生命周期：begin → write* → finish（esp_ota_end + fw_identity 统一流式校验，
+ * 输出身份/真实版本，**不切换启动分区**）→ 调用方（ble_ota_finish_checked 在状态锁内
+ * 检查原子 abort 标志后）调用 commit_boot() 设置启动分区并落 DONE；中止/失败调用
+ * mark_aborted()/ota_local_abort()，保持旧启动分区。
  *
  * 不改既有启动确认/回滚（ota_confirm_valid / 引导器 pending verify）行为。
  */
@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "fw_identity.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +29,8 @@ extern "C" {
 
 #define OTA_LOCAL_SHA256_LEN  32
 #define OTA_LOCAL_VERSION_MAX 32
+/** 统一流式校验复用的栈上读缓冲（不新增静态大缓冲；≤1KB 栈帧约束）。 */
+#define OTA_LOCAL_VALIDATE_CHUNK 512u
 
 /** 协议/BLE_OTA 共用状态码（与 OTA_STATUS state 字段一致）。 */
 typedef enum {
@@ -40,22 +43,29 @@ typedef enum {
 } ota_local_state_t;
 
 /**
- * 协议/BLE_OTA 共用的数值错误码（OTA_STATUS last_error）。
- * 0 = 无错误；其余为短码枚举。
+ * 协议/BLE_OTA 共用的数值错误码（OTA_STATUS last_error 字段）。
+ * 0 = 无错误；12–18 与 BLE_OTA_ERR_* 保持数值对齐（方案 §3.6）。
  */
 typedef enum {
-    OTA_LOCAL_ERR_NONE           = 0,
-    OTA_LOCAL_ERR_NOT_RUNNING    = 1,
-    OTA_LOCAL_ERR_BUSY           = 2,
-    OTA_LOCAL_ERR_TOO_LARGE      = 3,
+    OTA_LOCAL_ERR_NONE            = 0,
+    OTA_LOCAL_ERR_NOT_RUNNING     = 1,
+    OTA_LOCAL_ERR_BUSY            = 2,
+    OTA_LOCAL_ERR_TOO_LARGE       = 3,
     OTA_LOCAL_ERR_OFFSET_MISMATCH = 4,
-    OTA_LOCAL_ERR_FLASH          = 5,
-    OTA_LOCAL_ERR_SHA_MISMATCH   = 6,
-    OTA_LOCAL_ERR_IMAGE_INVALID  = 7,
-    OTA_LOCAL_ERR_QUEUE_FULL     = 8,
-    OTA_LOCAL_ERR_TIMEOUT        = 9,
-    OTA_LOCAL_ERR_INVALID_PARAM  = 10,
-    OTA_LOCAL_ERR_INCOMPLETE     = 11,
+    OTA_LOCAL_ERR_FLASH           = 5,
+    OTA_LOCAL_ERR_SHA_MISMATCH    = 6,
+    OTA_LOCAL_ERR_IMAGE_INVALID   = 7,
+    OTA_LOCAL_ERR_QUEUE_FULL      = 8,
+    OTA_LOCAL_ERR_TIMEOUT         = 9,
+    OTA_LOCAL_ERR_INVALID_PARAM   = 10,
+    OTA_LOCAL_ERR_INCOMPLETE      = 11,
+    OTA_LOCAL_ERR_IDENTITY_MISSING  = 12,
+    OTA_LOCAL_ERR_IDENTITY_INVALID  = 13,
+    OTA_LOCAL_ERR_IDENTITY_CONFLICT = 14,
+    OTA_LOCAL_ERR_PROFILE_MISMATCH  = 15,
+    OTA_LOCAL_ERR_HARDWARE_MISMATCH = 16,
+    OTA_LOCAL_ERR_VERSION_MISMATCH  = 17,
+    OTA_LOCAL_ERR_SIZE_MISMATCH     = 18,
 } ota_local_err_t;
 
 /**
@@ -79,13 +89,28 @@ esp_err_t ota_local_begin(uint64_t total_size, const uint8_t sha256[32],
 esp_err_t ota_local_write(const uint8_t *data, size_t len);
 
 /**
- * @brief 结束写入：校验整包 SHA-256 → esp_ota_end 校验镜像 → 设置启动分区。
+ * @brief 结束写入：esp_ota_end 校验镜像 → 升级分区流式统一校验（fw_validate_image）。
  *
- * @return ESP_OK；ESP_ERR_INVALID_STATE（不在接收态）；ESP_ERR_INVALID_SIZE（未收满）；
- *         ESP_ERR_INVALID_CRC（SHA-256 不匹配）；ESP_ERR_INVALID_RESPONSE（镜像非法）；
- *         其它（设置启动分区/flash 失败）。任何失败都不切换启动分区。
+ * 校验通过后**不调用** esp_ota_set_boot_partition()，状态保持 VERIFYING，由调用方
+ * （BLE 在状态锁内检查 abort 标志后）调用 ota_local_commit_boot() 切换启动分区。
+ * 失败置 ERROR + 对齐的 last_error（12–18/3/5/6/7/11）并保持旧启动分区。
+ *
+ * @param out_identity 可为 NULL；成功时输出解析出的身份与真实版本。
+ * @return FW_VALIDATE_OK 或首个校验失败结果。
+ *         （不在 RECEIVING/未收满返回 FW_VALIDATE_IMAGE_INVALID 并记对应状态/错误码）
  */
-esp_err_t ota_local_finish(void);
+fw_validate_result_t ota_local_finish(fw_image_identity_t *out_identity);
+
+/**
+ * @brief 校验通过后切换启动分区并落 DONE（仅在 VERIFYING 状态有效）。
+ *
+ * 调用方必须已完成中止标志检查（本函数不检查 BLE 会话中止标志）。
+ * 失败置 ERROR/FLASH 并返回 esp_ota_set_boot_partition 的错误。
+ */
+esp_err_t ota_local_commit_boot(void);
+
+/** @brief 校验通过但调用方判定中止：状态落 ABORTED，不切换启动分区。 */
+void ota_local_mark_aborted(void);
 
 /** @brief 中止接收/校验并释放 esp_ota 句柄；不切换启动分区。幂等。 */
 void ota_local_abort(void);
@@ -107,8 +132,11 @@ bool ota_local_active(void);
 /** @return 当前升级分区容量（字节）；无可用分区返回 0。用于 OTA_BEGIN 响应字段。 */
 uint32_t ota_local_partition_size(void);
 
-/** @return 本次/最近一次会话的版本串（NUL 结尾；未设置时返回空串）。 */
+/** @return 本次/最近一次会话的版本串（NUL 结尾）。校验通过后为镜像解析出的真实版本。 */
 const char *ota_local_version(void);
+
+/** @brief 成功校验后读取解析出的身份（输出真实 profile/version/chip/flash/psram）。 */
+bool ota_local_identity_get(fw_image_identity_t *out_identity);
 
 #ifdef __cplusplus
 }

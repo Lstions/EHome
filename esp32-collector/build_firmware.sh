@@ -211,7 +211,9 @@ check_dist_complete() {
         echo "ERROR: $sums is not sorted by path (column 2)" >&2
         return 1
     fi
-    for profile in c6-n8 c6-n16 s3-n8 s3-n16 s3p-n8 s3p-n16; do
+    local _profiles _p
+    _profiles="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" list)" || return 1
+    for profile in $_profiles; do
         for line in ehome_collector.bin bootloader.bin partition-table.bin flash_args \
                     "ehome_collector-$version-$profile.ehfw"; do
             if ! grep -qE "  ${profile}/${line}$" "$sums"; then
@@ -385,43 +387,44 @@ idf_py() {
 }
 
 
+# 档位清单/目标/Flash/BLE 默认值全部来自 backend/internal/deviceprofile/profiles.json
+# （经 tools/profile_catalog.py 读取），build_firmware.sh 不再维护第二份档位表。
+#
 # Each profile is echoed as four fields:
 #   <target> <flash> <model-defaults-suffix> <inject-psram-switch>
-# The third/fourth fields are empty for the existing c6/s3 profiles, which
-# keeps their SDKCONFIG_DEFAULTS chain and behaviour unchanged.  "s3p" is the
-# same SoC as "s3" plus the model dimension: it chains
-# sdkconfig.defaults.esp32s3psram (content owned by WS-B/task-2; this script
-# only references it) and forces CONFIG_COLLECTOR_PSRAM=y for model naming.
+# 与目录字段一致：target=chip；flash=n<flash_mb>；s3p(psram)>...；c6/s3 无型号 defaults。
 profile_settings() {
-    case "$1" in
-        c6-n8)   printf '%s %s %s %s\n' esp32c6 n8  ''           '' ;;
-        c6-n16)  printf '%s %s %s %s\n' esp32c6 n16 ''           '' ;;
-        s3-n8)   printf '%s %s %s %s\n' esp32s3 n8  ''           '' ;;
-        s3-n16)  printf '%s %s %s %s\n' esp32s3 n16 ''           '' ;;
-        s3p-n8)  printf '%s %s %s %s\n' esp32s3 n8  esp32s3psram y  ;;
-        s3p-n16) printf '%s %s %s %s\n' esp32s3 n16 esp32s3psram y  ;;
-        *) return 1 ;;
-    esac
+    local profile="$1" out target flash_profile model_defaults model_psram
+    out="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" shell "$profile" 2>/dev/null)" || return 1
+    target="$(printf '%s\n' "$out" | sed -n 's/^target=//p')"
+    flash_profile="$(printf '%s\n' "$out" | sed -n 's/^flash_profile=//p')"
+    model_defaults="$(printf '%s\n' "$out" | sed -n 's/^model_defaults=//p')"
+    model_psram="$(printf '%s\n' "$out" | sed -n 's/^model_psram=//p')"
+    [[ -n "$target" && -n "$flash_profile" ]] || return 1
+    printf '%s %s %s %s\n' "$target" "$flash_profile" "$model_defaults" "$model_psram"
 }
 
-# BLE is enabled by default only for profiles with a verified BLE defaults
-# fragment (c6-* and s3p-*).  s3-* has no BLE fragment: the board has no PSRAM
-# and BLE was not tested there, so it stays off.
+# BLE 默认值来自目录 ble_default（不再硬编码档位表）。
 profile_ble_default() {
-    case "$1" in
-        c6-n8|c6-n16|s3p-n8|s3p-n16) printf '1\n' ;;
-        s3-n8|s3-n16) printf '0\n' ;;
-        *) return 1 ;;
-    esac
+    local profile="$1" out value
+    out="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" shell "$profile" 2>/dev/null)" || return 1
+    value="$(printf '%s\n' "$out" | sed -n 's/^ble_default=//p')"
+    [[ "$value" == "1" || "$value" == "0" ]] || return 1
+    printf '%s\n' "$value"
 }
 
 # Defaults fragment for a profile's BLE configuration.  Empty output means
-# the profile has no BLE fragment (s3-*).
+# the profile has no BLE fragment (s3-* without PSRAM).  Derived from catalog
+# chip/psram facts instead of a second hardcoded profile table.
 profile_ble_fragment() {
-    case "$1" in
-        c6-*)  printf '%s\n' "$PROJECT_DIR/config/ble/esp32c6.defaults" ;;
-        s3p-*) printf '%s\n' "$PROJECT_DIR/config/ble/esp32s3psram.defaults" ;;
-        s3-*)  printf '' ;;
+    local profile="$1" out chip psram
+    out="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" shell "$profile" 2>/dev/null)" || return 1
+    chip="$(printf '%s\n' "$out" | sed -n 's/^chip=//p')"
+    psram="$(printf '%s\n' "$out" | sed -n 's/^psram=//p')"
+    case "$chip:$psram" in
+        esp32c6:*)       printf '%s\n' "$PROJECT_DIR/config/ble/esp32c6.defaults" ;;
+        esp32s3:1)       printf '%s\n' "$PROJECT_DIR/config/ble/esp32s3psram.defaults" ;;
+        esp32s3:0)       printf '' ;;
         *) return 1 ;;
     esac
 }
@@ -451,6 +454,17 @@ build_profile() {
         return 2
     }
     read -r target flash_profile model_defaults model_psram <<<"$settings"
+
+    # 档位目录的 partition_table 必须与 config/flash 选用的分区表一致（目录与构建单一真源）。
+    local _cat_out _pt _catalog_flash_mb _expect_pt
+    _cat_out="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" shell "$profile")" || return 1
+    _pt="$(printf '%s\n' "$_cat_out" | sed -n 's/^partition_table=//p')"
+    _catalog_flash_mb="$(printf '%s\n' "$_cat_out" | sed -n 's/^flash_mb=//p')"
+    _expect_pt="partitions/ota_${_catalog_flash_mb}m.csv"
+    if [[ "$_pt" != "$_expect_pt" ]]; then
+        echo "ERROR: $profile: catalog partition_table '$_pt' != config/flash/${flash_profile}.defaults partition table '$_expect_pt'" >&2
+        return 1
+    fi
 
     # Resolve the BLE switch early: it decides whether the BLE defaults
     # fragment joins the SDKCONFIG_DEFAULTS chain below.
@@ -676,6 +690,7 @@ build_profile() {
         -D "SDKCONFIG=$sdkconfig" \
         -D "SDKCONFIG_DEFAULTS=$defaults" \
         -D "FW_VERSION=$FW_VERSION" \
+        -D "EHOME_HW_PROFILE=$profile" \
         build
     echo "==> Firmware: $build_dir/ehome_collector.bin"
 
@@ -758,6 +773,21 @@ build_profile() {
             echo "       Refusing to leave a firmware that exceeds the memory budget." >&2
             return 1
         fi
+    fi
+
+    # ---- 最终 .bin 身份块门禁（方案 §3.2 / §4.3）----
+    # 扫描最终 ehome_collector.bin，确认恰好一个合法 EHOMEID1 块，且块内
+    # chip_id/flash_mb/psram/profile/version 与本次 profile、实际生成的 sdkconfig
+    # （含 EXTRA_SDKCONFIG_DEFAULTS 覆盖）和镜像头一致；不通过即构建失败。
+    local _gate="$PROJECT_DIR/tools/pack_firmware.py"
+    echo "==> Checking firmware identity block in final .bin ($profile)"
+    if ! "${IDF_PY_CMD[0]}" "$_gate" \
+            --gate-bin "$build_dir/ehome_collector.bin" \
+            --sdkconfig "$sdkconfig" \
+            --profile "$profile" \
+            --version "$FW_VERSION"; then
+        echo "ERROR: $profile: final .bin identity gate failed (see above)" >&2
+        return 1
     fi
 
     # ---- 打包 + 落 dist（方案 §7.4 / §7.5 / §7.2）----
@@ -855,12 +885,17 @@ main() {
     # is a configuration error there rather than a fragment-less build.  `all`
     # includes s3-*, so it is rejected with EHOME_BLE=1 as well.
     if [[ "${EHOME_BLE:-}" == "1" ]]; then
-        case "$profile" in
-            s3-n8|s3-n16|all)
-                echo "ERROR: EHOME_BLE=1 is not supported for '$profile': s3-* profiles have no BLE defaults fragment (no PSRAM, BLE untested)." >&2
-                return 2
-                ;;
-        esac
+        if [[ "$profile" == "all" ]]; then
+            echo "ERROR: EHOME_BLE=1 is not supported for 'all': s3-* profiles have no BLE defaults fragment (no PSRAM, BLE untested)." >&2
+            return 2
+        fi
+        init_idf_py || return $?
+        local _ble_frag
+        _ble_frag="$(profile_ble_fragment "$profile" 2>/dev/null || true)"
+        if [[ -z "$_ble_frag" ]]; then
+            echo "ERROR: EHOME_BLE=1 is not supported for '$profile': profile has no BLE defaults fragment (s3-* without PSRAM)." >&2
+            return 2
+        fi
     fi
 
     init_idf_py || return $?
@@ -871,22 +906,27 @@ main() {
     resolve_fw_version || return $?
     print_fw_version 1
 
+    if ! "${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" verify; then
+        echo "ERROR: profile catalog verification failed" >&2
+        return 1
+    fi
     case "$profile" in
         all)
-            local item
-            for item in c6-n8 c6-n16 s3-n8 s3-n16 s3p-n8 s3p-n16; do
+            local item _profiles
+            _profiles="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" list)" || return $?
+            for item in $_profiles; do
                 build_profile "$item" || return $?
             done
-            # 6 档位缺一却当成全量发布 = 少发一个型号（方案 §7.6）。
+            # 档位缺一却当成全量发布 = 少发一个型号（方案 §7.6）。
             check_dist_complete "$FW_VERSION" || return $?
             ;;
-        c6-n8|c6-n16|s3-n8|s3-n16|s3p-n8|s3p-n16)
-            build_profile "$profile"
-            ;;
         *)
-            echo "Unknown firmware profile: $profile" >&2
-            usage >&2
-            return 2
+            if ! "${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" show "$profile" >/dev/null 2>&1; then
+                echo "Unknown firmware profile: $profile" >&2
+                usage >&2
+                return 2
+            fi
+            build_profile "$profile"
             ;;
     esac
 }

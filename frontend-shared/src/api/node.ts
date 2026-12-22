@@ -36,6 +36,19 @@ export interface Node {
   // not send it (firmware older than field 29).
   largest_free_internal_bytes?: number
   platform?: string
+  // ── 硬件档位档案（方案 §3.4 / §4.2；新列为唯一真源）────────────────────
+  /** 硬件档位（如 `s3p-n16`）；空 = 待识别 */
+  hw_profile?: string
+  /** 档位来源：reported / manual / backfill / mismatch / unknown */
+  hw_source?: string
+  /** 最近一次设备上报档位的时间（reported/mismatch 时有值） */
+  hw_reported_at?: string | null
+  /** 当前运行固件的 ELF SHA-256（64 位小写 hex，来自 Hello 字段 13） */
+  fw_elf_sha256?: string
+  /** @deprecated 兼容窗口旧投影列；新代码用 `hw_profile`（P3 清理） */
+  hw_flash_mb?: number
+  /** @deprecated 兼容窗口旧投影列；新代码用 `hw_profile`（P3 清理） */
+  hw_psram?: string | boolean
   hardware_info?: Record<string, any>
   dma_channels?: unknown[]
   config_version?: string
@@ -85,9 +98,11 @@ export interface NodeListResponse {
 export interface NodeListParams {
   /** 状态筛选, 服务端生效 (Count 与 Find 两侧同时应用) */
   status?: string
-  /** 型号筛选, 服务端精确匹配 */
+  /** 硬件档位筛选（目录 id；`unknown` 匹配 hw_profile 为空或不在目录的节点） */
+  profile?: string
+  /** @deprecated 兼容窗口旧参数；新代码用 `profile` */
   model?: string
-  /** 服务端全库检索 (name/model 模糊匹配, 大小写不敏感) */
+  /** 服务端全库检索 (name / node_id / hw_profile / 原始 model，大小写不敏感) */
   search?: string
   page?: number
   page_size?: number

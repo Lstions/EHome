@@ -1,11 +1,12 @@
 /**
  * @file ota_local.c
- * @brief BLE 本地固件升级的镜像写入（复用 esp_ota_* 与既有校验/启动确认行为）。
+ * @brief BLE 本地固件升级的镜像写入 + 统一流式校验（不切换启动分区）。
  */
 
 #include "ota_local.h"
 #include "ota.h"
 #include "ota_internal.h"
+#include "board_profile.h"
 
 #include <string.h>
 
@@ -15,13 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
-#include "mbedtls/private/sha256.h"
-
 #define TAG "OTA_LOCAL"
-
-/* 栈上 SHA 读回缓冲（1 KiB 栈帧门禁内）。 */
-#define OTA_LOCAL_SHA_CHUNK 512u
 
 static SemaphoreHandle_t s_lock;
 static ota_local_state_t s_state = OTA_LOCAL_IDLE;
@@ -35,6 +30,8 @@ static uint64_t s_written;
 static uint8_t s_sha[OTA_LOCAL_SHA256_LEN];
 static char s_version[OTA_LOCAL_VERSION_MAX];
 static uint32_t s_last_error = OTA_LOCAL_ERR_NONE;
+static fw_image_identity_t s_identity;
+static bool s_has_identity;
 
 /* 惰性创建互斥量（宿主测试与未显式 init 的调用点均可工作）。 */
 static void ota_local_lock(void)
@@ -87,6 +84,43 @@ static void version_copy(char *dst, const char *src)
     memcpy(dst, src, n);
 }
 
+/* fw_validate_result_t -> OTA_LOCAL_ERR_*（与 BLE_OTA_ERR_* 数值对齐） */
+static uint32_t map_validate_error(fw_validate_result_t vr)
+{
+    switch (vr) {
+    case FW_VALIDATE_OK:                return OTA_LOCAL_ERR_NONE;
+    case FW_VALIDATE_NO_IDENTITY:       return OTA_LOCAL_ERR_IDENTITY_MISSING;
+    case FW_VALIDATE_IDENTITY_INVALID:  return OTA_LOCAL_ERR_IDENTITY_INVALID;
+    case FW_VALIDATE_IDENTITY_CONFLICT: return OTA_LOCAL_ERR_IDENTITY_CONFLICT;
+    case FW_VALIDATE_PROFILE_MISMATCH:  return OTA_LOCAL_ERR_PROFILE_MISMATCH;
+    case FW_VALIDATE_HARDWARE_MISMATCH: return OTA_LOCAL_ERR_HARDWARE_MISMATCH;
+    case FW_VALIDATE_VERSION_MISMATCH:  return OTA_LOCAL_ERR_VERSION_MISMATCH;
+    case FW_VALIDATE_SIZE_MISMATCH:     return OTA_LOCAL_ERR_SIZE_MISMATCH;
+    case FW_VALIDATE_SHA_MISMATCH:      return OTA_LOCAL_ERR_SHA_MISMATCH;
+    case FW_VALIDATE_SLOT_EXCEEDED:     return OTA_LOCAL_ERR_TOO_LARGE;
+    case FW_VALIDATE_IMAGE_INVALID:     return OTA_LOCAL_ERR_IMAGE_INVALID;
+    case FW_VALIDATE_IO_ERROR:          return OTA_LOCAL_ERR_FLASH;
+    default:                            return OTA_LOCAL_ERR_IMAGE_INVALID;
+    }
+}
+
+static esp_err_t partition_read_cb(void *ctx, uint32_t offset, uint8_t *buf,
+                                   size_t len, size_t *out_read)
+{
+    const esp_partition_t *part = (const esp_partition_t *)ctx;
+    if (out_read != NULL) {
+        *out_read = 0;
+    }
+    if (part == NULL || buf == NULL || out_read == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = esp_partition_read(part, (size_t)offset, buf, len);
+    if (err == ESP_OK) {
+        *out_read = len;
+    }
+    return err;
+}
+
 esp_err_t ota_local_begin(uint64_t total_size, const uint8_t sha256[32],
                           const char *version)
 {
@@ -132,8 +166,7 @@ esp_err_t ota_local_begin(uint64_t total_size, const uint8_t sha256[32],
     }
 
     esp_ota_handle_t handle = 0;
-    /* 顺序写/按需擦除：避免 OTA_WITH_SEQUENTIAL_WRITES 之外的整分区预擦除，
-     * 否则一次 esp_ota_begin 会关闭 cache 约 ~1.8s，拖慢 BLE Notify。 */
+    /* 顺序写/按需擦除：避免整分区预擦除（一次关闭 cache ~1.8s，拖慢 BLE Notify）。 */
     esp_err_t err = esp_ota_begin(upd, OTA_WITH_SEQUENTIAL_WRITES, &handle);
     if (err != ESP_OK) {
         s_reserved = false;
@@ -149,6 +182,8 @@ esp_err_t ota_local_begin(uint64_t total_size, const uint8_t sha256[32],
     s_written = 0;
     memcpy(s_sha, sha256, OTA_LOCAL_SHA256_LEN);
     version_copy(s_version, version);
+    memset(&s_identity, 0, sizeof s_identity);
+    s_has_identity = false;
     s_last_error = OTA_LOCAL_ERR_NONE;
     s_state = OTA_LOCAL_RECEIVING;
     s_reserved = false;
@@ -199,42 +234,16 @@ esp_err_t ota_local_write(const uint8_t *data, size_t len)
     return ESP_OK;
 }
 
-static esp_err_t compute_partition_sha(const esp_partition_t *part, uint64_t total,
-                                       uint8_t out[OTA_LOCAL_SHA256_LEN])
+fw_validate_result_t ota_local_finish(fw_image_identity_t *out_identity)
 {
-    uint8_t buf[OTA_LOCAL_SHA_CHUNK];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    esp_err_t err = ESP_OK;
-    uint64_t off = 0;
-    while (off < total) {
-        size_t n = (total - off > OTA_LOCAL_SHA_CHUNK) ? OTA_LOCAL_SHA_CHUNK
-                                                       : (size_t)(total - off);
-        err = esp_partition_read(part, (size_t)off, buf, n);
-        if (err != ESP_OK) {
-            break;
-        }
-        mbedtls_sha256_update(&ctx, buf, n);
-        off += n;
+    if (out_identity != NULL) {
+        memset(out_identity, 0, sizeof(*out_identity));
     }
-    if (err == ESP_OK) {
-        mbedtls_sha256_finish(&ctx, out);
-    }
-    mbedtls_sha256_free(&ctx);
-    memset(buf, 0, sizeof buf);
-    return err;
-}
-
-esp_err_t ota_local_finish(void)
-{
-    uint8_t digest[OTA_LOCAL_SHA256_LEN];
-    memset(digest, 0, sizeof digest);
 
     ota_local_lock();
     if (s_state != OTA_LOCAL_RECEIVING || s_handle == 0) {
         ota_local_unlock();
-        return ESP_ERR_INVALID_STATE;
+        return FW_VALIDATE_IMAGE_INVALID;
     }
     if (s_received != s_total) {
         s_state = OTA_LOCAL_ERROR;
@@ -244,7 +253,7 @@ esp_err_t ota_local_finish(void)
         ota_local_unlock();
         ESP_LOGE(TAG, "local OTA finish: incomplete %llu/%llu",
                  (unsigned long long)s_received, (unsigned long long)s_total);
-        return ESP_ERR_INVALID_SIZE;
+        return FW_VALIDATE_IMAGE_INVALID;
     }
     s_state = OTA_LOCAL_VERIFYING;
 
@@ -255,58 +264,107 @@ esp_err_t ota_local_finish(void)
         (void)esp_ota_abort(s_handle);
         s_handle = 0;
         ota_local_unlock();
-        return ESP_FAIL;
+        return FW_VALIDATE_IMAGE_INVALID;
     }
+
     esp_ota_handle_t handle = s_handle;
-
-    esp_err_t err = compute_partition_sha(upd, s_total, digest);
-    if (err != ESP_OK) {
-        s_state = OTA_LOCAL_ERROR;
-        s_last_error = OTA_LOCAL_ERR_FLASH;
-        (void)esp_ota_abort(handle);
-        s_handle = 0;
-        ota_local_unlock();
-        ESP_LOGE(TAG, "local OTA sha read failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    if (memcmp(digest, s_sha, OTA_LOCAL_SHA256_LEN) != 0) {
-        s_state = OTA_LOCAL_ERROR;
-        s_last_error = OTA_LOCAL_ERR_SHA_MISMATCH;
-        (void)esp_ota_abort(handle);
-        s_handle = 0;
-        ota_local_unlock();
-        memset(digest, 0, sizeof digest);
-        ESP_LOGE(TAG, "local OTA sha256 mismatch");
-        return ESP_ERR_INVALID_CRC;
-    }
-    memset(digest, 0, sizeof digest);
-
-    err = esp_ota_end(handle);
+    esp_err_t eerr = esp_ota_end(handle);
     s_handle = 0;   /* esp_ota_end 无论成败都会释放句柄 */
-    if (err != ESP_OK) {
+    if (eerr != ESP_OK) {
         s_state = OTA_LOCAL_ERROR;
         s_last_error = OTA_LOCAL_ERR_IMAGE_INVALID;
         ota_local_unlock();
-        ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
-        return ESP_ERR_INVALID_RESPONSE;
+        ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(eerr));
+        return FW_VALIDATE_IMAGE_INVALID;
     }
 
-    err = esp_ota_set_boot_partition(upd);
+    /* 升级分区流式统一校验：复用本函数栈上 512B 缓冲（≤1KB 栈帧），不新增静态大缓冲。 */
+    fw_device_profile_t dev;
+    board_profile_device(&dev);
+    fw_expected_t exp;
+    memset(&exp, 0, sizeof exp);
+    exp.device = &dev;
+    exp.runtime_flash_mb = board_profile_runtime_flash_mb();
+    exp.runtime_psram = board_profile_runtime_psram();
+    /* OTA_BEGIN 的 version 可选：提供则必须等于镜像/身份块版本；未提供以镜像为准。 */
+    exp.expected_version = s_version[0] != '\0' ? s_version : NULL;
+    exp.expected_artifact_sha256 = s_sha;
+    exp.expected_size = s_total;
+    exp.allow_legacy_no_identity = false; /* BLE 路径恒为严格模式 */
+
+    uint8_t read_buf[OTA_LOCAL_VALIDATE_CHUNK];
+    fw_validate_workspace_t ws = { .buf = read_buf, .buf_len = sizeof read_buf };
+    fw_image_identity_t id;
+    fw_validate_result_t vr = fw_validate_image(partition_read_cb, (void *)upd, s_total,
+                                                 &exp, &ws, &id);
+    memset(read_buf, 0, sizeof read_buf);
+
+    if (vr != FW_VALIDATE_OK) {
+        s_state = OTA_LOCAL_ERROR;
+        s_last_error = map_validate_error(vr);
+        ota_local_unlock();
+        ESP_LOGE(TAG, "local OTA validation failed: %s", fw_validate_result_name(vr));
+        return vr;
+    }
+
+    s_identity = id;
+    s_has_identity = true;
+    if (id.version[0] != '\0') {
+        version_copy(s_version, id.version); /* 保存镜像解析出的真实版本 */
+    }
+    s_last_error = OTA_LOCAL_ERR_NONE;
+    /* 状态保持 VERIFYING：由调用方在状态锁内检查 abort 后 commit_boot()/mark_aborted()。 */
+    ota_local_unlock();
+
+    if (out_identity != NULL) {
+        *out_identity = id;
+    }
+    ESP_LOGI(TAG, "local OTA verified: %llu bytes, profile=%s version=%s (awaiting boot commit)",
+             (unsigned long long)s_total, id.profile, id.version);
+    return FW_VALIDATE_OK;
+}
+
+esp_err_t ota_local_commit_boot(void)
+{
+    ota_local_lock();
+    if (s_state != OTA_LOCAL_VERIFYING) {
+        ota_local_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_partition_t *upd = esp_ota_get_next_update_partition(NULL);
+    if (upd == NULL) {
+        s_state = OTA_LOCAL_ERROR;
+        s_last_error = OTA_LOCAL_ERR_FLASH;
+        ota_local_unlock();
+        return ESP_FAIL;
+    }
+    esp_err_t err = esp_ota_set_boot_partition(upd);
     if (err != ESP_OK) {
         s_state = OTA_LOCAL_ERROR;
         s_last_error = OTA_LOCAL_ERR_FLASH;
         ota_local_unlock();
-        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
         return err;
     }
-
     s_state = OTA_LOCAL_DONE;
     s_last_error = OTA_LOCAL_ERR_NONE;
     ota_local_unlock();
-    ESP_LOGI(TAG, "local OTA verified: %llu bytes, boot partition set to %s",
-             (unsigned long long)s_total, upd->label);
+    ESP_LOGI(TAG, "local OTA boot partition committed: %s", upd->label);
     return ESP_OK;
+}
+
+void ota_local_mark_aborted(void)
+{
+    ota_local_lock();
+    if (s_state == OTA_LOCAL_VERIFYING || s_state == OTA_LOCAL_RECEIVING ||
+        s_state == OTA_LOCAL_ERROR) {
+        if (s_handle != 0) {
+            (void)esp_ota_abort(s_handle);
+            s_handle = 0;
+        }
+        s_state = OTA_LOCAL_ABORTED;
+    }
+    ota_local_unlock();
 }
 
 void ota_local_abort(void)
@@ -353,4 +411,18 @@ uint32_t ota_local_partition_size(void)
 const char *ota_local_version(void)
 {
     return s_version;
+}
+
+bool ota_local_identity_get(fw_image_identity_t *out_identity)
+{
+    if (out_identity == NULL) {
+        return false;
+    }
+    ota_local_lock();
+    bool ok = s_has_identity;
+    if (ok) {
+        *out_identity = s_identity;
+    }
+    ota_local_unlock();
+    return ok;
 }

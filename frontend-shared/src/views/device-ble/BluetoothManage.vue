@@ -103,8 +103,10 @@
         <el-empty v-if="!info" description="连接并握手后自动读取" :image-size="60" />
         <dl v-else class="ble-kv">
           <div><dt>节点 ID</dt><dd>{{ info.nodeId || '—' }}</dd></div>
-          <div><dt>硬件型号</dt><dd>{{ info.hwModel || '—' }}</dd></div>
+          <div><dt>芯片平台</dt><dd data-test="ble-chip-platform">{{ deviceChipText }}</dd></div>
+          <div><dt>硬件档位</dt><dd data-test="ble-hw-profile">{{ deviceProfileText }}</dd></div>
           <div><dt>固件版本</dt><dd>{{ info.fwVersion || '—' }}</dd></div>
+          <div><dt>运行构建 SHA-256</dt><dd data-test="ble-fw-elf-sha256" class="ble-elf-sha">{{ info.fwElfSha256 || '未上报' }}</dd></div>
           <div><dt>运行时长</dt><dd>{{ formatDuration(info.uptimeSec) }}</dd></div>
           <div><dt>WiFi 状态</dt><dd>#{{ info.wifiState }}（设备状态码）</dd></div>
           <div><dt>链路状态</dt><dd>#{{ info.linkState }}（设备状态码）</dd></div>
@@ -231,6 +233,8 @@
           :client="client"
           :connected="connected"
           :fw-version="info?.fwVersion ?? ''"
+          :hw-profile="info?.hwProfile ?? ''"
+          :fw-elf-sha256="info?.fwElfSha256 ?? ''"
           @upgrading="onOtaUpgrading"
         />
       </el-card>
@@ -253,12 +257,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHeader from '@/components/common/PageHeader.vue'
 import FirmwareUpgrade from './components/FirmwareUpgrade.vue'
 import feedback from '@/utils/feedback'
 import { isBleAuthKeyHex, nodeBleAuthKeyApi } from '@/api/nodeBleAuthKey'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
+import {
+  chipPlatformText,
+  findDeviceProfile,
+  nodeProfileLabel,
+} from '@/utils/deviceIdentity'
 import {
   BleError,
   CERT_SLOT_NONE,
@@ -307,6 +317,19 @@ const lastDiagnostic = ref<BleDiagnostic | null>(null)
 const info = ref<DeviceInfo | null>(null)
 const status = ref<DeviceStatus | null>(null)
 const linkConfig = ref<LinkConfig | null>(null)
+
+const profileStore = useDeviceProfileStore()
+const deviceProfileText = computed(() => {
+  const hwProfile = info.value?.hwProfile
+  if (!hwProfile) return '未上报（旧固件）'
+  return nodeProfileLabel(hwProfile, profileStore.profiles, { catalogUnavailable: Boolean(profileStore.error) })
+})
+const deviceChipText = computed(() => {
+  const profile = findDeviceProfile(profileStore.profiles, info.value?.hwProfile)
+  if (profile?.chip) return chipPlatformText(profile.chip)
+  if (info.value?.hwModel) return chipPlatformText(info.value.hwModel)
+  return '—'
+})
 
 const wifiAps = ref<WifiAp[]>([])
 const wifiScanning = ref(false)
@@ -669,6 +692,10 @@ async function handleFactoryReset(): Promise<void> {
   }
 }
 
+onMounted(() => {
+  void profileStore.ensureLoaded()
+})
+
 onBeforeUnmount(() => {
   client.value?.disconnect()
 })
@@ -731,6 +758,10 @@ onBeforeUnmount(() => {
   grid-template-columns: 1fr;
   gap: 8px;
   margin: 0;
+}
+
+.ble-elf-sha {
+  word-break: break-all;
 }
 
 .ble-kv > div {

@@ -129,6 +129,7 @@ typedef struct {
     bool     ota_end_sha_present;
     uint8_t  ota_end_sha[32];
     char     ota_end_version[32];
+    uint32_t ota_status_last_error;
 } mock_ops_t;
 
 static mock_ops_t g_mock;
@@ -142,6 +143,7 @@ static void mock_reset(void)
     g_mock.scan_count = 2;
     g_mock.status_link = 1;
     g_mock.status_rssi = -55;
+    g_mock.ota_status_last_error = 4;
 }
 
 static esp_err_t mock_info(void *ctx, ble_info_t *out)
@@ -156,6 +158,9 @@ static esp_err_t mock_info(void *ctx, ble_info_t *out)
     snprintf(out->node_id, sizeof out->node_id, "%s", "NODE-INFO");
     snprintf(out->hw_model, sizeof out->hw_model, "%s", "S3P-N16");
     snprintf(out->fw_version, sizeof out->fw_version, "%s", "9.9.9");
+    snprintf(out->hw_profile, sizeof out->hw_profile, "%s", "s3p-n16");
+    snprintf(out->fw_elf_sha256, sizeof out->fw_elf_sha256, "%s",
+             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     out->uptime_sec = 12345;
     out->wifi_state = 2;
     out->link_state = 1;
@@ -355,7 +360,7 @@ static esp_err_t mock_ota_status(void *ctx, ble_ota_status_info_t *out)
         out->bytes_received = 1234;
         out->bytes_written = 1000;
         out->total_size = 5000;
-        out->last_error = 4;
+        out->last_error = m->ota_status_last_error;
     }
     return ESP_OK;
 }
@@ -1217,6 +1222,11 @@ static void test_get_info_status(void)
         CHECK(resp_varint(16, &v) && v == 1, "cert_active_slot field=%u", (unsigned)v);
         CHECK(resp_varint(17, &v) && v == 7, "cert_epoch field=%u", (unsigned)v);
         CHECK(resp_varint(18, &v) && v == 42, "nvs_free field=%u", (unsigned)v);
+        CHECK(resp_bytes(19, &p, &n) && n == 7 && memcmp(p, "s3p-n16", 7) == 0,
+              "hw_profile field 19");
+        CHECK(resp_bytes(20, &p, &n) && n == 64 &&
+              memcmp(p, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 64) == 0,
+              "fw_elf_sha256 field 20");
     }
 
     /* GET_STATUS */
@@ -1901,6 +1911,24 @@ static void test_ota_commands(void)
         expect_err(BLE_OP_OTA_END, 250u + (uint32_t)i, end_errs[i].code);
         CHECK(g_mock.ota_end_calls == 1, "end ops called for error case %u",
               (unsigned)i);
+    }
+
+    /* OTA_END 失败响应：优先按 OTA_STATUS.last_error 映射新错误码 12–18 */
+    struct { uint32_t last_error; const char *code; } end_last_errors[] = {
+        { 3, "too_large" }, { 6, "sha_mismatch" }, { 7, "image_invalid" },
+        { 11, "incomplete" }, { 12, "identity_missing" },
+        { 13, "identity_invalid" }, { 14, "identity_conflict" },
+        { 15, "profile_mismatch" }, { 16, "hardware_mismatch" },
+        { 17, "version_mismatch" }, { 18, "size_mismatch" },
+    };
+    for (size_t i = 0; i < sizeof end_last_errors / sizeof end_last_errors[0]; i++) {
+        mock_reset();
+        g_mock.ota_end_err = ESP_ERR_INVALID_RESPONSE;
+        g_mock.ota_status_last_error = end_last_errors[i].last_error;
+        req_begin(BLE_OP_OTA_END, 270u + (uint32_t)i);
+        send_req();
+        expect_err(BLE_OP_OTA_END, 270u + (uint32_t)i, end_last_errors[i].code);
+        CHECK(g_mock.ota_status_calls == 1, "END failure reads OTA_STATUS once");
     }
 
     /* --- OTA_ABORT --- */

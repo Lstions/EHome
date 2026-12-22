@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -72,6 +73,7 @@ type otaFirmwareEnvelope struct {
 	Chip          string `json:"chip"`
 	FlashMB       uint16 `json:"flash_mb"`
 	Psram         string `json:"psram"`
+	Profile       string `json:"profile"`
 	ModelKey      string `json:"model_key"`
 	IdentityState string `json:"identity_state"`
 }
@@ -87,7 +89,7 @@ func otaRun001(e *harness.Env) {
 	version := "9.9.1"
 	// 单文件包（方案 §4.3）：一个 .ehfw = 清单 + 镜像。版本与 chip/flash 取自镜像头，
 	// psram/profile 取自包内清单；表单不再有第二个字段。
-	body := otaFirmwareImage(version, 0x000D, 3, e.NS("SIM-OTA-001", "elf"), 2048)
+	body := otaFirmwareImage(version, 0x000D, 3, e.NS("SIM-OTA-001", "elf"), 2048, false, "c6-n8")
 	pkg := otaFirmwarePackage(t, filename, body, version, false, "c6-n8")
 
 	created := otaUploadFirmware(e, packageName, pkg).
@@ -113,6 +115,9 @@ func otaRun001(e *harness.Env) {
 	}
 	if fw.URL == "" {
 		t.Fatalf("登记后未生成下载地址: %s", string(created.Raw))
+	}
+	if fw.Profile != "c6-n8" {
+		t.Fatalf("登记硬件档位 = %q，期望 c6-n8", fw.Profile)
 	}
 
 	t.Cleanup(func() {
@@ -190,7 +195,7 @@ func otaRun002(e *harness.Env) {
 	filename := base + ".bin"
 	packageName := base + ".ehfw"
 	// 单文件包（方案 §4.3）：OtaCmd 的 version 来自镜像头，psram/profile 来自包内清单。
-	body := otaFirmwareImage(version, 0x000D, 3, e.NS("SIM-OTA-002", "elf"), 1024)
+	body := otaFirmwareImage(version, 0x000D, 3, e.NS("SIM-OTA-002", "elf"), 1024, false, "c6-n8")
 	pkg := otaFirmwarePackage(t, filename, body, version, false, "c6-n8")
 	sum := sha256.Sum256(body)
 	wantChecksum := hex.EncodeToString(sum[:])
@@ -321,15 +326,16 @@ func otaRun003(e *harness.Env) {
 	t := e.T
 
 	version := "9.9.3"
+	versionB := "9.9.4"
 	baseA := e.NS("SIM-OTA-003", "fw-a")
 	baseB := e.NS("SIM-OTA-003", "fw-b")
 	filenameA := baseA + ".bin"
 	filenameB := baseB + ".bin"
 	// 两份内容不同、elf_sha256 不同的合法镜像（唯一键是 elf，不是文件名）。
-	bodyA := otaFirmwareImage(version, 0x000D, 3, e.NS("SIM-OTA-003", "elf-a"), 512)
-	bodyB := otaFirmwareImage(version+"-b", 0x000D, 3, e.NS("SIM-OTA-003", "elf-b"), 768)
+	bodyA := otaFirmwareImage(version, 0x000D, 3, e.NS("SIM-OTA-003", "elf-a"), 512, false, "c6-n8")
+	bodyB := otaFirmwareImage(versionB, 0x000D, 3, e.NS("SIM-OTA-003", "elf-b"), 768, false, "c6-n8")
 	pkgA := otaFirmwarePackage(t, filenameA, bodyA, version, false, "c6-n8")
-	pkgB := otaFirmwarePackage(t, filenameB, bodyB, version+"-b", false, "c6-n8")
+	pkgB := otaFirmwarePackage(t, filenameB, bodyB, versionB, false, "c6-n8")
 
 	fwA := otaUploadFirmware(e, baseA+".ehfw", pkgA).Expect(http.StatusCreated)
 	fwB := otaUploadFirmware(e, baseB+".ehfw", pkgB).Expect(http.StatusCreated)
@@ -424,7 +430,7 @@ func otaFlipLastChar(s string) string {
 // 只 copy 字符串而不做 NUL 补齐，后面的确定性填充字节就会被当成字段内容，
 // project 读成 "ehome_collector_" + 填充字节，触发 FW_PROJECT_MISMATCH。
 // 这是夹具不像真镜像，不是闸门过严，所以修夹具而不是放宽校验。
-func otaFirmwareImage(version string, chipID uint16, spiSize uint8, elfSeed string, n int) []byte {
+func otaFirmwareImage(version string, chipID uint16, spiSize uint8, elfSeed string, n int, psram bool, profile string) []byte {
 	if n < 0x200 {
 		n = 0x200
 	}
@@ -443,6 +449,23 @@ func otaFirmwareImage(version string, chipID uint16, spiSize uint8, elfSeed stri
 	otaPutFixedString(out[0x90:0xB0], "v6.1")
 	sum := sha256.Sum256([]byte(elfSeed))
 	copy(out[0xB0:0xD0], sum[:])
+	// 身份块：无符号 72 字节 EHOMEID1（见 docs/设计/固件OTA.md §3.4）。
+	flashMB := uint16(8)
+	if spiSize == 4 {
+		flashMB = 16
+	}
+	block := make([]byte, firmwareid.IdentityBlockSize)
+	copy(block[0:8], firmwareid.IdentityMagic)
+	block[8] = firmwareid.IdentityFormatVersion
+	binary.LittleEndian.PutUint16(block[10:12], chipID)
+	binary.LittleEndian.PutUint16(block[12:14], flashMB)
+	if psram {
+		block[14] = 1
+	}
+	copy(block[16:32], profile)
+	copy(block[32:64], version)
+	binary.LittleEndian.PutUint32(block[68:72], crc32.ChecksumIEEE(block[:68]))
+	out = append(out, block...)
 	return out
 }
 
@@ -460,9 +483,13 @@ func otaPutFixedString(dst []byte, s string) {
 // harness.Device.AgeCapabilitySnapshot 同类——造前置条件，不是断言。
 func otaSetTargetHardware(t *testing.T, e *harness.Env, nodeID, chip string, flashMB uint16, psram string) {
 	t.Helper()
+	profile := firmwareid.BuildProfile(chip, flashMB, psram == "yes")
+	if profile == "" {
+		t.Fatalf("无法由目录反推节点 %s 的硬件档位（chip=%s flash_mb=%d psram=%s）", nodeID, chip, flashMB, psram)
+	}
 	res, err := e.SQL().Exec(
-		"UPDATE nodes SET platform = $1, hw_flash_mb = $2, hw_psram = $3 WHERE node_id = $4",
-		chip, flashMB, psram, nodeID)
+		"UPDATE nodes SET platform = $1, hw_profile = $2, hw_source = 'reported', hw_flash_mb = $3, hw_psram = $4 WHERE node_id = $5",
+		chip, profile, flashMB, psram, nodeID)
 	if err != nil {
 		t.Fatalf("写入节点 %s 硬件档案失败: %v", nodeID, err)
 	}

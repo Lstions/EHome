@@ -61,6 +61,7 @@ vi.mock('@/utils/feedback', () => ({
   default: { success: vi.fn(), error: vi.fn(), warn: vi.fn(), info: vi.fn(), confirmDanger: vi.fn(() => Promise.resolve(false)), handleError: vi.fn() },
 }))
 vi.mock('@/stores/node', () => ({ useNodeStore: () => ({ fetchNodes: vi.fn(() => Promise.resolve()) }) }))
+vi.mock('@/stores/deviceProfile', () => ({ useDeviceProfileStore: () => ({ ensureLoaded: vi.fn(() => Promise.resolve()) }) }))
 vi.mock('@/stores/edgeDevice', () => ({ useEdgeDeviceStore: () => ({ fetchList: vi.fn(() => Promise.resolve()) }) }))
 vi.mock('@/router/routeLoaders', () => ({ preloadPrimaryRoutes: vi.fn(() => Promise.resolve([])) }))
 vi.mock('element-plus', () => ({

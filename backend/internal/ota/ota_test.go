@@ -41,6 +41,8 @@ func mustGateNode(t *testing.T, db *gorm.DB, nodeID string) *models.Node {
 		Model:           "esp32c6",
 		Platform:        firmwareid.ChipC6,
 		FirmwareVersion: "0.9.0",
+		HwProfile:       "c6-n8",
+		HwSource:        firmwareid.HwSourceReported,
 		HwFlashMB:       8,
 		HwPsram:         firmwareid.PSRAMNo,
 		Status:          "online",
@@ -62,6 +64,7 @@ func mustGateFirmware(t *testing.T, db *gorm.DB, version string) *models.Firmwar
 		Chip:          firmwareid.ChipC6,
 		FlashMB:       8,
 		Psram:         firmwareid.PSRAMNo,
+		Profile:       "c6-n8",
 		ModelKey:      "esp32c6-n8",
 		IdentityState: firmwareid.IdentityVerified,
 	}
@@ -197,7 +200,6 @@ func TestHandleOtaProgressStateMapping(t *testing.T) {
 	}{
 		{WireDownloading, StatusDownloading},
 		{WireInstalling, StatusInstalling},
-		{WireSuccess, StatusSuccess},
 		{WireFailed, StatusFailed},
 	}
 
@@ -215,11 +217,30 @@ func TestHandleOtaProgressStateMapping(t *testing.T) {
 		if got.Status != c.wantStatus {
 			t.Errorf("wire %d: want %s, got %s", c.wireStatus, c.wantStatus, got.Status)
 		}
-		if c.wireStatus == WireSuccess || c.wireStatus == WireFailed {
+		if c.wireStatus == WireFailed {
 			if got.CompletedAt == nil {
 				t.Errorf("wire %d: completed_at should be set", c.wireStatus)
 			}
 		}
+	}
+
+	// §3.6: wire status=2 (success) no longer transitions the task to a terminal
+	// state; it only updates progress and awaits Hello reconciliation.
+	db.Exec("DELETE FROM ota_tasks")
+	task, _ = mgr.CreateTaskWithOptions(CreateTaskOptions{NodeID: "1", FirmwareID: fw.ID})
+	otaID = task.OtaID
+	mgr.HandleOtaProgress("1", encodeProgress(otaID, WireInstalling, 60))
+	mgr.HandleOtaProgress("1", encodeProgress(otaID, WireSuccess, 100))
+	var got models.OTATask
+	db.Where("ota_id = ?", otaID).First(&got)
+	if got.Status != StatusInstalling {
+		t.Errorf("wire 2 must keep non-terminal status installing, got %s", got.Status)
+	}
+	if got.CompletedAt != nil {
+		t.Error("wire 2 must not set completed_at")
+	}
+	if got.Progress != 100 {
+		t.Errorf("wire 2 progress = %d, want 100", got.Progress)
 	}
 }
 

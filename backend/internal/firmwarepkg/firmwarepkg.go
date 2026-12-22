@@ -36,6 +36,15 @@ const (
 	CodePkgDigestMismatch = "FW_PKG_DIGEST_MISMATCH"
 	CodePkgConflict       = "FW_PKG_CONFLICT"
 	CodePkgTooLarge       = "FW_PKG_TOO_LARGE"
+
+	// 身份块/档位/唯一性错误码（§3.3 上传 18 步）。定义在 firmwareid（解析层只认
+	// FW_IDENTITY_*），这里别名导出方便包层测试引用同一机器码。
+	CodeIdentityMissing    = firmwareid.CodeIdentityMissing
+	CodeIdentityInvalid    = firmwareid.CodeIdentityInvalid
+	CodeIdentityConflict   = firmwareid.CodeIdentityConflict
+	CodeProfileUnsupported = firmwareid.CodeProfileUnsupported
+	CodeDuplicate          = firmwareid.CodeDuplicate
+	CodeVersionDuplicate   = firmwareid.CodeVersionDuplicate
 )
 
 // newError 构造上传层认识的那种错误：*firmwareid.Error。

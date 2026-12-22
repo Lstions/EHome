@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,33 @@ func firmwareTestImage(chipID uint16, spiSize uint8, version, elfSeed string) []
 	return buf
 }
 
+// firmwareTestIdentityBlock 造一个结构合法的 72 字节 EHOMEID1 身份块（§3.2）。
+func firmwareTestIdentityBlock(chipID uint16, flashMB uint16, psram bool, profile, version string) []byte {
+	block := make([]byte, firmwareid.IdentityBlockSize)
+	copy(block[0:8], firmwareid.IdentityMagic)
+	block[8] = firmwareid.IdentityFormatVersion
+	block[9] = 0
+	binary.LittleEndian.PutUint16(block[10:12], chipID)
+	binary.LittleEndian.PutUint16(block[12:14], flashMB)
+	if psram {
+		block[14] = 1
+	}
+	copy(block[16:32], profile)
+	copy(block[32:64], version)
+	binary.LittleEndian.PutUint32(block[68:72], crc32.ChecksumIEEE(block[:68]))
+	return block
+}
+
+// firmwareTestImageWithIdentity 在基础镜像末尾追加身份块。
+func firmwareTestImageWithIdentity(chipID uint16, spiSize uint8, version, elfSeed, profile string, psram bool) []byte {
+	image := firmwareTestImage(chipID, spiSize, version, elfSeed)
+	flashMB := uint16(8)
+	if spiSize == 4 {
+		flashMB = 16
+	}
+	return append(image, firmwareTestIdentityBlock(chipID, flashMB, psram, profile, version)...)
+}
+
 // firmwareTestManifest 生成与镜像自洽的清单（artifact.size/sha256 取自实测字节）。
 func firmwareTestManifest(t *testing.T, artifactName string, artifact []byte, psram bool, profile string) map[string]interface{} {
 	t.Helper()
@@ -78,6 +106,17 @@ func firmwareTestManifest(t *testing.T, artifactName string, artifact []byte, ps
 // firmwareTestPackage 打一个单文件包：fw-manifest.json + <artifactName>。
 func firmwareTestPackage(t *testing.T, artifactName string, artifact []byte, psram bool, profile string) []byte {
 	t.Helper()
+	// 新上传夹具默认附带与镜像头/清单一致的身份块（P1 强制身份块）。
+	// 需要测「缺块/坏块」的用例用 firmwareTestPackageFromManifest 或显式构造。
+	if len(artifact) >= firmwareid.HeaderSize {
+		if ident, err := firmwareid.Parse(artifact[:firmwareid.HeaderSize], int64(len(artifact))); err == nil {
+			if _, scanErr := firmwareid.ScanIdentityBlockBytes(artifact); firmwareid.Code(scanErr) == firmwareid.CodeIdentityMissing {
+				withBlock := append([]byte(nil), artifact...)
+				withBlock = append(withBlock, firmwareTestIdentityBlock(ident.ChipID, ident.FlashMB, psram, profile, ident.Version)...)
+				artifact = withBlock
+			}
+		}
+	}
 	return firmwareTestPackageFromManifest(t, firmwareTestManifest(t, artifactName, artifact, psram, profile), artifactName, artifact)
 }
 
@@ -254,7 +293,7 @@ func TestFirmwareUpload_AcceptsPackage(t *testing.T) {
 	r, db, _ := setupOTATest(t)
 
 	const artifactName = "ehome_collector.bin"
-	image := firmwareTestImage(0x000D, 4, "2.8.0", "c6-n16")
+	image := firmwareTestImageWithIdentity(0x000D, 4, "2.8.0", "c6-n16", "c6-n16", false)
 	pkg := firmwareTestPackage(t, artifactName, image, false, "c6-n16")
 
 	w := httptest.NewRecorder()
@@ -278,6 +317,9 @@ func TestFirmwareUpload_AcceptsPackage(t *testing.T) {
 	}
 	if fw.BuildProfile != "c6-n16" {
 		t.Fatalf("build_profile = %q, want %q", fw.BuildProfile, "c6-n16")
+	}
+	if fw.Profile != "c6-n16" {
+		t.Fatalf("profile = %q, want %q", fw.Profile, "c6-n16")
 	}
 	if fw.IdentityState != "verified" {
 		t.Fatalf("identity_state = %q, want verified", fw.IdentityState)
@@ -470,30 +512,32 @@ func TestFirmwareUpload_DigestMismatch(t *testing.T) {
 	}
 }
 
-// TestFirmwareUpload_ProfileConflict 覆盖 AC-P5（INV-3）：清单 profile 不能由
-// 镜像的 (chip, flash) + 清单 psram 还原 → 400 FW_PKG_CONFLICT。
+// TestFirmwareUpload_ProfileConflict 覆盖 §3.3 步骤 14：清单 identity 与身份块
+// /镜像事实不一致（profile 或 psram）→ 400 FW_PKG_CONFLICT。
 func TestFirmwareUpload_ProfileConflict(t *testing.T) {
 	t.Setenv("EHOME_EXTERNAL_HOST", "firmware-upload-test.local")
 
-	// s3 / 8MB 的镜像配 s3p-n16 的清单：chip 与容量都不匹配。
-	s3Image := firmwareTestImage(0x0009, 3, "2.8.0", "profile-conflict")
-	// psram=false 但清单自称 s3p-n16：同一镜像的另一个错配方向。
-	psramLie := firmwareTestImage(0x0009, 4, "2.8.0", "profile-conflict-2")
+	// 镜像 + 身份块均为 s3 / 16MB / PSRAM / s3p-n16。
+	s3pImage := firmwareTestImageWithIdentity(0x0009, 4, "2.8.0", "profile-conflict", "s3p-n16", true)
+	// 镜像 + 身份块均为 s3 / 16MB / 无 PSRAM / s3-n16。
+	s3Image := firmwareTestImageWithIdentity(0x0009, 4, "2.8.0", "profile-conflict-2", "s3-n16", false)
 
 	cases := []struct {
-		name    string
-		image   []byte
-		psram   bool
-		profile string
+		name        string
+		image       []byte
+		manifestPS  bool
+		manifestPrf string
 	}{
-		{"s3p manifest on s3 image", s3Image, true, "s3p-n16"},
-		{"psram false but profile says s3p", psramLie, false, "s3p-n16"},
+		{"manifest profile differs from block", s3Image, false, "s3p-n16"},
+		{"manifest psram differs from block", s3pImage, false, "s3p-n16"},
+		{"manifest psram true on no-psram block", s3Image, true, "s3-n16"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			r, db, _ := setupOTATest(t)
-			pkg := firmwareTestPackage(t, "ehome_collector.bin", tc.image, tc.psram, tc.profile)
+			manifest := firmwareTestManifest(t, "ehome_collector.bin", tc.image, tc.manifestPS, tc.manifestPrf)
+			pkg := firmwareTestPackageFromManifest(t, manifest, "ehome_collector.bin", tc.image)
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, firmwareUploadWithPackage(t, "fw.ehfw", pkg))
 			if w.Code != http.StatusBadRequest {

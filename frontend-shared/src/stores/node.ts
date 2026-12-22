@@ -21,6 +21,8 @@ const LIST_CACHE_TTL = 15_000
 function listCacheKey(params?: NodeListParams): string {
   return JSON.stringify({
     status: params?.status || '',
+    // 档位筛选是独立维度；旧 `model` 兼容窗口保留在键里，避免新旧参数命中同一缓存。
+    profile: params?.profile || '',
     model: params?.model || '',
     search: params?.search || '',
     page: params?.page || 1,

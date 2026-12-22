@@ -500,7 +500,7 @@ export class BleClient {
    */
   async uploadFirmware(
     file: Blob & { name?: string },
-    callbacks: OtaUploadCallbacks = {},
+    callbacks: OtaUploadCallbacks & { version?: string } = {},
   ): Promise<OtaUploadResult> {
     const fileError = validateFirmwareFile(file)
     if (fileError) throw new BleError('invalid-argument', fileError)
@@ -519,9 +519,11 @@ export class BleClient {
     this.otaUploading = true
     let begun = false
     let flowStarted = false
+    // 版本在 OTA_BEGIN 阶段随请求发送（可选）；runOtaUpload 的 OtaUploadOptions 不承载版本。
+    const { version, ...uploadCallbacks } = callbacks
     const reportPhase = (phase: OtaPhase): void => {
       try {
-        callbacks.onPhase?.(phase)
+        uploadCallbacks.onPhase?.(phase)
       } catch {
         // 页面回调异常不能中断协议流程。
       }
@@ -535,7 +537,7 @@ export class BleClient {
         throw new BleError('write-failed', `探测到的 BULK 可写长度非法：${probedMax}`)
       }
       const sha256 = await computeFirmwareSha256(file)
-      const beginResult = await this.sendOtaBegin(file.size, sha256)
+      const beginResult = await this.sendOtaBegin(file.size, sha256, version)
       begun = true
       const effectiveChunkMax = Math.min(beginResult.chunkMax, probedMax - OTA_BULK_OFFSET_BYTES)
       if (effectiveChunkMax <= 0) {
@@ -556,7 +558,7 @@ export class BleClient {
         status: () => this.otaStatus(),
         end: (value) => this.otaEnd(value),
         abort: () => this.abortOtaQuietly(),
-        callbacks,
+        callbacks: uploadCallbacks,
         sleep: this.sleep,
         now: this.now,
         statusPollIntervalMs: this.otaStatusPollIntervalMs,
@@ -565,7 +567,7 @@ export class BleClient {
     } catch (error) {
       if (!flowStarted) {
         if (begun) await this.abortOtaQuietly()
-        reportPhase(callbacks.signal?.aborted ? 'aborted' : 'error')
+        reportPhase(uploadCallbacks.signal?.aborted ? 'aborted' : 'error')
       }
       throw error
     } finally {

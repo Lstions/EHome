@@ -250,7 +250,7 @@ func TestEnvelopeContract_OTACreateTaskReturnsObjectData(t *testing.T) {
 	// 否则建任务会被 409 拒绝（本用例锁的是 201 的信封形状）。
 	fw := models.Firmware{
 		Version: "1.0.0", Checksum: "x", URL: "http://example/fw.bin", SizeBytes: 10,
-		Chip: firmwareid.ChipC6, FlashMB: 8, Psram: firmwareid.PSRAMNo,
+		Chip: firmwareid.ChipC6, FlashMB: 8, Psram: firmwareid.PSRAMNo, Profile: "c6-n8",
 		ModelKey: "esp32c6-n8", IdentityState: firmwareid.IdentityVerified,
 	}
 	if err := db.Create(&fw).Error; err != nil {
@@ -258,7 +258,8 @@ func TestEnvelopeContract_OTACreateTaskReturnsObjectData(t *testing.T) {
 	}
 	if err := db.Create(&models.Node{
 		NodeID: "CONTRACT-OTA", Name: "ota", Status: "online",
-		Platform: firmwareid.ChipC6, HwFlashMB: 8, HwPsram: firmwareid.PSRAMNo,
+		Platform: firmwareid.ChipC6, HwProfile: "c6-n8", HwSource: firmwareid.HwSourceReported,
+		HwFlashMB: 8, HwPsram: firmwareid.PSRAMNo,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}

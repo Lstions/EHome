@@ -20,15 +20,17 @@ export interface Firmware {
   created_at: string
 
   // ── 身份（镜像头 + 包内清单交叉校验，不接受人手填写）──────────────────────
+  /** 硬件档位（如 `s3p-n16`）；节点/固件兼容性的唯一键（目录见 /device-profiles） */
+  profile?: string
   /** `esp32c6` / `esp32s3` */
   chip?: string
   /** 8 / 16；0 = 未知（只有 legacy 行会如此） */
   flash_mb?: number
   /** `yes` / `no`；`''` 只出现在 identity_state='legacy' 的行 */
   psram?: string
-  /** chip-flash，如 `esp32c6-n8`；**不含 p** */
+  /** @deprecated 兼容窗口旧投影（chip-flash，不含 p）；新代码用 `profile`（P3 清理） */
   model_key?: string
-  /** 包内清单的 `identity.profile`，如 `s3p-n16`；仅展示与排障 */
+  /** @deprecated 兼容窗口旧列；以 `profile` 为准（P3 清理） */
   build_profile?: string
   elf_sha256?: string
   built_at_raw?: string
@@ -45,6 +47,8 @@ export interface Firmware {
   compatible?: boolean
   /** 命中的闸门机器码（与 409 的 data.reasons 同源），用于展示原因 */
   reasons?: string[]
+  /** 仅带 `node_id` 查询时返回：本次结果集中最高版本的兼容稳定版 */
+  recommended?: boolean
 }
 
 export type FirmwareChannel = 'stable' | 'beta' | 'internal'
@@ -59,7 +63,11 @@ export type FirmwareIdentityState = 'verified' | 'legacy' | 'duplicate'
  */
 export interface FirmwareListParams {
   node_id?: number | string
+  /** 硬件档位目录 id；非法 400 */
+  profile?: string
+  /** @deprecated 兼容窗口旧参数，新代码用 `profile` */
   chip?: string
+  /** @deprecated 兼容窗口旧参数，新代码用 `profile` */
   flash_mb?: number
   channel?: string
   q?: string
@@ -100,13 +108,13 @@ export const OTA_GATE_REASON_TEXT: Record<string, string> = {
   OTA_GATE_WITHDRAWN: '该固件已撤回，不能再用于升级',
   // 单文件包改造后用户手上只有 .ehfw：D-6 保留下来的 identity_state 列让
   // 「从备份恢复的旧行」仍会走到这条闸门，文案必须指向现在真实存在的产物形态。
-  OTA_GATE_FIRMWARE_UNVERIFIED: '固件身份未验证（历史数据），需重新上传固件包（.ehfw）',
-  OTA_GATE_HARDWARE_UNKNOWN: '节点硬件档案不完整（芯片/容量/PSRAM 有缺失），需先补录',
-  OTA_GATE_MODEL_MISMATCH: '芯片型号与节点不一致',
-  OTA_GATE_FLASH_MISMATCH: 'Flash 容量档位与节点不一致',
-  OTA_GATE_PSRAM_REQUIRED: '该固件需要 PSRAM，节点没有 PSRAM',
-  OTA_GATE_PSRAM_MISMATCH: '该固件不带 PSRAM，节点有 PSRAM',
-  OTA_GATE_IMAGE_TOO_LARGE: '固件超出节点分区槽容量',
+  OTA_GATE_FIRMWARE_UNVERIFIED: '固件身份未验证（历史数据），需重新上传带身份块的固件包（.ehfw）',
+  OTA_GATE_HARDWARE_UNKNOWN: '节点硬件档位未识别或来源不可信（待识别/档位不一致），需先确认节点硬件档位',
+  OTA_GATE_MODEL_MISMATCH: '芯片平台与节点硬件档位不一致',
+  OTA_GATE_FLASH_MISMATCH: 'Flash 容量与节点硬件档位不一致',
+  OTA_GATE_PSRAM_REQUIRED: '该固件档位需要 PSRAM，节点硬件档位没有 PSRAM',
+  OTA_GATE_PSRAM_MISMATCH: '该固件档位不带 PSRAM，节点硬件档位有 PSRAM',
+  OTA_GATE_IMAGE_TOO_LARGE: '固件超出节点硬件档位的分区槽容量',
   OTA_GATE_NOT_AN_UPGRADE: '目标版本不高于节点当前版本',
   OTA_GATE_BELOW_MIN_VERSION: '节点当前版本低于该固件要求的最低版本',
 }
@@ -162,12 +170,9 @@ export function firmwareChannelText(channel?: string): string {
   return channel || '未知'
 }
 
-/** 列表/详情展示用「档位」：优先 model_key，退回 build_profile，都无则空串。 */
+/** 列表/详情展示用「档位」：以 `profile` 为准；旧行无 profile 返回空串（UI 显示未知档位）。 */
 export function firmwareProfileText(firmware: Firmware): string {
-  const profile = firmware.build_profile || ''
-  const modelKey = firmware.model_key || ''
-  if (profile && modelKey && profile !== modelKey) return `${modelKey} / ${profile}`
-  return modelKey || profile
+  return (firmware.profile || '').trim()
 }
 
 /* ────────────────────────────────────────────────────────────────────────────
@@ -178,19 +183,24 @@ export function firmwareProfileText(firmware: Firmware): string {
  * ──────────────────────────────────────────────────────────────────────────── */
 export const FIRMWARE_ERROR_TEXT: Record<string, string> = {
   // ── 固件包（单文件，§5.3 建议列的逐字对应；`FW_META_*` 已废弃、服务端不再产生）──
-  FW_PKG_REQUIRED: '这是裸镜像；用 `esp32-collector/tools/pack_firmware.py` 打包后上传',
-  FW_PKG_INVALID: '包结构不合法；用 `ehomectl firmware verify --pkg <file>` 看第一个错误',
-  FW_PKG_UNSUPPORTED: '包格式版本高于服务端，请升级平台',
-  FW_PKG_DIGEST_MISMATCH: '包已损坏或被改动，重新打包',
-  FW_PKG_CONFLICT: '包内档位与镜像不一致，用构建产出的原始包重传',
-  FW_PKG_TOO_LARGE: '包异常膨胀',
-  FW_NOT_IMAGE: '不是 ESP 固件镜像（magic 不是 0xE9）',
-  FW_TRUNCATED: '固件文件被截断或过短，无法解析镜像头',
-  FW_PROJECT_MISMATCH: '固件 project 不是 ehome_collector，传错项目的产物了',
-  FW_CHIP_UNSUPPORTED: '镜像内的芯片型号不在支持列表（esp32c6 / esp32s3）',
-  FW_FLASH_UNSUPPORTED: '镜像内的 Flash 档位不受支持（只支持 8MB / 16MB）',
-  FW_TOO_LARGE: '固件超出该容量档位的分区槽上限',
+  FW_PKG_REQUIRED: '这是裸 ESP 镜像（未打包）；用 `esp32-collector/tools/pack_firmware.py` 打包成 .ehfw 后上传',
+  FW_PKG_INVALID: '固件包结构不合法（ZIP/清单条目、名称或压缩方式非法）；用 `ehomectl firmware verify --pkg <file>` 看第一个错误',
+  FW_PKG_UNSUPPORTED: '固件包清单格式版本高于服务端，请升级平台',
+  FW_PKG_DIGEST_MISMATCH: '包内镜像的长度/SHA256 与清单不一致，包已损坏或被改动，重新打包',
+  FW_PKG_CONFLICT: '包内清单的档位/PSRAM 与镜像事实不一致，用构建产出的原始包重传',
+  FW_PKG_TOO_LARGE: '固件包异常膨胀或整包超过 8 MiB 上限',
+  FW_NOT_IMAGE: '既不是 .ehfw（或同格式 .zip）也不是裸 ESP 固件镜像（magic 不是 0xE9）',
+  FW_TRUNCATED: '固件镜像被截断或过短，无法解析镜像头',
+  FW_PROJECT_MISMATCH: '镜像 project 不是 ehome_collector，传错项目的产物了',
+  FW_CHIP_UNSUPPORTED: '镜像内的芯片不在硬件档位目录支持范围（esp32c6 / esp32s3）',
+  FW_FLASH_UNSUPPORTED: '镜像内的 Flash 容量不在硬件档位目录支持范围（8MB / 16MB）',
+  FW_TOO_LARGE: '固件镜像超过该硬件档位的分区槽上限',
   FW_DUPLICATE: '同一份构建已经上传过（elf_sha256 重复），无需重传',
+  FW_VERSION_DUPLICATE: '同一硬件档位下该版本号已存在（不同构建）；请升级版本号或删除同版本旧行',
+  FW_IDENTITY_MISSING: '固件镜像缺少身份块；请用 build_firmware.sh 按档位重新构建并打包后上传',
+  FW_IDENTITY_INVALID: '固件身份块损坏（CRC/格式/字符串/保留字节非法或合法块多于一个）；请重新构建并打包',
+  FW_IDENTITY_CONFLICT: '固件身份块与镜像头的芯片/Flash/版本不一致；请重新按档位构建',
+  FW_PROFILE_UNSUPPORTED: '固件档位不在当前平台的档位目录（或目录事实不一致）；请确认构建传入的档位',
   FIRMWARE_IN_USE: '该固件有在途 OTA 任务，暂时不能撤回或删除；等任务结束后再试',
 }
 

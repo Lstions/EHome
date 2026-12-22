@@ -40,6 +40,11 @@ typedef enum {
     HELLO_F_LAST_MANIFEST = 7,
     HELLO_F_PROTO_VERSION = 8,
     HELLO_F_HANDSHAKE_NONCE = 9,
+    /* 可选字段组 10–13（方案 §3.4）：必须整组出现或整组不出现 */
+    HELLO_F_HW_PROFILE    = 10,
+    HELLO_F_FLASH_MB      = 11,
+    HELLO_F_PSRAM         = 12,
+    HELLO_F_ELF_SHA256    = 13,
 } hello_field_t;
 
 /* HelloAck (0x12) */

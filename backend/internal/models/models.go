@@ -17,27 +17,33 @@ import (
 // 一个 Node = 一个物理边缘设备 (ESP32-C6/S3) 的中心端抽象
 // 字段含义见 docs/设计/节点/详细设计.md
 type Node struct {
-	ID              uint       `gorm:"primaryKey" json:"id"`
-	NodeID          string     `gorm:"column:node_id;type:varchar(32);uniqueIndex;not null" json:"node_id"` // 物理 ID (hex string, e.g. "F0F5BD02F35C")
-	Name            string     `gorm:"size:64;not null" json:"name"`
-	Model           string     `gorm:"size:20" json:"model"`
-	FirmwareVersion string     `gorm:"size:32" json:"firmware_version"`
-	ProtocolVersion string     `gorm:"size:16;default:2.2" json:"protocol_version"`       // v2.2
-	Platform        string     `gorm:"size:16" json:"platform"`                           // ESP32 / ESP32S3 / ESP32C6
-	HwFlashMB       uint16     `gorm:"column:hw_flash_mb;default:0" json:"hw_flash_mb"`   // 硬件容量档；0=未识别（方案 §5.3：未知即拒绝，不可 force）
-	HwPsram         string     `gorm:"column:hw_psram;size:8;default:''" json:"hw_psram"` // yes/no/""；"" 只由 OTA_GATE_HARDWARE_UNKNOWN 拒绝
-	Status          string     `gorm:"size:20;default:offline" json:"status"`
-	ConfigVersion   string     `gorm:"size:64" json:"config_version"`
-	ConfigStatus    string     `gorm:"size:20;default:pending" json:"config_status"`
-	LastSeen        *time.Time `json:"last_seen"`
-	LastPingAt      *time.Time `json:"last_ping_at"`
-	UptimeSeconds   uint32     `json:"uptime_seconds"`
-	PingLatencyMs   int32      `json:"ping_latency_ms"`
-	MQTTTopicUp     string     `gorm:"size:128" json:"mqtt_topic_up"`
-	MQTTTopicDown   string     `gorm:"size:128" json:"mqtt_topic_down"`
-	WiFiSSID        string     `gorm:"size:64" json:"wifi_ssid"`
-	WiFiRSSI        int        `json:"wifi_rssi"`
-	FreeHeapBytes   int        `json:"free_heap_bytes"`
+	ID              uint   `gorm:"primaryKey" json:"id"`
+	NodeID          string `gorm:"column:node_id;type:varchar(32);uniqueIndex;not null" json:"node_id"` // 物理 ID (hex string, e.g. "F0F5BD02F35C")
+	Name            string `gorm:"size:64;not null" json:"name"`
+	Model           string `gorm:"size:20" json:"model"`
+	FirmwareVersion string `gorm:"size:32" json:"firmware_version"`
+	ProtocolVersion string `gorm:"size:16;default:2.2" json:"protocol_version"`       // v2.2
+	Platform        string `gorm:"size:16" json:"platform"`                           // ESP32 / ESP32S3 / ESP32C6
+	HwFlashMB       uint16 `gorm:"column:hw_flash_mb;default:0" json:"hw_flash_mb"`   // 硬件容量档；0=未识别（方案 §5.3：未知即拒绝，不可 force）
+	HwPsram         string `gorm:"column:hw_psram;size:8;default:''" json:"hw_psram"` // yes/no/""；"" 只由 OTA_GATE_HARDWARE_UNKNOWN 拒绝
+	// ── 硬件档位（见 docs/设计/节点.md §2.1 与 docs/设计/固件OTA.md）──
+	// hw_profile 是节点兼容性的唯一键；hw_flash_mb/hw_psram/platform 是兼容投影。
+	HwProfile     string     `gorm:"column:hw_profile;size:16;default:'';index" json:"hw_profile"`
+	HwSource      string     `gorm:"column:hw_source;size:16;default:unknown" json:"hw_source"` // unknown/reported/manual/mismatch/backfill
+	HwReportedAt  *time.Time `gorm:"column:hw_reported_at" json:"hw_reported_at"`               // 仅 reported/mismatch 写入
+	FwElfSHA256   string     `gorm:"column:fw_elf_sha256;size:64;default:''" json:"fw_elf_sha256"`
+	Status        string     `gorm:"size:20;default:offline" json:"status"`
+	ConfigVersion string     `gorm:"size:64" json:"config_version"`
+	ConfigStatus  string     `gorm:"size:20;default:pending" json:"config_status"`
+	LastSeen      *time.Time `json:"last_seen"`
+	LastPingAt    *time.Time `json:"last_ping_at"`
+	UptimeSeconds uint32     `json:"uptime_seconds"`
+	PingLatencyMs int32      `json:"ping_latency_ms"`
+	MQTTTopicUp   string     `gorm:"size:128" json:"mqtt_topic_up"`
+	MQTTTopicDown string     `gorm:"size:128" json:"mqtt_topic_down"`
+	WiFiSSID      string     `gorm:"size:64" json:"wifi_ssid"`
+	WiFiRSSI      int        `json:"wifi_rssi"`
+	FreeHeapBytes int        `json:"free_heap_bytes"`
 	// LargestFreeInternalBytes is StatusReport perf field 29 (P4, 2026-10-10):
 	// the largest free internal heap block.  This is the unit the firmware memory
 	// gate (main/mem_guard.c) judges on, so it is what makes "did the node pass
@@ -409,6 +415,8 @@ type OTATask struct {
 	Progress    uint8      `gorm:"default:0" json:"progress"`
 	ErrorMsg    string     `gorm:"size:256" json:"error_msg"`
 	ToVersion   string     `gorm:"size:32" json:"to_version"`
+	ToProfile   string     `gorm:"column:to_profile;size:32;default:''" json:"to_profile"`
+	ToElfSHA256 string     `gorm:"column:to_elf_sha256;size:64;default:''" json:"to_elf_sha256"`
 	Forced      bool       `gorm:"column:forced;default:false" json:"forced"`                   // 是否绕过闸门（方案 §5.4：只有版本方向两条可 force）
 	ForceReason string     `gorm:"column:force_reason;size:256;default:''" json:"force_reason"` // 强制原因（落审计）
 	Source      string     `gorm:"column:source;size:16;default:user" json:"source"`            // user/system；system 时闸门跳过版本方向判定（否则回滚天天被拒）
@@ -452,6 +460,7 @@ type Firmware struct {
 	// 依赖 GORM 的缩略词拆分规则（IDFVer / ElfSHA256 会拆错）太脆。
 	Chip       string `gorm:"column:chip;size:16;default:''" json:"chip"`
 	FlashMB    uint16 `gorm:"column:flash_mb;default:0" json:"flash_mb"`
+	Profile    string `gorm:"column:profile;size:32;default:''" json:"profile"`
 	ModelKey   string `gorm:"column:model_key;size:32;default:''" json:"model_key"`
 	ElfSHA256  string `gorm:"column:elf_sha256;size:64;default:''" json:"elf_sha256"` // 唯一键（部分索引，见 dbschema）
 	BuiltAtRaw string `gorm:"column:built_at_raw;size:32;default:''" json:"built_at_raw"`

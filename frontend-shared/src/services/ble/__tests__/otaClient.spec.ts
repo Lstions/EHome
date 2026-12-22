@@ -274,6 +274,8 @@ class FakeOtaDevice {
           w.writeVarint(16, 1)
           w.writeVarint(17, 3)
           w.writeVarint(18, 20)
+          w.writeString(19, 's3p-n16')
+          w.writeString(20, 'a'.repeat(64))
         })
       }
       case BLE_OPCODES.OTA_BEGIN: {
@@ -505,6 +507,29 @@ describe('BleClient.uploadFirmware（假传输）', () => {
     })
     expect(typeof progress[progress.length - 1].speedBps).toBe('number')
     expect(progress[progress.length - 1].elapsedMs).toBeGreaterThanOrEqual(0)
+  })
+
+  it('uploadFirmware 第二参 version 传入 OTA_BEGIN（身份块版本），不进入 runOtaUpload 选项', async () => {
+    const device = new FakeOtaDevice()
+    const client = makeClient(device)
+    await client.connect()
+    const file = makeFile(300)
+    await client.uploadFirmware(file, { version: '3.1.0' })
+    expect(device.beginRequests[0].version).toBe('3.1.0')
+    // 不传 version 时 OTA_BEGIN 字段 4 缺省
+    device.otaActive = false
+    await client.uploadFirmware(makeFile(300))
+    expect(device.beginRequests[1].version).toBeUndefined()
+  })
+
+  it('GET_INFO 字段 19/20 解码为 hwProfile/fwElfSha256（旧固件缺失为 undefined）', async () => {
+    const device = new FakeOtaDevice()
+    const client = makeClient(device)
+    await client.connect()
+    const info = await client.getInfo()
+    expect(info.hwProfile).toBe('s3p-n16')
+    expect(info.fwElfSha256).toBe('a'.repeat(64))
+    expect(info.hwModel).toBe('s3p-n16')
   })
 
   it('探测的 BULK 可写长度小于设备 chunk_max 时按 (探测长度 - 4) 分块', async () => {

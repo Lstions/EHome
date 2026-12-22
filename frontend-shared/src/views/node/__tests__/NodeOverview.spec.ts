@@ -64,7 +64,8 @@ const { mockGetDetail, mockChannelList, mockChannelDelete, mockChannelReconfigur
   //   后续用例传 config_status / config_sync_state 等「合法但默认值里没出现」的
   //   可选字段就报 TS2353。标注为真实的 Node 接口后，可选字段全部合法。
   mockGetDetail: vi.fn((): Promise<Node> => Promise.resolve({
-    id: 1, node_id: 'F0F5BDFFFE02', name: '机房采集器', model: 'esp32s3', status: 'online',
+    id: 1, node_id: 'F0F5BDFFFE02', name: '机房采集器', model: 'esp32s3', platform: 'esp32s3',
+    hw_profile: 's3p-n16', hw_source: 'reported', status: 'online',
     firmware_version: '2.5.18', protocol_version: '2.2', connection_type: 'wifi',
     connection_quality: 92, latency_ms: 12, ping_latency_ms: 12,
     wifi_rssi: -62, free_heap_bytes: 153600, uptime_seconds: 187980,
@@ -170,6 +171,19 @@ vi.mock('@/api/channel', () => ({ channelApi: { getList: mockChannelList, delete
 vi.mock('@/api/client', () => ({ default: { get: mockClientGet } }))
 vi.mock('@/stores/websocket', () => ({
   useWebSocketStore: () => ({ connected: true, subscribe: mockSubscribe }),
+}))
+vi.mock('@/stores/deviceProfile', () => ({
+  useDeviceProfileStore: () => ({
+    profiles: [
+      { id: 'c6-n8', chip: 'esp32c6', chip_id: 13, flash_mb: 8, psram: false, ota_slot_bytes: 3670016, partition_table: 'partitions/ota_8m.csv', ble_default: true, display_name: 'ESP32-C6 8MB' },
+      { id: 's3p-n16', chip: 'esp32s3', chip_id: 9, flash_mb: 16, psram: true, ota_slot_bytes: 6815744, partition_table: 'partitions/ota_16m.csv', ble_default: true, display_name: 'ESP32-S3 16MB + PSRAM' },
+    ],
+    catalogReady: true,
+    loading: false,
+    error: '',
+    ensureLoaded: vi.fn(() => Promise.resolve()),
+    retry: vi.fn(() => Promise.resolve()),
+  }),
 }))
 vi.mock('@/stores/dma', () => ({
   useDmaStore: () => ({ mergedChannels: mockDmaChannelsRef.value, loading: false, toggling: {}, fetch: mockDmaFetch, clearCache: vi.fn(), toggle: vi.fn() }),
@@ -280,16 +294,50 @@ describe('NodeOverview (生产页)', () => {
     expect(wrapper.text()).toContain('优秀')
   })
 
-  it('渲染五格统计条：型号/固件/最后上线/在线时长/协议版本', async () => {
+  it('渲染五格统计条：芯片平台/当前版本/最后上线/在线时长/协议版本', async () => {
     const wrapper = mount(NodeOverview, { global: { stubs } })
     await flushPromises()
     const strip = wrapper.find('.stat-strip')
     expect(strip.exists()).toBe(true)
     const text = strip.text()
-    expect(text).toContain('esp32s3')
+    expect(text).toContain('芯片平台')
+    expect(text).toContain('ESP32-S3')
+    expect(text).toContain('当前版本')
     expect(text).toContain('2.5.18')
     expect(text).toContain('2.2')
     expect(text).toContain('在线时长')
+    expect(text).not.toContain('型号')
+  })
+
+  it('基本信息显示硬件档位/档位来源/当前固件版本，并透传 hwProfile/hwSource 给 OTAForm', async () => {
+    const wrapper = mount(NodeOverview, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="node-info-chip"]').text()).toBe('ESP32-S3')
+    expect(wrapper.find('[data-test="node-info-profile"]').text()).toBe('s3p-n16')
+    expect(wrapper.find('[data-test="node-info-source"]').text()).toBe('设备上报')
+    expect(wrapper.text()).toContain('当前固件版本')
+    expect(wrapper.text()).not.toContain('型号')
+    const ota = wrapper.findComponent({ name: 'OTAForm' })
+    if (ota.exists()) {
+      expect(ota.props('hwProfile')).toBe('s3p-n16')
+      expect(ota.props('hwSource')).toBe('reported')
+      expect((ota.props() as Record<string, unknown>).collectorModel).toBeUndefined()
+    }
+  })
+
+  it('hw_source=mismatch 显示现场重刷提示', async () => {
+    mockGetDetail.mockResolvedValueOnce({
+      id: 5, node_id: 'MISMATCH01', name: '档位不一致节点', model: 'esp32s3',
+      platform: 'esp32s3', hw_profile: 's3-n8', hw_source: 'mismatch', status: 'online',
+      firmware_version: '2.5.18', connection_quality: 90, latency_ms: 10, ping_latency_ms: 10,
+      capabilities: {}, config: {},
+    } as any)
+    const wrapper = mount(NodeOverview, { global: { stubs } })
+    await flushPromises()
+    const hint = wrapper.find('[data-test="node-hw-mismatch"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('档位与运行探测不一致，需现场重刷')
+    expect(wrapper.find('[data-test="node-info-source"]').text()).toBe('档位不一致')
   })
 
   it('实时指标卡仅显示真实后端字段（RSSI/堆内存/延迟/固件在线时长）', async () => {
@@ -574,7 +622,7 @@ describe('NodeOverview (生产页)', () => {
   // 改前五格统计条与基本信息表的 6 处空值都渲染半角连字符 '-'，
   // 与全站其余页面的 '—' 不一致，也和「减号/分隔符」同形难以辨读。
 
-  it('型号/固件版本/协议版本缺失时渲染 — 而不是半角 -', async () => {
+  it('芯片平台/当前版本/协议版本缺失时渲染 — 而不是半角 -', async () => {
     mockGetDetail.mockResolvedValueOnce({
       id: 3, node_id: 'NOSPEC01', name: '', status: 'offline',
       // 三个可选标识字段全部缺失 —— 后端确实可能不返回
@@ -585,7 +633,7 @@ describe('NodeOverview (生产页)', () => {
     const wrapper = mount(NodeOverview, { global: { stubs } })
     await flushPromises()
 
-    // 五格统计条：型号 / 固件版本 / 协议版本 三格必须显示 —
+    // 五格统计条：芯片平台 / 当前版本 / 协议版本 三格必须显示 —
     const strip = wrapper.find('.stat-strip')
     expect(strip.exists()).toBe(true)
     const values = strip.findAll('.stat-value').map(v => v.text().trim())
@@ -594,7 +642,7 @@ describe('NodeOverview (生产页)', () => {
     // 且绝不能出现半角连字符占位
     expect(values).not.toContain('-')
 
-    // 基本信息表：节点名称/型号/固件版本 同样显示 —
+    // 基本信息表：节点名称/芯片平台/当前固件版本 同样显示 —
     const infoVals = wrapper.findAll('.info-card .info-val').map(v => v.text().trim())
     expect(infoVals.filter(v => v === '—').length).toBeGreaterThanOrEqual(3)
     expect(infoVals).not.toContain('-')
@@ -811,6 +859,13 @@ describe('NodeOverview (生产页)', () => {
     await flushPromises()
     expect(mockElMessageBoxConfirm).toHaveBeenCalled()
     expect(mockCancelOTA).toHaveBeenCalledWith('1', 2)
+    // 取消只停止平台跟踪（不下发中止、不通知设备），文案不得宣称已中断设备侧升级
+    const cancelMessage = String(mockElMessageBoxConfirm.mock.calls.at(-1)?.[0] ?? '')
+    expect(cancelMessage).toContain('仅停止平台跟踪')
+    expect(cancelMessage).toContain('设备可能继续')
+    expect(cancelMessage).not.toContain('中断设备')
+    expect(source).toContain('已停止平台跟踪')
+    expect(source).not.toContain('中断设备侧升级')
   })
 
   it('OTA 历史 TAB：离线时取消按钮禁用', async () => {

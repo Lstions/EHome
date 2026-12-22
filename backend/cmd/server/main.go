@@ -1080,7 +1080,11 @@ func main() {
 	// 在源码里显式可见。要关掉它，改这一行并随代码评审。
 	api.SetupRoutes(r, db, wsHub, nodeMgr, otaMgr, driverRegistry, commandService, alertEvaluator, automationEvaluator, automationPlanner, datasourceSvc, sourceGroupSvc, notifyDispatcher, fieldResolver.registry, certMgr, api.ControlPolicy{
 		RawDiagnosticsEnabled: true,
-	})
+	},
+		// 上传身份块策略：P1 起强制（缺块 → FW_IDENTITY_MISSING）；P0 过渡窗口如需
+		// 暂时放行缺块旧包，只需把 AllowMissingIdentityBlock 改为 true（行为开关按仓库约定
+		// 走代码字面量，不走环境变量）。包内一旦有身份块仍按 18 步完整校验。
+		api.FirmwareUploadPolicy{AllowMissingIdentityBlock: false})
 
 	// P2：静态资源缓存头（/assets immutable、SPA 入口 no-cache）封装在 static.go。
 	// staticDir 在 main 顶部已读取一次（维护引擎与全量引擎必须服务同一份产物）。

@@ -71,6 +71,7 @@ vi.mock('@/stores/user', () => ({
 }))
 vi.mock('@/stores/ui', () => ({ useUIStore: () => ({ sidebarCollapsed: false, toggleSidebar: vi.fn() }) }))
 vi.mock('@/stores/node', () => ({ useNodeStore: () => ({ fetchNodes: vi.fn(() => Promise.resolve()) }) }))
+vi.mock('@/stores/deviceProfile', () => ({ useDeviceProfileStore: () => ({ ensureLoaded: vi.fn(() => Promise.resolve()) }) }))
 vi.mock('@/stores/edgeDevice', () => ({ useEdgeDeviceStore: () => ({ fetchList: vi.fn(() => Promise.resolve()) }) }))
 vi.mock('@/router/routeLoaders', () => ({ preloadPrimaryRoutes: vi.fn(() => Promise.resolve([])) }))
 vi.mock('@/composables/useResponsive', () => ({

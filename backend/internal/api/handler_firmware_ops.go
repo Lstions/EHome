@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"ehome/backend/internal/audit"
+	"ehome/backend/internal/dbschema"
+	"ehome/backend/internal/deviceprofile"
 	"ehome/backend/internal/firmwareid"
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/ota"
@@ -30,13 +32,15 @@ import (
 // reasons 与 409 的 data.reasons 同源（OTA_GATE_* 机器码），前端只维护一张映射表。
 type firmwareListItem struct {
 	*models.Firmware
-	Compatible *bool    `json:"compatible,omitempty"`
-	Reasons    []string `json:"reasons,omitempty"`
+	Compatible  *bool    `json:"compatible,omitempty"`
+	Reasons     []string `json:"reasons,omitempty"`
+	Recommended *bool    `json:"recommended,omitempty"`
 }
 
 // firmwareListQuery 是 GET /api/v1/firmwares 的查询参数（§4.3 / T1b.1）。
 type firmwareListQuery struct {
 	NodeID           string
+	Profile          string
 	Chip             string
 	FlashMB          uint16
 	Channel          string
@@ -54,6 +58,12 @@ func parseFirmwareListQuery(c *gin.Context) (firmwareListQuery, error) {
 		NodeID:  strings.TrimSpace(c.Query("node_id")),
 		Q:       strings.TrimSpace(c.Query("q")),
 		Channel: strings.TrimSpace(c.Query("channel")),
+	}
+	if raw := strings.TrimSpace(c.Query("profile")); raw != "" {
+		if !deviceprofile.Known(raw) {
+			return q, fmt.Errorf("profile must be one of c6-n8/c6-n16/s3-n8/s3-n16/s3p-n8/s3p-n16 (got %q)", raw)
+		}
+		q.Profile = raw
 	}
 	if raw := strings.TrimSpace(c.Query("chip")); raw != "" {
 		chip := firmwareid.CanonicalChip(raw)
@@ -93,6 +103,9 @@ func (q firmwareListQuery) apply(db *gorm.DB) *gorm.DB {
 	if !q.IncludeWithdrawn {
 		db = db.Where("withdrawn_at IS NULL")
 	}
+	if q.Profile != "" {
+		db = db.Where("profile = ?", q.Profile)
+	}
 	if q.Chip != "" {
 		db = db.Where("chip = ?", q.Chip)
 	}
@@ -105,8 +118,8 @@ func (q firmwareListQuery) apply(db *gorm.DB) *gorm.DB {
 	if q.Q != "" {
 		like := "%" + strings.ToLower(q.Q) + "%"
 		db = db.Where(
-			"LOWER(version) LIKE ? OR LOWER(model_key) LIKE ? OR LOWER(build_profile) LIKE ? OR LOWER(filename) LIKE ? OR LOWER(changelog) LIKE ?",
-			like, like, like, like, like,
+			"(LOWER(version) LIKE ? OR LOWER(profile) LIKE ? OR LOWER(model_key) LIKE ? OR LOWER(build_profile) LIKE ? OR LOWER(filename) LIKE ? OR LOWER(changelog) LIKE ?)",
+			like, like, like, like, like, like,
 		)
 	}
 	return db
@@ -148,8 +161,37 @@ func queryFirmwares(c *gin.Context, db *gorm.DB, q firmwareListQuery) ([]firmwar
 			if !result.Compatible {
 				item.Reasons = result.Reasons
 			}
+			recommended := false
+			item.Recommended = &recommended
 		}
 		items = append(items, item)
+	}
+	// recommended 只在带 node_id 时计算，且只在本查询结果集内：
+	// 兼容 + channel=stable + 未撤回 + identity_state=verified，按 CompareVersion 取最高；
+	// 并列取 created_at 最新，再取 id 最大。
+	if node != nil {
+		recommendedIdx := -1
+		for i := range items {
+			fw := items[i].Firmware
+			if items[i].Compatible == nil || !*items[i].Compatible {
+				continue
+			}
+			if fw.Channel != models.FirmwareChannelStable || fw.WithdrawnAt != nil || fw.IdentityState != dbschema.IdentityVerified {
+				continue
+			}
+			if recommendedIdx < 0 {
+				recommendedIdx = i
+				continue
+			}
+			best := items[recommendedIdx].Firmware
+			cmp := firmwareid.CompareVersion(fw.Version, best.Version)
+			if cmp > 0 || (cmp == 0 && (fw.CreatedAt.After(best.CreatedAt) || (fw.CreatedAt.Equal(best.CreatedAt) && fw.ID > best.ID))) {
+				recommendedIdx = i
+			}
+		}
+		if recommendedIdx >= 0 {
+			*items[recommendedIdx].Recommended = true
+		}
 	}
 	return items, nil
 }
@@ -264,6 +306,7 @@ func writeFirmwareLifecycleAudit(tx *gorm.DB, actor requestActor, eventName stri
 		TargetID:      strconv.FormatUint(uint64(firmware.ID), 10),
 		Metadata: map[string]interface{}{
 			"version":    firmware.Version,
+			"profile":    firmware.Profile,
 			"model_key":  firmware.ModelKey,
 			"filename":   firmware.Filename,
 			"elf_sha256": firmware.ElfSHA256,

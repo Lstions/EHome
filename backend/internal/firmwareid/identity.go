@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"ehome/backend/internal/deviceprofile"
 )
 
 // 上传/解析错误码（附录 A 的唯一真源是方案文档；这里与之逐字对齐）。
@@ -25,39 +27,27 @@ const (
 	CodeProjectMismatch  = "FW_PROJECT_MISMATCH"
 	CodeChipUnsupported  = "FW_CHIP_UNSUPPORTED"
 	CodeFlashUnsupported = "FW_FLASH_UNSUPPORTED"
+	CodeTooLarge         = "FW_TOO_LARGE"
+
+	// 身份块（§3.3 上传 18 步 / §3.2）
+	CodeIdentityMissing    = "FW_IDENTITY_MISSING"
+	CodeIdentityInvalid    = "FW_IDENTITY_INVALID"
+	CodeIdentityConflict   = "FW_IDENTITY_CONFLICT"
+	CodeProfileUnsupported = "FW_PROFILE_UNSUPPORTED"
+	CodeDuplicate          = "FW_DUPLICATE"
+	CodeVersionDuplicate   = "FW_VERSION_DUPLICATE"
 )
 
 // 支持的芯片。chip_id 取自镜像头 0x0C 的 u16 LE。
 const (
-	ChipS3 = "esp32s3"
-	ChipC6 = "esp32c6"
+	ChipS3 = deviceprofile.ChipS3
+	ChipC6 = deviceprofile.ChipC6
 )
 
-var chipByID = map[uint16]string{
-	0x0009: ChipS3,
-	0x000D: ChipC6,
-}
-
-// chipAlias 把平台上报/人工填写的芯片名规范化。旧固件上报的是 CONFIG_IDF_TARGET
-// （"esp32s3"/"esp32c6"），构建档位串则是 "s3"/"c3" 之类，两者都要能认。
-var chipAlias = map[string]string{
-	"esp32s3": ChipS3,
-	"s3":      ChipS3,
-	"esp32c6": ChipC6,
-	"c6":      ChipC6,
-}
-
 // CanonicalChip 规范化芯片名；未知返回 ""（不猜，方案 §2.4 R5）。
+// 委托 deviceprofile：支持 esp32s3p → esp32s3 等模型串规范化。
 func CanonicalChip(name string) string {
-	return chipAlias[strings.ToLower(strings.TrimSpace(name))]
-}
-
-// flashMBBySpiSize 是 esp_image_header_t.spi_size 的取值表。
-// 方案只接受 3 与 4（8MB / 16MB）：1/2/4MB 档位在本项目不存在，
-// 放进来只会让误刷多一条通道。
-var flashMBBySpiSize = map[uint8]uint16{
-	3: 8,
-	4: 16,
+	return deviceprofile.CanonicalChip(name)
 }
 
 // 镜像内偏移表（方案 §4.1，已用 4 份真实产物逐字节核对）。
@@ -173,11 +163,11 @@ func Parse(header []byte, sizeBytes int64) (*Identity, error) {
 		return nil, newError(CodeProjectMismatch, "project %q, want %q", project, ProjectCollector)
 	}
 	chipID := binary.LittleEndian.Uint16(header[offChipID:])
-	chip, ok := chipByID[chipID]
+	chip, ok := deviceprofile.ChipByID(chipID)
 	if !ok {
 		return nil, newError(CodeChipUnsupported, "chip_id 0x%04x is not supported", chipID)
 	}
-	flashMB, ok := flashMBBySpiSize[header[offSpiSize]>>4]
+	flashMB, ok := deviceprofile.FlashMBBySpiSize(header[offSpiSize] >> 4)
 	if !ok {
 		return nil, newError(CodeFlashUnsupported, "spi_size 0x%x is not 3 (8MB) or 4 (16MB)", header[offSpiSize]>>4)
 	}

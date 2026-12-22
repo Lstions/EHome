@@ -53,6 +53,14 @@ typedef enum {
     BLE_OTA_ERR_TIMEOUT         = 9,
     BLE_OTA_ERR_INVALID_PARAM   = 10,
     BLE_OTA_ERR_INCOMPLETE      = 11,
+    /* 12–18 与 OTA_LOCAL_ERR_* 数值对齐（方案 §3.6） */
+    BLE_OTA_ERR_IDENTITY_MISSING  = 12,
+    BLE_OTA_ERR_IDENTITY_INVALID  = 13,
+    BLE_OTA_ERR_IDENTITY_CONFLICT = 14,
+    BLE_OTA_ERR_PROFILE_MISMATCH  = 15,
+    BLE_OTA_ERR_HARDWARE_MISMATCH = 16,
+    BLE_OTA_ERR_VERSION_MISMATCH  = 17,
+    BLE_OTA_ERR_SIZE_MISMATCH     = 18,
 } ble_ota_err_t;
 
 typedef struct {
@@ -102,11 +110,14 @@ esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
 esp_err_t ble_ota_push(const uint8_t *data, size_t len);
 
 /**
- * @brief 结束接收（不等可选 SHA）：排空队列 → ota_local_finish()（校验 SHA/镜像/
- *        设置启动分区）。仅 RECEIVING 且已收满时有效。
- * @return ESP_OK / ESP_ERR_INVALID_STATE（不在接收态） /
+ * @brief 结束接收（不等可选 SHA）：排空队列 → ota_local_finish()（esp_ota_end +
+ *        统一流式校验），通过后在状态锁内检查 abort 标志再切换启动分区并落 DONE。
+ *        仅 RECEIVING 且已收满时有效。进入 VERIFYING 后的 abort/disconnect 只置
+ *        原子标志，最终由本函数决定落 DONE/ERROR/ABORTED（不切换启动分区）。
+ * @return ESP_OK / ESP_ERR_INVALID_STATE（不在接收态/已中止） /
  *         ESP_ERR_INVALID_SIZE（未收满） / ESP_ERR_INVALID_CRC（SHA 不匹配） /
- *         ESP_ERR_INVALID_RESPONSE（镜像非法） / 其它 flash 错误。
+ *         ESP_ERR_INVALID_RESPONSE（镜像/身份/档位校验失败） / 其它 flash 错误。
+ *         具体码见 OTA_STATUS.last_error（12–18 等）。
  */
 esp_err_t ble_ota_finish(void);
 
@@ -117,8 +128,9 @@ esp_err_t ble_ota_finish(void);
 esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt);
 
 /**
- * @brief 中止当前会话（幂等、非阻塞）。RECEIVING/VERIFYING/ERROR → ABORTED；
- *        已 ABORTED/DONE/IDLE 不变。Flash 句柄由写入任务/下次 begin/finish 清理。
+ * @brief 中止当前会话（幂等、非阻塞）。RECEIVING → ABORTED 并置原子中止标志；
+ *        VERIFYING 仅置原子中止标志（不改终态，由 finish_checked 统一落终态）；
+ *        已 ABORTED/DONE/ERROR/IDLE 不变。Flash 句柄由写入任务/下次 begin/finish 清理。
  */
 void ble_ota_abort(void);
 

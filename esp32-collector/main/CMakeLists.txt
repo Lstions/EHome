@@ -35,6 +35,8 @@ idf_component_register(SRCS "main.c"
                        frame wifi_mgr transport ehome_tcp msg_handler
                        config_mgr scheduler ota rgb_led factory_reset
                        sync_manager bus_dma hw_profile dma_pool
+                       board_profile fw_identity
+                       esp_app_format
                        bus_worker bus_manager log_stream gpio_ctrl pwm_ctrl periph_owner
                        esp_driver_dma netpolicy report_stats
                        # task-7 集成：设备身份材料（certs 分区双槽）、服务器连接信息

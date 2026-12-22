@@ -13,7 +13,7 @@
     </el-alert>
 
     <div class="fw-field">
-      <label class="fw-label" for="ble-ota-file">固件文件（仅支持 .bin 裸镜像，不支持 .ehfw 解包）</label>
+      <label class="fw-label" for="ble-ota-file">固件文件（仅支持带身份块的 .bin 裸镜像，不支持 .ehfw 解包）</label>
       <input
         id="ble-ota-file"
         class="fw-file"
@@ -32,7 +32,30 @@
       <div><dt>大小</dt><dd data-test="ble-ota-file-size">{{ formatBytes(file.size) }}（{{ file.size }} 字节）</dd></div>
       <div><dt>SHA-256</dt><dd data-test="ble-ota-sha">{{ sha256 || shaError || (hashing ? '计算中…' : '—') }}</dd></div>
       <div><dt>设备当前版本</dt><dd data-test="ble-ota-current-version">{{ fwVersion || '—' }}</dd></div>
+      <div><dt>设备硬件档位</dt><dd data-test="ble-ota-device-profile">{{ deviceProfileText }}</dd></div>
+      <div v-if="fwElfSha256"><dt>设备运行构建 SHA-256</dt><dd class="fw-break" data-test="ble-ota-device-elf">{{ fwElfSha256 }}</dd></div>
     </dl>
+
+    <!-- 身份块预检结果：档位 / 版本 / 芯片 / Flash / PSRAM（与 ESP 镜像头交叉核对通过才显示） -->
+    <dl v-if="precheck && precheck.ok" class="fw-kv" data-test="ble-ota-identity">
+      <div><dt>固件档位</dt><dd data-test="ble-ota-identity-profile">{{ precheck.profile }}</dd></div>
+      <div><dt>固件版本</dt><dd data-test="ble-ota-identity-version">{{ precheck.version }}</dd></div>
+      <div><dt>芯片平台</dt><dd data-test="ble-ota-identity-chip">{{ chipPlatformText(precheck.chip) }}</dd></div>
+      <div><dt>Flash 容量</dt><dd data-test="ble-ota-identity-flash">{{ precheck.flashMb }} MB</dd></div>
+      <div><dt>PSRAM</dt><dd data-test="ble-ota-identity-psram">{{ precheck.psram ? '有' : '无' }}</dd></div>
+    </dl>
+
+    <el-alert
+      v-if="startBlockReason"
+      class="fw-alert"
+      type="warning"
+      :closable="false"
+      show-icon
+      data-test="ble-ota-block-reason"
+    >
+      <template #title>当前不可开始 BLE 升级</template>
+      <p class="fw-hint-text">{{ startBlockReason }}</p>
+    </el-alert>
 
     <el-progress
       v-if="running || progress"
@@ -61,8 +84,9 @@
     >
       <template #title>固件校验通过，需要重启生效</template>
       <p class="fw-hint-text">
-        设备返回版本 {{ completed.end.version || '—' }}，已写入 {{ formatBytes(completed.bytesWritten) }}，
-        耗时 {{ formatElapsed(completed.elapsedMs) }}。重启后请等待约 30 秒稳定运行以确认新固件；本页不会自动重连。
+        设备返回版本 <span data-test="ble-ota-result-version">{{ completed.end.version || '—' }}</span>（OTA_END 解析出的真实版本），
+        已写入 {{ formatBytes(completed.bytesWritten) }}，耗时 {{ formatElapsed(completed.elapsedMs) }}。
+        重启后请等待约 30 秒稳定运行以确认新固件；本页不会自动重连。
       </p>
     </el-alert>
 
@@ -71,7 +95,7 @@
         v-if="!running && !completed"
         type="primary"
         :loading="starting"
-        :disabled="!connected || !file || hashing || !!fileError || !sha256"
+        :disabled="!connected || !file || hashing || !!fileError || !sha256 || !precheck?.ok || !!startBlockReason"
         data-test="ble-ota-start"
         @click="handleStart"
       >开始升级</el-button>
@@ -99,17 +123,26 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import feedback from '@/utils/feedback'
 import {
   BleError,
   computeFirmwareSha256,
+  precheckFirmwareIdentity,
   validateFirmwareFile,
   type BleClient,
+  type FwIdentityPrecheck,
   type OtaPhase,
   type OtaProgress,
   type OtaUploadResult,
 } from '@/services/ble'
+import { useDeviceProfileStore } from '@/stores/deviceProfile'
+import {
+  chipPlatformText,
+  findDeviceProfile,
+  firmwareVersionRelation,
+  nodeProfileLabel,
+} from '@/utils/deviceIdentity'
 
 /**
  * 固件升级（BLE OTA）面板。
@@ -123,17 +156,24 @@ const props = defineProps<{
   client: BleClient | null
   connected: boolean
   fwVersion?: string
+  /** 设备 GET_INFO 字段 19：编译期硬件档位（旧固件缺失为空串） */
+  hwProfile?: string
+  /** 设备 GET_INFO 字段 20：运行固件 ELF SHA-256（旧固件缺失为空串） */
+  fwElfSha256?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'upgrading', value: boolean): void
 }>()
 
+const profileStore = useDeviceProfileStore()
 const file = ref<File | null>(null)
 const fileError = ref('')
 const hashing = ref(false)
 const sha256 = ref('')
 const shaError = ref('')
+/** 固件身份块 + 镜像头交叉预检结果（失败时 fileError 给出明确原因） */
+const precheck = ref<FwIdentityPrecheck | null>(null)
 const running = ref(false)
 const starting = ref(false)
 const cancelling = ref(false)
@@ -159,6 +199,45 @@ const progressStatus = computed<'success' | 'exception' | undefined>(() => {
   if (completed.value) return 'success'
   if (errorText.value && !running.value) return 'exception'
   return undefined
+})
+
+const deviceProfileText = computed(() => {
+  const profile = (props.hwProfile || '').trim()
+  if (!profile) return '未上报（旧固件）'
+  return nodeProfileLabel(profile, profileStore.profiles, { catalogUnavailable: Boolean(profileStore.error) })
+})
+
+/**
+ * 开始前的阻断原因（方案 §3.6 / §4.4）：
+ *   · 设备旧固件没有 hw_profile（字段 19 缺失）→ 先通过 HTTP 升级；
+ *   · 固件档位与设备档位不一致；
+ *   · 档位目录可用时，身份块的芯片/Flash/PSRAM 必须与目录该档位一致。
+ */
+const startBlockReason = computed(() => {
+  if (!props.connected) return ''
+  const profile = (props.hwProfile || '').trim()
+  if (!profile) {
+    return '设备旧固件未上报硬件档位（hw_profile）；请先通过 HTTP 升级到支持档位校验的版本，再使用 BLE 本地升级'
+  }
+  const checked = precheck.value
+  if (!checked) return ''
+  if (!checked.ok) return ''
+  if (checked.profile !== profile) {
+    return `固件档位 ${checked.profile} 与设备硬件档位 ${profile} 不一致，禁止本地升级`
+  }
+  const profiles = profileStore.profiles
+  if (profiles.length > 0) {
+    const catalogProfile = findDeviceProfile(profiles, profile)
+    if (!catalogProfile) return `设备硬件档位 ${profile} 不在档位目录，无法校验固件身份`
+    if (
+      catalogProfile.chip_id !== checked.chipId ||
+      catalogProfile.flash_mb !== checked.flashMb ||
+      catalogProfile.psram !== checked.psram
+    ) {
+      return `固件身份（芯片/Flash/PSRAM）与设备硬件档位 ${profile} 的目录事实不一致`
+    }
+  }
+  return ''
 })
 
 function errorTextOf(error: unknown): string {
@@ -199,6 +278,7 @@ async function onFileChange(event: Event): Promise<void> {
   fileError.value = ''
   sha256.value = ''
   shaError.value = ''
+  precheck.value = null
   hashing.value = false
   progress.value = null
   statusText.value = ''
@@ -220,12 +300,20 @@ async function onFileChange(event: Event): Promise<void> {
   file.value = selected
   hashing.value = true
   try {
-    const hex = await computeFirmwareSha256(selected)
+    const bytes = new Uint8Array(await selected.arrayBuffer())
+    if (requestId !== hashRequestId) return
+    const hex = await computeFirmwareSha256(bytes)
     if (requestId !== hashRequestId) return
     sha256.value = hex
+    // 身份块 + 镜像头/描述符预检（与设备端/服务端同规则）；坏块/错配在发送前明确拒绝。
+    const checked = precheckFirmwareIdentity(bytes)
+    if (requestId !== hashRequestId) return
+    precheck.value = checked
+    if (!checked.ok) fileError.value = checked.message || '固件镜像身份预检未通过'
   } catch (error) {
     if (requestId !== hashRequestId) return
     shaError.value = `计算 SHA-256 失败：${errorTextOf(error)}`
+    fileError.value = '读取固件文件失败，无法校验固件身份'
   } finally {
     if (requestId === hashRequestId) hashing.value = false
   }
@@ -247,9 +335,30 @@ async function handleStart(): Promise<void> {
     feedback.warning('正在计算固件 SHA-256，请稍候')
     return
   }
+  const checked = precheck.value
+  if (!checked || !checked.ok) {
+    feedback.warning(checked?.message || fileError.value || '固件身份预检未通过')
+    return
+  }
+  if (startBlockReason.value) {
+    feedback.warning(startBlockReason.value)
+    return
+  }
+  const targetVersion = checked.version
+  const relation = firmwareVersionRelation(targetVersion, props.fwVersion)
+  const relationText =
+    relation === 'same'
+      ? '目标版本与设备当前版本相同（同版本重刷，需显式确认）'
+      : relation === 'downgrade'
+        ? '目标版本低于设备当前版本（降级升级，需显式确认）'
+        : relation === 'upgrade'
+          ? '目标版本高于设备当前版本（正常升级）'
+          : '设备当前版本未知，无法判断升级方向'
+  const confirmTitle =
+    relation === 'same' ? '确认同版本重刷' : relation === 'downgrade' ? '确认降级升级' : '确认固件升级'
   const confirmed = await feedback.confirmDanger(
-    `即将升级固件：\n文件：${selected.name}\n大小：${formatBytes(selected.size)}（${selected.size} 字节）\nSHA-256：${sha256.value}\n设备当前版本：${props.fwVersion || '未知'}\n\n升级期间不要关闭页面、不要断开蓝牙或断电，完成后设备将重启。`,
-    { title: '确认固件升级', confirmText: '开始升级' },
+    `即将通过 BLE 进行本地固件升级：\n设备当前版本：${props.fwVersion || '未知'} → 目标版本：${targetVersion}\n目标硬件档位：${checked.profile}（设备硬件档位：${(props.hwProfile || '').trim()}）\n${relationText}\n文件：${selected.name}\n大小：${formatBytes(selected.size)}（${selected.size} 字节）\nSHA-256：${sha256.value}\n\n升级期间不要关闭页面、不要断开蓝牙或断电，完成后设备将重启。`,
+    { title: confirmTitle, confirmText: '开始升级' },
   )
   if (!confirmed) return
   const client = props.client
@@ -271,6 +380,8 @@ async function handleStart(): Promise<void> {
   try {
     const result = await client.uploadFirmware(selected, {
       signal: controller.signal,
+      // 版本在 OTA_BEGIN 阶段随请求发送（身份块解析出的版本）；OtaUploadOptions 不承载版本。
+      version: targetVersion,
       onProgress: (value) => {
         progress.value = value
       },
@@ -290,7 +401,7 @@ async function handleStart(): Promise<void> {
       elapsedMs: result.elapsedMs,
     }
     statusText.value = '校验通过，需要重启生效'
-    feedback.success('固件升级完成，请重启设备生效')
+    feedback.success(`固件升级完成，设备返回版本 ${result.end.version || '—'}，请重启设备生效`)
   } catch (error) {
     const cancelled =
       controller.signal.aborted || (error instanceof BleError && error.code === 'cancelled')
@@ -344,6 +455,10 @@ async function handleReboot(): Promise<void> {
   }
 }
 
+onMounted(() => {
+  void profileStore.ensureLoaded()
+})
+
 onBeforeUnmount(() => {
   abortController?.abort()
 })
@@ -357,6 +472,10 @@ onBeforeUnmount(() => {
 .fw-hint-text {
   margin: 4px 0 0;
   line-height: 1.6;
+}
+
+.fw-break {
+  word-break: break-all;
 }
 
 .fw-field {
