@@ -149,8 +149,10 @@ resolve_fw_version() {
         echo "         3) $REPO_ROOT/VERSION containing x.y.z" >&2
         return 1
     fi
-    if ! printf '%s' "$value" | grep -qE "^[0-9]+[.][0-9]+[.][0-9]+$"; then
-        echo "ERROR: firmware version '$value' (from $source) is not X.Y.Z." >&2
+    # 严格 SemVer 三段：每段 0 或非零开头数字（不允许前导零）。
+    if ! printf '%s' "$value" | grep -qE "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"; then
+        echo "ERROR: firmware version '$value' (from $source) is not strict X.Y.Z." >&2
+        echo "       Each part must be 0 or have no leading zero (0|[1-9][0-9]*)." >&2
         echo "       A suffix such as -dirty or +<sha> would make CompareVersion" >&2
         echo "       treat two different builds as the same version (方案 §7.3)." >&2
         return 1
@@ -234,6 +236,7 @@ check_dist_complete() {
 }
 
 usage() {
+    local _py="" _profiles="" _line=""
     cat <<'EOF'
 Usage: ./build_firmware.sh <profile|all>
        ./build_firmware.sh --version        print the resolved version and exit
@@ -250,20 +253,35 @@ Output:
   dist/<version>/<profile>/ehome_collector.bin, bootloader.bin,
       partition-table.bin, flash_args    for factory flashing (not packed)
   dist/<version>/SHA256SUMS               sorted; `sha256sum -c` verifies
-
-Profiles:
-  c6-n8    ESP32-C6 with 8MB flash
-  c6-n16   ESP32-C6 with 16MB flash
-  s3-n8    ESP32-S3 with 8MB flash
-  s3-n16   ESP32-S3 with 16MB flash
-  s3p-n8   ESP32-S3 with PSRAM + 8MB flash
-  s3p-n16  ESP32-S3 with PSRAM + 16MB flash
-  all      Build all profiles
+EOF
+    printf '\nProfiles (listed from backend/internal/deviceprofile/profiles.json;\n'
+    printf '  c6-* = ESP32-C6, s3-* = ESP32-S3, s3p-* = ESP32-S3 + PSRAM):\n'
+    # 档位表只从目录读取，不再硬编码。--help 可能在 IDF 未初始化时运行，
+    # 因此 IDF_PY_CMD 为空时退回 python3/python，且目录不可读也不让 help 失败。
+    if [[ ${#IDF_PY_CMD[@]} -gt 0 && -n "${IDF_PY_CMD[0]:-}" ]]; then
+        _py="${IDF_PY_CMD[0]}"
+    else
+        _py="$(resolve_idf_python 2>/dev/null || true)"
+    fi
+    if [[ -n "$_py" ]]; then
+        _profiles="$("$_py" "$PROJECT_DIR/tools/profile_catalog.py" list 2>/dev/null || true)"
+    fi
+    if [[ -n "$_profiles" ]]; then
+        while IFS= read -r _line; do
+            if [[ -n "$_line" ]]; then
+                printf '  %s\n' "$_line"
+            fi
+        done <<< "$_profiles"
+    else
+        printf '  (profile catalog unavailable; see backend/internal/deviceprofile/profiles.json)\n'
+    fi
+    printf '  all      Build all profiles\n'
+    cat <<'EOF'
 
 BLE switch:
   EHOME_BLE=0|1  compile-time BLE master switch (CONFIG_EHOME_BLE_ENABLED).
-    Unset: keep the profile default -- BLE on for c6-n8/c6-n16/s3p-n8/s3p-n16,
-           off for s3-n8/s3-n16.
+    Unset: keep the profile default from the catalog (ble_default in
+           backend/internal/deviceprofile/profiles.json).
     1:     append the target BLE defaults fragment to SDKCONFIG_DEFAULTS:
            config/ble/esp32c6.defaults for c6-*, config/ble/esp32s3psram.defaults
            for s3p-*.  The fragment is placed before EXTRA_SDKCONFIG_DEFAULTS so
@@ -292,19 +310,23 @@ Backend device link (required):
 
     2. 直接改 main/Kconfig.projbuild 的默认值（仅当你确定要改出厂默认）
 
-  ⚠ 占位地址（TEST-NET-1 等不可路由地址）构建出的固件**永远连不上**，
-    build_firmware.sh 会**拒绝**这种构建。
+  ⚠ 占位地址（TEST-NET-1 等不可路由地址）构建出的固件**永远连不上**；
+    固件发布工作流会拒绝这类 host/端口，本地构建请自行确认 EXTRA_SDKCONFIG_DEFAULTS。
 
 Other environment:
   BUILD_ROOT   place build directories elsewhere.  A build directory
                cannot be reused across ESP-IDF versions: this script
                refuses rather than letting idf.py abort mid-build.
+  IDF_CCACHE_ENABLE=0|1
+               ccache switch for the build (default 1).  Explicit 0 disables
+               ccache; if 1 but ccache is not on PATH, the build warns and
+               uses 0 for this run.  --help/--version never touch ccache.
 EOF
 }
 
 # ⭐ 2026-10-08（§194）：PLACEHOLDER_BROKER_PREFIXES 与 BROKER_DEFAULTS_FILE
-#   已删除（MQTT broker 不复存在）。占位地址的拒绝逻辑现在只针对 3.0 的 host，
-#   见下方 EHOME_DEVICE_LINK_HOST 的处理。
+#   已删除（MQTT broker 不复存在）。3.0 的 host/端口由固件发布工作流校验，
+#   本脚本不再拒绝占位地址。
 
 # ---------------------------------------------------------------------------
 # How idf.py gets invoked.
@@ -443,6 +465,28 @@ resolve_ble_state() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# ccache：默认开启；显式 0 保留；ccache 缺失时警告并本次回退到 0。
+# 只在构建路径调用，--help/--version 不触发（无副作用、无警告）。
+# ---------------------------------------------------------------------------
+CCACHE_SETUP_DONE=0
+
+setup_ccache() {
+    if [[ "$CCACHE_SETUP_DONE" == "1" ]]; then
+        return 0
+    fi
+    CCACHE_SETUP_DONE=1
+
+    # :- 只在未设置或空串时取 1；显式 0 保留。
+    IDF_CCACHE_ENABLE="${IDF_CCACHE_ENABLE:-1}"
+    if [[ "$IDF_CCACHE_ENABLE" == "1" ]] && ! command -v ccache >/dev/null 2>&1; then
+        echo "WARNING: ccache not found on PATH; using IDF_CCACHE_ENABLE=0 for this build." >&2
+        IDF_CCACHE_ENABLE=0
+    fi
+    export IDF_CCACHE_ENABLE
+    echo "==> ccache: IDF_CCACHE_ENABLE=$IDF_CCACHE_ENABLE"
+}
+
 build_profile() {
     local profile="$1"
     local settings target flash_profile model_defaults model_psram build_dir sdkconfig defaults lock_file
@@ -500,8 +544,8 @@ build_profile() {
     #   ⚠ 删掉的不只是"解析地址"，还有它承载的**构建期保护**：
     #     原先若未配置 broker（或仍是 TEST-NET 占位地址）就**拒绝构建**，
     #     因为地址是编译进去的、没有运行期覆盖，配错=设备永远连不上。
-    #   ⇒ 现在对应位置的保护是 EHOME_DEVICE_LINK_HOST 的占位拒绝
-    #     （见下方 link host 的处理），语义相同但目标换成了 3.0 的 host。
+    #   ⇒ 3.0 的地址保护由固件发布工作流校验 EHOME_DEVICE_LINK_HOST/PORT；
+    #     本脚本负责把真实地址编入固件，不在这里判断 host 是否可达。
 
     # 目标专属 defaults 必须显式加入链（脚本设置了 SDKCONFIG_DEFAULTS，这会**取代**
     # IDF 默认的"sdkconfig.defaults + 自动 sdkconfig.defaults.<target>"行为）。
@@ -678,6 +722,9 @@ build_profile() {
             return 1
         fi
     fi
+
+    # 真正调用 idf.py 之前设置并 export；--help/--version 不会走到这里。
+    setup_ccache
 
     echo "==> Building $profile (target=$target, flash=$flash_profile)"
     # -D FW_VERSION 是版本**唯一**的入口（方案 §7.3）：CMakeLists 只在 project()

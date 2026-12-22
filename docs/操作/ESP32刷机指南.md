@@ -1,96 +1,210 @@
 # ESP32刷机指南
 
-> **状态**: 已实现（v2.7 当前流程：S3/C6 双目标构建；NVS 配网；Log V2 远程日志）
-> **版本**: v1.1
-> **日期**: 2026-08-22
-> **关联**: [../设计/ESP32固件架构.md](../设计/ESP32固件架构.md) | [../设计/节点.md](../设计/节点.md)
+> **状态**: 已实现
+> **版本**: v2.0
+> **日期**: 2026-12-22
+> **关联**: [../发布/README.md](../发布/README.md) | [../设计/ESP32固件架构.md](../设计/ESP32固件架构.md) | [../设计/固件OTA.md](../设计/固件OTA.md) | [../设计/节点.md](../设计/节点.md)
 
-## 1. 环境要求
+本指南覆盖 ESP32 采集器固件从构建、GitHub Actions 出货、平台上传到 USB 烧录与现场验证的操作流程。设备到平台的后端地址是编译期常量，构建前必须提供真实地址；档位列表、烧录工具和发布工作流都以同一份档位目录为准。
 
-- ESP-IDF v6.1（本仓库已升级并在 C6/S3 双目标实编通过；旧的 v5.x 说明已过期）
-- 目标芯片：ESP32-S3 或 ESP32-C6 开发板
-- 串口驱动：CP210x（数据口 ttyUSB0）与 USB-Serial-JTAG（日志口 ttyACM0）可能并存，烧录用数据口
+## 1. 档位与环境
 
-## 2. 构建步骤（双目标）
+### 1.1 硬件档位（六档）
 
-**请用仓库脚本构建，不要直接 `idf.py build`** —— 脚本会解析 broker 配置、拒绝占位地址，
-并在链接后执行 Wi-Fi ISR 的 IRAM 安全检查：
+| 档位 | 芯片 | Flash | PSRAM | 默认 BLE |
+|---|---|---|---|---|
+| `c6-n8` | ESP32-C6 | 8 MB | 否 | 开 |
+| `c6-n16` | ESP32-C6 | 16 MB | 否 | 开 |
+| `s3-n8` | ESP32-S3 | 8 MB | 否 | 关 |
+| `s3-n16` | ESP32-S3 | 16 MB | 否 | 关 |
+| `s3p-n8` | ESP32-S3 | 8 MB | 是 | 开 |
+| `s3p-n16` | ESP32-S3 | 16 MB | 是 | 开 |
+
+档位目录唯一来源是 `backend/internal/deviceprofile/profiles.json`，可用 `python3 esp32-collector/tools/profile_catalog.py list` 查看。默认 BLE 来自目录的 `ble_default`；构建时可用 `EHOME_BLE=0` 或 `EHOME_BLE=1` 覆盖，`s3-*` 没有 BLE 片段（`EHOME_BLE=1` 会报错），`all` 同样不接受 `EHOME_BLE=1`。
+
+### 1.2 工具链与串口
+
+- ESP-IDF 版本固定为 **v6.1.1**：GitHub Actions 固件工作流拉取并安装该版本（`esp32c6,esp32s3`）；本地开发使用同一版本并在构建前执行 `source ~/esp/esp-idf/export.sh`（路径按本机 IDF 位置调整）。
+- 构建目录绑定配置时的 IDF 版本与 Python 解释器；跨 IDF 版本复用会报错并要求删除该档位的构建目录，或改用新的 `BUILD_ROOT`。
+- 烧录工具使用选定的 Python 解释器执行 `-m esptool`，并按 `IDF_PYTHON_ENV_PATH` → Windows 默认 IDF Python 目录 → 当前 Python 的顺序查找环境。Linux 上需要先 source IDF 的 `export.sh`（会设置 `IDF_PYTHON_ENV_PATH`）或显式设置该变量；`--monitor` 还需要该环境里有 `pyserial`。
+- 串口：板载 CP210x（通常 `/dev/ttyUSB0`、Windows `COMx`）与芯片原生 USB-Serial-JTAG（通常 `/dev/ttyACM0`）可能同时出现；自动探测到多个候选时工具会要求显式 `--port`。
+
+### 1.3 ccache
+
+`esp32-collector/build_firmware.sh` 在构建时默认导出 `IDF_CCACHE_ENABLE=1`，不需要手动传变量；显式设置 `IDF_CCACHE_ENABLE=0` 可关闭。若 `ccache` 不在 `PATH` 中，脚本打印警告并把本次构建回退为 `0`，构建继续。`--help`/`--version` 是只读查询，不触发 ccache 检查或构建。
+
+## 2. 固件版本与 tag
+
+- 版本解析顺序（单一真源）：`FW_VERSION` 环境变量 → 当前提交上精确的 `fw-v*` tag → 仓库根 `VERSION` 文件 → 都没有则失败。`make fw-version` 打印解析结果与来源。
+- 版本必须是严格 `X.Y.Z`：各段为无前导零的非负整数（`0` 允许，`01` 不接受），不接受 `-dirty`/`+sha`/预发布后缀；带后缀会被版本比较当成同一版本，导致 OTA 闸门误判。当前根 `VERSION` 为 `2.9.0`（已发布基线）；下一次固件发布需提升 `VERSION` 并打新的 `fw-vX.Y.Z` tag。
+- 正式发布：把根 `VERSION` 更新为目标 `X.Y.Z` 并提交，然后推送 tag `fw-vX.Y.Z`。工作流校验 tag 版本必须等于根 `VERSION`，不一致则失败；校验通过后以该版本作为 `FW_VERSION` 构建六档位。tag 一经发布不可移动、不可复用；需要重新发布时提升版本。
+- 本地临时测试构建可以用 `FW_VERSION=x.y.z`，但不属于正式发布；同一版本只有一个来源。
+- 固件版本与平台版本是两条独立发布线：平台用 `deploy/release.json` 与 `vX.Y.Z` tag，固件用根 `VERSION` 与 `fw-vX.Y.Z` tag，两者不要求同号，tag 前缀互不混用。详见[发布目录规则](../发布/README.md)。
+- 同一版本下，镜像头 `version`、身份块 `EHOMEID1` 的 `version`、`.ehfw` 文件名、平台 `firmwares.version` 与节点 Hello 上报的 `fw_version` 一致；平台按 `(profile, version)` 与 ELF 摘要做唯一性校验。
+
+## 3. 本地构建
+
+### 3.1 编译期后端地址（必须提供真实值）
+
+- `CONFIG_EHOME_DEVICE_LINK_HOST` / `CONFIG_EHOME_DEVICE_LINK_PORT` 是编译进固件的出厂默认连接地址；默认值要重新构建才能改变（支持 BLE 的档位可在现场通过 BLE 本地管理改写并持久化到 NVS）。Kconfig 默认值 `192.0.2.1` 属 RFC 5737 TEST-NET-1 占位地址，用它构建出的固件无法连接后端，只能视为不可用产物。
+- GitHub Actions 固件工作流强制校验仓库变量，校验失败直接中止，不会产出指向无效地址的固件：
+  - `EHOME_DEVICE_LINK_HOST` 必填，只裁剪首尾空白并拒绝内部空白；必须是 IPv4 或域名，总长 ≤63 字节，不能带端口，不接受 IPv6。域名以点分段，每段 1..63 字符，只允许 `A-Za-z0-9_-`，段首尾不能是 `-`，不能有空段（连续点或首尾点都拒绝）。`0.0.0.0`、`127.0.0.0/8`、`localhost`、RFC 5737 TEST-NET-1/2/3 网段（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）均拒绝。
+  - `EHOME_DEVICE_LINK_PORT` 省略时默认 `8443`，必须是 1–65535 的整数。
+- **本地构建脚本不校验 host 是否占位**：构建者必须自己提供真实的 `EXTRA_SDKCONFIG_DEFAULTS` 文件。推荐方式：
 
 ```bash
-cd esp32-collector
-
-# 一次性：配置本部署的 broker（gitignored）
-cp config/mqtt-broker.defaults.example config/mqtt-broker.defaults
-$EDITOR config/mqtt-broker.defaults
-
-# 构建（可 all 构建全部四个 profile）
-./build_firmware.sh s3-n16      # 或 c6-n8 / c6-n16 / s3-n8 / all
-
-# 烧录
-idf.py -p /dev/ttyUSB0 flash monitor
+mkdir -p .fwbuild-conf
+cat > .fwbuild-conf/prod_host.defaults <<'EOF'
+CONFIG_EHOME_DEVICE_LINK_HOST="<真实后端 IP 或域名>"
+CONFIG_EHOME_DEVICE_LINK_PORT=8443
+EOF
+export EXTRA_SDKCONFIG_DEFAULTS="$PWD/.fwbuild-conf/prod_host.defaults"
 ```
 
-直接 `idf.py build` 会跳过上述两道门禁，并沿用未配置的占位 broker。
+`.fwbuild*` 已在 `.gitignore` 中排除。带 `EXTRA_SDKCONFIG_DEFAULTS` 构建时脚本会删除该档位的派生 `sdkconfig` 并按默认值链重新生成；要改后端地址就带上真实文件重新构建，并在构建后用 `CONFIG_EHOME_DEVICE_LINK_HOST/PORT` 核对 `esp32-collector/build/<profile>/sdkconfig`。
 
-要点：
+### 3.2 构建命令
 
-- 双目标独立 sdkconfig：sdkconfig.defaults.s3 / sdkconfig.defaults.c6；分区表 partitions_*.csv。
-- **MQTT broker 必须显式配置，仓库不存真实地址。** broker 是编译期常量、无运行时覆盖，
-  因此由每个部署各自提供：
+先 source IDF 环境（见 §1.2），在仓库根执行：
 
-  ```bash
-  cp config/mqtt-broker.defaults.example config/mqtt-broker.defaults
-  # 编辑其中的 mqtt://<host>:<port>
-  ./build_firmware.sh s3-n16
-  ```
+```bash
+make fw-version
+make fw-package PROFILE=c6-n8
+make fw-all
+```
 
-  `config/mqtt-broker.defaults` 已 gitignore；也可用 `EXTRA_SDKCONFIG_DEFAULTS=<file>`
-  做一次性覆盖。未配置或仍是占位地址时构建**直接失败**，不会产出连不上 broker 的固件。
-  内置默认值 `192.0.2.1` 属 TEST-NET-1（RFC 5737），保证不可路由。
+- `make fw-package PROFILE=<档位>` 构建单个档位；`make fw-all` 构建全部六档位（约 25–40 分钟）并做 dist 完整性检查。
+- 不要绕过 `build_firmware.sh` 直接跑 `idf.py build`：脚本负责档位目录校验、目标 defaults 链、身份块生成、Wi-Fi ISR IRAM 安全检查、静态内存预算门禁、最终 `.bin` 身份块门禁、打包自检与 `SHA256SUMS`。
+- 常用环境变量：`BUILD_ROOT`（默认 `esp32-collector/build`）、`DIST_ROOT`（默认 `esp32-collector/dist`）、`FW_VERSION`（临时测试版本）、`EXTRA_SDKCONFIG_DEFAULTS`（后端地址覆盖）、`EHOME_BLE=0|1`（BLE 开关）、`IDF_CCACHE_ENABLE=0|1`（ccache）。
+- 离线校验任意包：`make fw-verify PKG=<.ehfw 路径>`，规则与服务端上传校验一致。
 
-  > 背景：2026-10-01 因提交的默认值指向开发机（`192.168.20.3`），按文档构建出的固件
-  > 把设备指向开发机，生产侧长时间不可达。故改为强制显式配置。
+### 3.3 产物
 
-- 固件双目标构建是发布门禁（S3 + C6 都必须过）。
+```text
+esp32-collector/build/<profile>/                     # 构建目录：sdkconfig、ELF、bootloader/、partition_table/ 等
+esp32-collector/dist/<version>/
+  <profile>/
+    ehome_collector-<version>-<profile>.ehfw        # 平台上传/OTA 用的单文件包
+    ehome_collector.bin
+    bootloader.bin
+    partition-table.bin
+    flash_args
+  SHA256SUMS                                         # 覆盖完整 dist 树，按路径排序
+```
 
-## 3. 配网（NVS / SoftAP）
+`dist/<version>/SHA256SUMS` 覆盖完整 dist 树（六档位的 `.ehfw` 与裸产物），在 `dist/<version>/` 下校验：`cd esp32-collector/dist/<version> && sha256sum -c SHA256SUMS`；Actions artifact 保留这份清单。GitHub Release 另附的 `SHA256SUMS` 只覆盖六个 `.ehfw` 基名（见 §4.3）。注意 `dist/<version>/<profile>/` 不含 `sdkconfig`；USB 烧录从本地构建目录（`build/<profile>/`，含 `sdkconfig`）或工作流组装的 `factory/<version>/<profile>/` 进行。
 
-- 首次上电无 Wi-Fi 凭据：节点自启 SoftAP + HTTP 配网页，提交后凭据写入 NVS。
-- 之后自动重连，无需再配网。
-- 恢复出厂：**BOOT 键长按 5 秒**（S3 GPIO0 / C6 GPIO9）→ 清 NVS 重启（含 Wi-Fi 凭据与同步元数据）。
+## 4. GitHub Actions 固件发布与产出
 
-## 4. 验证流程
+### 4.1 触发与版本校验
 
-1. **上电**：RGB LED（WS2812）状态灯（见 §6 LED 诊断）。
-2. **Wi-Fi**：获得 IP（SoftAP 页或日志）。
-3. **Hello 握手**：中心端节点列表出现该节点 → 状态 online。
-4. **数据采集**：配置通道 + 边缘设备后 DataPanel 有数据。
-5. **心跳**：StatusReport **1s** 心跳；服务端**3s** 无心跳判离线（检测 ticker 1s），最坏离线可见时延 ≈5s（2026-10-03 由 5s/90s 收紧）。
+`firmware-release.yml` 有两种入口：
 
-## 5. 故障排查
+- **推送 tag `fw-vX.Y.Z`**：正式发布路径。tag 必须是严格 `fw-vX.Y.Z`（各段无前导零）；工作流从 tag 解析版本，要求该版本等于根 `VERSION`；校验通过后构建六档位，并在 tag 推送时创建 GitHub Release。
+- **手动 `workflow_dispatch`**：输入 `version`（严格 `X.Y.Z`，各段无前导零）用于试构建；只产出 Actions artifact，不创建 Release。若所选 ref 是合法的 `fw-vX.Y.Z` tag，以 tag 版本为准；否则使用输入的 version。
 
-### 5.1 LED 状态诊断
+### 4.2 构建环境与仓库变量
 
-- 不同颜色/快闪代表启动阶段（连接中/已连接/OTA/异常）—— 按固件 RGB 状态机对照。
+- 运行在 `ubuntu-latest`，超时 120 分钟；从 `espressif/esp-idf` 拉取 `v6.1.1` 并安装 `esp32c6,esp32s3` 工具链；缓存 IDF 源码、工具链与 ccache，不缓存 `build/` 目录。
+- 仓库变量（GitHub 仓库 Settings → Secrets and variables → Actions → Variables）：`EHOME_DEVICE_LINK_HOST` 必填，须符合 §3.1 的 IPv4/域名规则（≤63 字节、无端口、无 IPv6、仅裁剪首尾空白、拒绝回环/占位/localhost）；`EHOME_DEVICE_LINK_PORT` 可选（默认 `8443`，1–65535）。工作流把它们写入 runner 临时的 `prod_host.defaults`，通过 `EXTRA_SDKCONFIG_DEFAULTS` 传给 `make fw-all`；缺失、格式非法或被拒绝的地址都会失败。
+- 构建使用 runner 临时目录作为 `BUILD_ROOT`/`DIST_ROOT`，不向仓库写入构建产物。
 
-### 5.2 串口与日志
+### 4.3 Artifact 与 Release
 
-- ttyACM0（USB_SERIAL_JTAG）通常挂固件启动日志；ttyUSB0（CP210x）是数据总线口（HP_UART0）。
-- **远程日志优先**：线上诊断用 Log V2（节点总览→系统日志 TAB），不必插串口。
-- 抓串口日志：`python3 -c` + pyserial 读 /dev/ttyACM0（idf.py monitor 在无 timeout 环境不可用）。
+- 每次构建上传 artifact `ehome-firmware-<version>`，内容包含 `dist/<version>/`（六档位 `.ehfw`、裸产物与覆盖完整 dist 树的 `SHA256SUMS`）与 `factory/<version>/<profile>/`：
+  - `flash_args`
+  - `bootloader/bootloader.bin`
+  - `partition_table/partition-table.bin`
+  - `ota_data_initial.bin`
+  - `ehome_collector.bin`
+  - `sdkconfig`
+- 缺少任一档位的任一文件，或 `.ehfw` 数量不是 6，构建步骤直接失败。
+- **只有 tag 推送**才会在 `build` 成功后运行 `release` job：下载 artifact，确认恰好六个 `.ehfw`，并以这六个 `.ehfw` 生成**只包含其基名**的 Release 专用 `SHA256SUMS`；随后创建 GitHub Release `fw-v<version>`。Release 附件只包含六个 `.ehfw` 与这份 `SHA256SUMS`（不是 artifact 中覆盖完整 dist 树的 `dist/<version>/SHA256SUMS`）；把 Release 全部资产下载到同一目录后执行 `sha256sum -c SHA256SUMS` 应全部通过。`factory` 目录只在 Actions artifact 中，其保留期按 GitHub 设置。
+- 若同名 Release `fw-v<version>` 已存在，工作流拒绝覆盖并失败。同一版本不重复发布；需要重新发布就提升版本并打新 tag。
+- 工作流不执行任何 EHome 后端上传，也不持有平台 token；`.ehfw` 由操作者下载后通过现有页面/接口上传。
 
-### 5.3 常见问题
+## 5. 平台上传与升级边界
 
-| 症状 | 诊断方向 |
-|------|---------|
-| 节点 offline | Wi-Fi 凭据 / broker 地址 / 心跳链（看日志 TAG） |
-| 传感器无数据 err=1 | 物理层无应答：波特率不匹配 / 接线 / 从机地址（UART RX timeout 1001ms = 无应答） |
-| ConfigManifest rejected | 模板/通道数超上限（16 模板等）——查 ResourceReport manifest_capacity |
-| 数据全 0x00 | 波特率不匹配陷阱（扫波特率找非零帧） |
-| 重启循环 | 事务应用失败进入安全状态；看 ConfigResult 错误码 |
+### 5.1 平台上传（固件库）
 
-## 6. 相关操作
+- 仍走现有固件管理页，或现有接口 `POST /api/v1/firmwares/upload`（multipart 单字段 `file`）。没有上传脚本，也不提供自动上传后端。
+- 上传文件是每个档位一个的 `.ehfw`（服务端也接受同格式的 `.zip` 别名，按内容识别），**不是裸 `.bin`**；裸镜像会被拒绝并提示 `FW_PKG_REQUIRED`。六档位需要分别上传六个包。
+- 上传前可离线自检：`make fw-verify PKG=<.ehfw>` 或 `python3 esp32-collector/tools/pack_firmware.py --verify <.ehfw>`。
+- 服务端校验身份块、档位目录、镜像头、版本与 `(profile, version)`/`elf_sha256` 唯一性；已撤回的版本号仍占用，冲突或重复上传会失败。上传成功后在平台创建 OTA 任务，设备通过 HTTPS 下载 `.ehfw`、流式校验并切换 A/B 分区，重启后由 Hello 对账版本完成。
+- 平台版本与固件版本是独立发布线；平台页面显示的固件版本取自固件包/镜像，不是平台版本号。
 
-- 配置同步人工触发：/nodes/:id/config/sync。
-- I2C 扫描：节点总览总线配置 TAB 或 API。
-- 固件 OTA：固件管理页上传 → 创建 OTA 任务（不必再插线刷机）。
+### 5.2 升级边界
+
+- **平台 OTA** 只更新应用分区：不升级 bootloader、不重写分区表；自动回滚能力依赖 bootloader 中的 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`，bootloader 仍是旧固件的设备必须现场 USB 整片重烧才能获得。
+- 兼容闸门按硬件档位判定：节点 `hw_profile` 与固件 `profile` 不匹配、节点档位来源为 `unknown`/`mismatch` 等硬件类不匹配不可 `force`，`mismatch` 需现场重刷正确档位；只有“非升级方向”和“低于最低可升级版本”两条可带原因 `force` 并留审计。
+- **BLE 本地升级**（前端 BLE 升级页）发送的是含合法 `EHOMEID1` 身份块的裸应用 `.bin`，不是 `.ehfw`；不升级 bootloader/分区表、无断点续传、不写平台升级历史。仅默认启用 BLE 的档位（`c6-*`、`s3p-*`）可用，`s3-*` 没有 BLE；设备固件缺少 `hw_profile`（旧固件）时禁止 BLE 升级，需先通过平台 HTTP OTA 升级到支持档位校验的版本。BLE 允许同版本重刷与降级，但界面要求显式确认。
+- 新板首次烧录、设备无法联网恢复、bootloader 升级、硬件档位 `mismatch` 修复、需要明确降级时，用 §6 的 USB 烧录。
+
+## 6. USB 烧录
+
+烧录工具是 `esp32-collector/tools/flash_firmware.py`，档位从 `profiles.json` 读取（支持全部六档位），默认档位 `c6-n8`、默认波特率 `460800`。先用 `--dry-run` 检查产物与命令，再真实烧录：
+
+```bash
+# 只校验并打印将执行的 esptool 命令，不碰串口
+python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root esp32-collector/build --dry-run
+
+# 真实烧录，烧完抓 20 秒启动日志
+python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root esp32-collector/build --port /dev/ttyACM0 --monitor 20
+```
+
+- `--build-root` 的默认值是 `esp32-collector/build`（也可用 `BUILD_ROOT` 环境变量），工具在其下找 `<profile>/`。用下载的 artifact 时改为 `<解压目录>/factory/<version>`。
+- 其他参数：`--port` 指定串口（省略时自动探测）；`--baud` 烧录波特率；`--monitor N` 烧录后抓 N 秒启动日志并判定 `BOOT_OK`/`BOOT_FAIL`（可加 `--no-reset`）；`--erase` 烧录前执行整片擦除。
+- **烧录前校验（`--dry-run` 也执行）**：镜像文件齐全且非空；`flash_args` 声明的 flash 容量与档位一致；最终 `ehome_collector.bin` 的身份块 `EHOMEID1` 与档位、`sdkconfig`、镜像头版本一致（复用打包器 `gate_bin`）。真实烧录前还会用 esptool 读取实际的芯片型号与 Flash 容量，必须与档位匹配，否则拒绝烧录。
+- **NVS 保留**：默认不做整片擦除，只按镜像清单写入，NVS 中的 Wi-Fi 凭据/配置/链路设置与独立证书分区保留；只有显式 `--erase` 才会整片擦除，之后需要重新配网/下发证书。
+- 退出码：`0` 成功；`1` 运行期错误（esptool 失败、串口打开失败等）；`2` 参数或校验错误（档位非法、缺镜像、芯片/容量不匹配、身份块不符、档位目录读取失败等）；`3` `--monitor` 判定 `BOOT_FAIL`。
+- 工具不依赖 `PATH` 中的 esptool，改用选定 Python 的 `-m esptool`；无法找到带 esptool 的解释器时会给出明确错误，按 §1.2 设置 `IDF_PYTHON_ENV_PATH`。
+
+## 7. 上电、配网与现场验证
+
+### 7.1 配网与恢复出厂
+
+- 首次上电没有 Wi-Fi 凭据：设备自启 SoftAP 与 HTTP 配网页，提交后凭据写入 NVS；之后自动重连。
+- 支持 BLE 的档位（默认 `c6-*`/`s3p-*`）提供 BLE 本地管理：可配置 Wi-Fi、读写服务器 host/port（写入 NVS，缺省回退编译期默认）、上传证书、重启与恢复出厂。
+- 恢复出厂：**BOOT 键长按 5 秒**（S3 GPIO0 / C6 GPIO9）清除 NVS 并重启（含 Wi-Fi 凭据与同步元数据）。
+- 现场改过服务器 host/port 的 BLE 配置会持久化；重新烧录默认不会清除 NVS，只有 `--erase` 或恢复出厂会清掉。
+
+### 7.2 上线验证
+
+1. LED 状态灯：不同颜色/快闪代表启动、连接、OTA、异常等阶段，按固件 RGB 状态机对照。
+2. Wi-Fi：设备获得 IP（SoftAP 配网页或日志）。
+3. Hello 握手：平台节点列表出现该节点并显示 online；Hello 上报固件版本与硬件档位/Flash/PSRAM/ELF 摘要（新固件字段 10–13）。
+4. 数据：配置总线/通道与边缘设备后，节点数据面板有数据。
+5. 心跳：StatusReport 约 1 秒一次；服务端 3 秒无心跳判离线（检测 tick 1 秒），最坏可见离线时延约 5 秒。
+
+### 7.3 串口与日志
+
+- USB-Serial-JTAG（通常 `/dev/ttyACM0`）挂启动日志；CP210x（通常 `/dev/ttyUSB0`）为另一路串口。两者可能并存，烧录前用 `--dry-run` 确认镜像与档位，烧录用 `--port` 明确指定。
+- 线上诊断优先用平台“系统日志”页的远程日志（Log V2），不必插串口。
+- 需要抓启动日志：`flash_firmware.py --monitor N`（自动发送复位并判定 `BOOT_OK`/`BOOT_FAIL`），或用串口工具/pyserial 读取对应端口。
+
+## 8. 常见故障
+
+| 现象 | 处理 |
+|---|---|
+| 固件工作流报 `push trigger requires a strict fw-vX.Y.Z tag`、tag 格式非法或 tag 与 `VERSION` 不一致 | tag 必须是 `fw-vX.Y.Z`（各段无前导零）且其提交的根 `VERSION` 为同一 `X.Y.Z`；修正后提升版本并打新 tag，不要移动已推送的 tag |
+| 工作流报 `EHOME_DEVICE_LINK_HOST is not set` 或 host/port 校验失败 | 在 GitHub 仓库 Settings → Secrets and variables → Actions → Variables 按 §3.1 配置：host 只能是 IPv4 或合法域名、≤63 字节、无端口/IPv6/内部空白，且不是 `0.0.0.0`、`127.0.0.0/8`、`localhost` 或 TEST-NET-1/2/3 网段；port 为 1–65535（默认 8443） |
+| 手动试构建未提供合法版本 | `workflow_dispatch` 的 `version` 必须是严格 `X.Y.Z`（各段无前导零）；或先选一个 `fw-vX.Y.Z` tag 再触发 |
+| Release 已存在 | 工作流拒绝覆盖 `fw-vX.Y.Z` 并失败；提升根 `VERSION` 后打新 tag 重新发布，不复用旧 tag |
+| 本地或 CI 报构建目录配置了另一个 ESP-IDF 或 Python | 删除对应档位的构建目录（`rm -rf esp32-collector/build/<profile>`）或换新的 `BUILD_ROOT`，并统一使用 ESP-IDF v6.1.1 |
+| ccache 警告 `ccache not found on PATH; using IDF_CCACHE_ENABLE=0 for this build` | 本次自动回退为不使用 ccache，构建可继续；安装 ccache 后可恢复；需要彻底关闭时显式设置 `IDF_CCACHE_ENABLE=0` |
+| 固件烧录后一直连不上平台 | 检查 `build/<profile>/sdkconfig` 的 `CONFIG_EHOME_DEVICE_LINK_HOST/PORT`；本地构建必须用真实 `EXTRA_SDKCONFIG_DEFAULTS`，`192.0.2.1` 占位固件不可用；工作流构建需先配置仓库变量。支持 BLE 的档位可在现场通过 BLE 本地管理改 host/port |
+| 烧录工具退出码 2（参数或校验错误） | 核对 `--profile` 是否在六档位列表中、`--build-root` 是否指向包含 `<profile>/` 的目录、构建产物是否齐全、flash 容量是否与档位一致；身份块不符时按提示检查 profile 与 sdkconfig |
+| 身份块校验失败（`EHOMEID1` 缺失/不一致） | `ehome_collector.bin`、`sdkconfig` 与档位必须来自同一次构建；下载的 `factory/<version>/<profile>/` 含 `sdkconfig`，不要混用不同构建的 sdkconfig/镜像，重新构建或重新下载 |
+| 找不到带 esptool 的 Python 解释器，或监控提示 pyserial 不可用 | 先 source ESP-IDF 的 `export.sh` 或设置 `IDF_PYTHON_ENV_PATH` 指向 IDF 的 Python 环境；确认该环境已装 esptool 与 pyserial |
+| 芯片型号或 Flash 容量不匹配 | 选错档位（C6/S3、8MB/16MB、是否 PSRAM）；按实物选择正确 profile 后重试，`s3p-*` 需要板上确有 PSRAM |
+| `--monitor` 返回 `BOOT_FAIL`（退出码 3） | 没有启动横幅或疑似持续重启；确认端口、供电与波特率，必要时加 `--no-reset` 或检查启动日志 |
+| `make fw-verify` 或 `sha256sum -c SHA256SUMS` 失败 | 包与清单不配套或下载/产物损坏：artifact 的 `dist/<version>/SHA256SUMS` 在 `dist/<version>/` 目录校验（覆盖完整 dist 树）；Release 的 `SHA256SUMS` 与六个 `.ehfw` 放在同一目录校验（只含六个基名）；重新下载 Release/artifact 或用同一版本重新构建，不复用校验失败的包 |
+| 平台上传返回重复/冲突或错误 | 同档位同版本或同 ELF 摘要已存在（含已撤回版本仍占位）；提升固件版本重新构建上传。上传前可先 `make fw-verify` |
+| 设备 OTA 失败或无法回滚 | 旧 bootloader 不具备自动回滚，用 USB 烧录 `factory` 产物整片重烧；平台 OTA 不升级 bootloader/分区表，BLE 本地升级仅适用于带 `hw_profile` 的新固件与 BLE 档位 |
+
+## 9. 相关文档
+
+- [发布目录规则](../发布/README.md)
+- [ESP32固件架构](../设计/ESP32固件架构.md)
+- [固件OTA](../设计/固件OTA.md)
+- [节点](../设计/节点.md)

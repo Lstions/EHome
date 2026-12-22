@@ -27,6 +27,11 @@
 
 ## 变更清单
 
+### 2026-12-22（**ESP32 固件编译与 CI/CD 产出规范 + 三端版本管理** —— 已实现）
+
+- **文档**：[操作/ESP32刷机指南.md](操作/ESP32刷机指南.md) 重写为当前操作指南，覆盖 ESP-IDF v6.1.1、六档位与 ccache 默认、固件版本与 `fw-v*` tag、GitHub Actions 构建/Release、平台上传、USB 烧录与身份块校验、现场验证与常见故障；[发布/README.md](发布/README.md) 补充三端版本源与 tag 规则、平台 `vX.Y.Z` 与固件 `fw-vX.Y.Z` 发布步骤、回滚与排障。原计划稿已并入上述文档并删除。
+- **最终能力**：`build_firmware.sh` 默认导出 `IDF_CCACHE_ENABLE=1`（显式 `0` 可关，ccache 缺失时警告并本次回退）；新增 `.github/workflows/firmware-release.yml`：`fw-vX.Y.Z` tag 构建六档位并创建 GitHub Release（附件六个 `.ehfw` 与只含六个 `.ehfw` 基名的 `SHA256SUMS`，同名 Release 已存在则拒绝覆盖；artifact 的 `dist/<version>/SHA256SUMS` 仍覆盖完整 dist 树），`workflow_dispatch` 仅试构建并上传 artifact（含 `dist/<version>/` 与 `factory/<version>/<profile>/`，factory 含 `flash_args`、`bootloader/bootloader.bin`、`partition_table/partition-table.bin`、`ota_data_initial.bin`、`ehome_collector.bin`、`sdkconfig`），构建固定 ESP-IDF v6.1.1、启用 ccache、强制校验仓库变量 `EHOME_DEVICE_LINK_HOST/PORT`（host 仅接受 IPv4 或域名、≤63 字节、无端口/IPv6/内部空白、仅裁剪首尾空白，拒绝 `0.0.0.0`/`127.0.0.0/8`/`localhost`/TEST-NET-1/2/3；端口默认 8443、范围 1–65535），tag 构建要求与根 `VERSION` 一致（版本号各段无前导零），不自动上传 EHome 后端；`flash_firmware.py` 从 `profiles.json` 读取六档位并在烧录前（含 `--dry-run`）复用 `gate_bin` 校验最终 `.bin` 身份块，新增 `test_flash_firmware.py`；`docker-publish.yml` 校验 `vX.Y.Z` tag 与 `deploy/release.json` 的 `version` 一致，注入 `GIT_COMMIT` 与该 commit UTC 时间的 `BUILD_TIME`，镜像 tag 同时产出 `vX.Y.Z`、`X.Y.Z`、`X.Y`、`X` 与 `sha-xxxxxxx`；根 `VERSION` 校准为 `2.9.0`（已发布基线）；平台（`deploy/release.json` + `vX.Y.Z`）与固件（根 `VERSION` + `fw-vX.Y.Z`）为独立不可变版本线、tag 前缀隔离，前端版本显示取自后端 `/api/v1/system/version`、`frontend-shared/package.json` 的 `0.0.0` 不参与发布；本地构建必须自行提供真实 `EXTRA_SDKCONFIG_DEFAULTS`（占位 `192.0.2.1` 固件不可用，发布工作流强制校验 host/port）。
+
 ### 2026-12-22（**节点固件与型号管理规范** —— 已实现并验收）
 
 - **文档**：[设计/固件OTA.md](设计/固件OTA.md) 并入硬件档位目录与兼容闸门、固件包身份块与上传/唯一性校验、HTTP/BLE 统一流式校验、升级成功判定（Hello 对账、`OtaProg status=2` 非终态、任务快照）、BLE 接口与错误码 12–18、前端术语与交互；[设计/节点.md](设计/节点.md) 并入 `hw_profile/hw_source/hw_reported_at/fw_elf_sha256`、Hello 字段 10–13 上报与人工设置/迁移、节点筛选与页面术语；[设计/ESP32固件架构.md](设计/ESP32固件架构.md) 并入 `board_profile`、`fw_identity`、身份块格式与构建门禁、统一流式校验与 BLE 升级字段；[协议/二进制帧协议.md](协议/二进制帧协议.md) 已更新 Hello 可选字段 10–13。原计划稿已并入上述主文档并删除。
@@ -467,7 +472,7 @@
 
 ### ESP32 嵌入式开发
 
-1. [操作/ESP32刷机指南.md](操作/ESP32刷机指南.md) — 刷机/配网
+1. [操作/ESP32刷机指南.md](操作/ESP32刷机指南.md) — 固件构建、发布与烧录
 2. [设计/ESP32固件架构.md](设计/ESP32固件架构.md) — 固件架构
 3. [设计/多总线事件驱动架构.md](设计/多总线事件驱动架构.md) + [设计/DMA资源管理设计.md](设计/DMA资源管理设计.md)
 4. [协议/二进制帧协议.md](协议/二进制帧协议.md) — 帧协议与 frame_codec
@@ -485,8 +490,9 @@
 
 1. 项目根 [README.md](../README.md) — 快速开始 + 端口
 2. [操作/认证与账户运维指南.md](操作/认证与账户运维指南.md) — 初始化/重置/排障
-3. [操作/ESP32刷机指南.md](操作/ESP32刷机指南.md)
-4. 项目根 Dockerfile + docker-compose.yml + Makefile
+3. [操作/ESP32刷机指南.md](操作/ESP32刷机指南.md) — 固件构建、发布与烧录
+4. [发布/README.md](发布/README.md) — 三端版本规则与平台/固件发布流程
+5. 项目根 Dockerfile + docker-compose.yml + Makefile
 
 ## 归档说明
 

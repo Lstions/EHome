@@ -27,12 +27,16 @@ r"""EHome 采集器固件烧录工具（ESP32-C6 / ESP32-S3，Windows + PowerShe
 * 唯一使用的第三方库是 pyserial（仅 --monitor / 串口枚举需要），而且只在
   选定解释器的子进程里使用，本脚本自身不 import 它。
 * 镜像清单优先取自 build/<profile>/flash_args（IDF 生成），否则用标准兜底表。
+* 档位清单来自 backend/internal/deviceprofile/profiles.json（profile_catalog.py），
+  不在本脚本里硬编码；烧录前（含 --dry-run）会校验 ehome_collector.bin 的
+  EHOMEID1 身份块与 profile/sdkconfig/镜像头一致（复用 pack_firmware.gate_bin）。
 
 退出码
 ------
     0  成功
     1  运行期错误（esptool 执行失败、串口打开失败等）
-    2  参数或校验错误（profile 非法、镜像缺失、芯片/容量不匹配、串口多义）
+    2  参数或校验错误（档位目录失败、profile 非法、镜像缺失或为空、芯片/容量
+       不匹配、身份块/镜像校验不符、串口多义）
     3  --monitor 判定 BOOT_FAIL（有启动横幅但疑似持续重启，或完全没有启动日志）
 """
 
@@ -55,6 +59,15 @@ from pathlib import Path
 SCRIPT_PATH = Path(__file__).resolve()
 PROJECT_DIR = SCRIPT_PATH.parent.parent              # esp32-collector/
 DEFAULT_BUILD_ROOT = PROJECT_DIR / "build"
+
+# 同目录共享库：档位目录、镜像头读取、身份块门禁（与 pack_firmware 同一套规则）。
+TOOLS_DIR = SCRIPT_PATH.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import fwimage  # noqa: E402
+import pack_firmware  # noqa: E402
+import profile_catalog  # noqa: E402
 
 # IDF 6.1 的 venv（esptool + pyserial 都在里面）。
 # Windows 安装器的固定位置；Linux 上不存在，因此 Linux 必须设置
@@ -86,14 +99,39 @@ class Profile:
     flash_bytes: int     # 期望的物理 flash 容量（字节）
 
 
-PROFILES = {
-    "c6-n8": Profile("c6-n8", "esp32c6", "ESP32-C6", "8MB", 8 * MB),
-    "c6-n16": Profile("c6-n16", "esp32c6", "ESP32-C6", "16MB", 16 * MB),
-    "s3-n8": Profile("s3-n8", "esp32s3", "ESP32-S3", "8MB", 8 * MB),
-    "s3-n16": Profile("s3-n16", "esp32s3", "ESP32-S3", "16MB", 16 * MB),
-}
+# 档位目录的唯一来源是 backend/internal/deviceprofile/profiles.json（经
+# profile_catalog.load_catalog 读取）。这里不再维护第二份硬编码档位表。
+CHIP_NAMES = {"esp32c6": "ESP32-C6", "esp32s3": "ESP32-S3"}
 
-PROFILE_LIST = "|".join(PROFILES)
+
+def chip_display_name(chip: str) -> str:
+    """目录 chip（esp32c6/esp32s3）-> esptool 打印的芯片名。"""
+    if chip in CHIP_NAMES:
+        return CHIP_NAMES[chip]
+    if chip.startswith("esp32") and len(chip) > len("esp32"):
+        return "ESP32-" + chip[len("esp32"):].upper()
+    return chip.upper()
+
+
+def load_profiles(catalog_path: str | None = None) -> dict[str, Profile]:
+    """读取 profiles.json 并映射为 Profile：chip->target/chip_name，flash_mb->flash_size/flash_bytes。
+
+    CatalogError 由调用方转成中文错误（退出码 2），这里不吞、不猜。
+    """
+    profiles: dict[str, Profile] = {}
+    for item in profile_catalog.load_catalog(catalog_path):
+        chip = item["chip"]
+        flash_mb = item["flash_mb"]
+        profiles[item["id"]] = Profile(
+            name=item["id"],
+            target=chip,
+            chip_name=chip_display_name(chip),
+            flash_size="%dMB" % flash_mb,
+            flash_bytes=flash_mb * MB,
+        )
+    if not profiles:
+        raise profile_catalog.CatalogError("profile catalog is empty")
+    return profiles
 
 
 # --------------------------------------------------------------------------
@@ -133,6 +171,47 @@ class ToolError(Exception):
     def __init__(self, message: str, code: int = 2) -> None:
         super().__init__(message)
         self.code = code
+
+
+# 目录/镜像/身份块错误的统一中文说明（保留机器码与原文便于排障）。
+_IMAGE_ERROR_HINTS = {
+    "FW_NOT_IMAGE": "不是可识别的 ESP32 应用镜像",
+    "FW_TRUNCATED": "镜像被截断或头不完整",
+    "FW_PROJECT_MISMATCH": "镜像不是 ehome_collector 工程",
+    "FW_CHIP_UNSUPPORTED": "镜像芯片不受支持",
+    "FW_FLASH_UNSUPPORTED": "镜像 flash 容量不受支持",
+    "SDKCONFIG": "sdkconfig 缺失或与镜像不一致",
+    "FW_IDENTITY_INVALID": "身份块损坏",
+    "FW_IDENTITY_CONFLICT": "身份块与镜像头的芯片、容量或版本冲突",
+}
+
+_PACK_ERROR_HINTS = {
+    "FW_PROFILE_UNSUPPORTED": "档位、镜像与 sdkconfig 不匹配",
+    "FW_IDENTITY_MISSING": "最终镜像缺少 EHOMEID1 身份块",
+    "FW_IDENTITY_INVALID": "最终镜像身份块损坏",
+    "FW_IDENTITY_CONFLICT": "身份块与镜像头的芯片、容量或版本冲突",
+    "FW_TRUNCATED": "镜像文件被截断",
+}
+
+
+def describe_catalog_error(exc: profile_catalog.CatalogError) -> str:
+    return "固件档位目录（profiles.json）读取失败：%s" % exc
+
+
+def describe_image_error(exc: fwimage.ImageError) -> str:
+    hint = _IMAGE_ERROR_HINTS.get(exc.code)
+    if hint:
+        return "镜像校验失败：%s（%s：%s）" % (hint, exc.code, exc.detail)
+    return "镜像校验失败（%s）：%s" % (exc.code, exc.detail)
+
+
+def describe_pack_error(exc: pack_firmware.PackError) -> str:
+    text = str(exc)
+    code = text.split(":", 1)[0].strip()
+    hint = _PACK_ERROR_HINTS.get(code)
+    if hint:
+        return "固件镜像校验失败：%s（%s）" % (hint, text)
+    return "固件镜像校验失败：%s" % text
 
 
 def human_size(num: int) -> str:
@@ -485,7 +564,8 @@ def monitor_type(value: str) -> int:
     return secs
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(profiles: dict[str, Profile]) -> argparse.ArgumentParser:
+    profile_list = "|".join(profiles)
     epilog = """\
 示例
 ----
@@ -502,6 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
 ----
   * profile 决定目标芯片与 flash 容量；烧录前会用 esptool 实测芯片型号与
     物理 flash 容量，不匹配就拒绝烧录（防刷错变砖）。
+  * 烧录前（--dry-run 也执行）会用 pack_firmware.gate_bin 校验
+    ehome_collector.bin 的 EHOMEID1 身份块与 profile/sdkconfig/镜像头一致。
   * 镜像清单优先取 build/<profile>/flash_args；文件缺失时会列出缺哪个，
     并提示先运行 ./build_firmware.sh <profile>。
   * 串口省略时自动探测：优先 Espressif VID_303A（USB-Serial-JTAG），
@@ -511,7 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 退出码
 ------
-  0 成功 / 1 运行期错误 / 2 参数或校验错误 / 3 --monitor 判定 BOOT_FAIL
+  0 成功 / 1 运行期错误 / 3 --monitor 判定 BOOT_FAIL
+  2 参数或校验错误（档位目录失败、profile 非法、镜像缺失或为空、芯片/容量
+    不匹配、身份块/镜像校验不符、串口多义）
 """
     parser = ChineseArgumentParser(
         prog="flash_firmware.py",
@@ -521,8 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--profile", default="c6-n8", metavar="PROFILE",
-        help="固件 profile，可选：%s（默认 c6-n8）；c6-* -> esp32c6，s3-* -> esp32s3"
-             % PROFILE_LIST,
+        help="固件 profile，可选：%s（默认 c6-n8）；c6-* -> esp32c6，s3-* / s3p-* -> esp32s3"
+             % profile_list,
     )
     parser.add_argument(
         "--port", default=None, metavar="COMx",
@@ -727,6 +811,18 @@ def ensure_images_present(profile: Profile, manifest: Manifest,
     lines.append("    构建目录: %s" % build_dir)
     lines.append("    请先运行 ./build_firmware.sh %s 生成固件。" % profile.name)
     raise ToolError("\n".join(lines), 2)
+
+
+def verify_build_identity(build_dir: Path, profile: str) -> None:
+    """烧录前门禁：最终 .bin 身份块须与 profile/sdkconfig/镜像头一致。
+
+    复用打包器的 gate_bin，version 取自镜像头（fwimage.read_image_identity）。
+    镜像/sdkconfig 不可读抛 fwimage.ImageError；身份块或档位不符抛
+    pack_firmware.PackError；调用方统一转中文错误并返回退出码 2。
+    """
+    bin_path = build_dir / "ehome_collector.bin"
+    version = fwimage.read_image_identity(str(bin_path))["version"]
+    pack_firmware.gate_bin(str(bin_path), str(build_dir / "sdkconfig"), profile, version)
 
 
 # --------------------------------------------------------------------------
@@ -992,13 +1088,18 @@ def probe_cmd(python_path: str, port: str, baud: int) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     setup_stdio()
-    parser = build_parser()
+    try:
+        profiles = load_profiles()
+    except profile_catalog.CatalogError as exc:
+        return fail(describe_catalog_error(exc), 2)
+
+    parser = build_parser(profiles)
     args = parser.parse_args(argv)
 
     profile_name = (args.profile or "").strip().lower()
-    if profile_name not in PROFILES:
-        return fail("profile %r 不合法，可选值：%s。" % (args.profile, PROFILE_LIST), 2)
-    profile = PROFILES[profile_name]
+    if profile_name not in profiles:
+        return fail("profile %r 不合法，可选值：%s。" % (args.profile, "|".join(profiles)), 2)
+    profile = profiles[profile_name]
 
     build_dir = resolve_build_root(args) / profile.name
 
@@ -1018,10 +1119,17 @@ def main(argv: list[str] | None = None) -> int:
 
         # ---- 镜像清单 ----------------------------------------------------
         manifest = load_manifest(build_dir)
-        missing = print_manifest(profile, build_dir, manifest)
-        if missing:
-            ensure_images_present(profile, manifest, build_dir)   # 抛错（中文）
+        print_manifest(profile, build_dir, manifest)
+        # 始终校验：既查缺失，也查大小写齐全但为 0 字节的镜像（旧代码只在
+        # 缺失分支调用，导致零字节检查永远不可达）。任何失败都在 esptool 前抛出。
+        ensure_images_present(profile, manifest, build_dir)   # 抛错（中文）
         check_profile_match(profile, manifest)
+
+        # ---- 身份块门禁（镜像存在性检查后、dry-run 分支前；dry-run 也校验）----
+        info("")
+        info("==> 校验最终镜像身份块（profile=%s，版本取自镜像头）" % profile.name)
+        verify_build_identity(build_dir, profile.name)
+        info("    身份块校验通过：ehome_collector.bin 与 profile/sdkconfig/镜像头一致")
 
         # ---- dry-run -----------------------------------------------------
         if args.dry_run:
@@ -1082,6 +1190,12 @@ def main(argv: list[str] | None = None) -> int:
 
     except ToolError as exc:
         return fail(str(exc), exc.code)
+    except profile_catalog.CatalogError as exc:
+        return fail(describe_catalog_error(exc), 2)
+    except fwimage.ImageError as exc:
+        return fail(describe_image_error(exc), 2)
+    except pack_firmware.PackError as exc:
+        return fail(describe_pack_error(exc), 2)
     except KeyboardInterrupt:
         info("")
         warn("已中断（Ctrl+C）")

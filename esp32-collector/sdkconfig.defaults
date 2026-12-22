@@ -261,8 +261,8 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 #   192.0.2.0/24 是 TEST-NET-1（RFC 5737），保留给文档、保证不可路由。
 #   2026-10-01 的事故正是"把一个真实 LAN 地址提交进仓库" —— 按文档命令构建出的
 #   固件静默指向了开发机，设备在生产上一直接不上，直到装了透明代理才发现。
-# ⇒ 现在的等价保护是 3.0 的 CONFIG_EHOME_DEVICE_LINK_HOST（默认 192.0.2.1）
-#   加上 build_firmware.sh 的占位拒绝：忘记配置就**构建失败**，而不是出厂一台连不上的设备。
+# ⇒ 现在的等价保护是 3.0 的 CONFIG_EHOME_DEVICE_LINK_HOST（默认 192.0.2.1）：
+#   固件发布工作流校验 host/port，本地构建需自行提供真实 EXTRA_SDKCONFIG_DEFAULTS。
 CONFIG_COLLECTOR_NODE_ID="1001"
 
 # Debug TCP Server (for parallel debugging with MQTT)

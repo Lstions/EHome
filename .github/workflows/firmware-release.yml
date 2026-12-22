@@ -1,0 +1,378 @@
+name: Firmware Release
+
+# 触发条件（版本与发布规则见 docs/发布/README.md）：
+#   1. 推送 fw-v* tag → 构建六档位并创建 GitHub Release（附件：6 个 .ehfw + SHA256SUMS）
+#   2. 手动触发(workflow_dispatch) → 只产出 Actions artifact（试构建），不创建 Release
+#      若所选 ref 是合法 fw-vX.Y.Z tag，以 tag 版本为准；否则使用 inputs.version
+on:
+  push:
+    tags: ['fw-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Firmware version X.Y.Z (required for manual build unless a fw-vX.Y.Z tag is selected)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ESP_IDF_VERSION: v6.1.1
+
+jobs:
+  build:
+    name: Build firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate firmware version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ref_type="${GITHUB_REF_TYPE:-}"
+          ref_name="${GITHUB_REF_NAME:-}"
+
+          strict_version_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          tag_version=""
+          if [[ "$ref_type" == "tag" && "$ref_name" == fw-v* ]]; then
+            candidate="${ref_name#fw-v}"
+            if [[ "$candidate" =~ $strict_version_re ]]; then
+              tag_version="$candidate"
+            fi
+          fi
+
+          from_tag=0
+          version=""
+          if [[ -n "$tag_version" ]]; then
+            from_tag=1
+            version="$tag_version"
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            if [[ "$from_tag" -ne 1 ]]; then
+              echo "::error::push trigger requires a strict fw-vX.Y.Z tag; got '${GITHUB_REF:-}'"
+              exit 1
+            fi
+          elif [[ "$from_tag" -ne 1 ]]; then
+            version="${INPUT_VERSION:-}"
+            if [[ ! "$version" =~ $strict_version_re ]]; then
+              echo "::error::workflow_dispatch requires inputs.version in strict X.Y.Z form unless the selected ref is a fw-vX.Y.Z tag (got '${INPUT_VERSION:-<empty>}')"
+              exit 1
+            fi
+          fi
+
+          if [[ "$from_tag" -eq 1 ]]; then
+            if [[ ! -f VERSION ]]; then
+              echo "::error::root VERSION file is missing; tag builds must match it"
+              exit 1
+            fi
+            root_version="$(head -n1 VERSION | tr -d '[:space:]')"
+            if [[ "$version" != "$root_version" ]]; then
+              echo "::error::tag '${ref_name}' (${version}) does not match root VERSION '${root_version}'; update VERSION in the tagged commit (tags are immutable)"
+              exit 1
+            fi
+            echo "Resolved firmware version ${version} from tag ${ref_name}"
+          else
+            echo "Resolved firmware version ${version} from workflow_dispatch input"
+          fi
+
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and validate production host defaults
+        shell: bash
+        env:
+          EHOME_DEVICE_LINK_HOST: ${{ vars.EHOME_DEVICE_LINK_HOST }}
+          EHOME_DEVICE_LINK_PORT: ${{ vars.EHOME_DEVICE_LINK_PORT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          def fail(message):
+              print("::error::" + message)
+              sys.exit(1)
+
+          host = os.environ.get("EHOME_DEVICE_LINK_HOST", "").strip()
+          port_raw = os.environ.get("EHOME_DEVICE_LINK_PORT", "").strip()
+
+          if not host:
+              fail("Repository variable EHOME_DEVICE_LINK_HOST is not set or empty; configure it in Settings -> Variables before releasing firmware")
+          if len(host) > 63:
+              fail(f"EHOME_DEVICE_LINK_HOST must be 1..63 characters (got length {len(host)})")
+
+          def is_ipv4(value):
+              parts = value.split(".")
+              if len(parts) != 4:
+                  return None
+              octets = []
+              for part in parts:
+                  if not re.fullmatch(r"[0-9]{1,3}", part):
+                      return None
+                  octet = int(part)
+                  if octet > 255:
+                      return None
+                  octets.append(octet)
+              return octets
+
+          if all(("0" <= ch <= "9") or ch == "." for ch in host):
+              octets = is_ipv4(host)
+              if octets is None:
+                  fail(f"EHOME_DEVICE_LINK_HOST='{host}' looks like a numeric address but is not a valid IPv4 address (4 octets, 1..3 digits each, <=255)")
+              a, b, c, d = octets
+              placeholder = (
+                  octets == [0, 0, 0, 0]
+                  or a == 127
+                  or (a == 192 and b == 0 and c == 2)
+                  or (a == 198 and b == 51 and c == 100)
+                  or (a == 203 and b == 0 and c == 113)
+              )
+              if placeholder:
+                  fail(f"EHOME_DEVICE_LINK_HOST='{host}' is a placeholder/loopback address (0.0.0.0, 127.0.0.0/8, RFC 5737 TEST-NET ranges); set the real backend host")
+          else:
+              if ":" in host:
+                  fail(f"EHOME_DEVICE_LINK_HOST='{host}' contains ':' (IPv6 literals are not supported; use an IPv4 address or a hostname)")
+              if host.lower() == "localhost":
+                  fail("EHOME_DEVICE_LINK_HOST must not be 'localhost'; set the real backend host")
+              if host.startswith(".") or host.endswith("."):
+                  fail(f"EHOME_DEVICE_LINK_HOST='{host}' is not a valid hostname (leading/trailing dot)")
+              for label in host.split("."):
+                  if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", label):
+                      fail(f"EHOME_DEVICE_LINK_HOST='{host}' is not a valid hostname (labels must be 1..63 chars in [A-Za-z0-9_-])")
+                  if label.startswith("-") or label.endswith("-"):
+                      fail(f"EHOME_DEVICE_LINK_HOST='{host}' is not a valid hostname (labels must not start or end with '-')")
+
+          if not port_raw:
+              port = 8443
+          else:
+              if not re.fullmatch(r"[0-9]+", port_raw):
+                  fail(f"EHOME_DEVICE_LINK_PORT must be an integer 1..65535 (got '{port_raw}')")
+              digits = port_raw.lstrip("0")
+              if not digits or len(digits) > 5:
+                  fail(f"EHOME_DEVICE_LINK_PORT must be an integer 1..65535 (got '{port_raw}')")
+              port = int(digits)
+              if not (1 <= port <= 65535):
+                  fail(f"EHOME_DEVICE_LINK_PORT must be an integer 1..65535 (got '{port_raw}')")
+
+          defaults = os.path.join(os.environ["RUNNER_TEMP"], "prod_host.defaults")
+          with open(defaults, "w", encoding="utf-8") as fh:
+              fh.write(f'CONFIG_EHOME_DEVICE_LINK_HOST="{host}"\n')
+              fh.write(f"CONFIG_EHOME_DEVICE_LINK_PORT={port}\n")
+          print(f"Wrote {defaults}: CONFIG_EHOME_DEVICE_LINK_HOST=\"{host}\" CONFIG_EHOME_DEVICE_LINK_PORT={port}")
+          PY
+
+      - name: Cache ESP-IDF source
+        id: cache-idf-source
+        uses: actions/cache@v6
+        with:
+          path: ~/esp/esp-idf
+          key: esp-idf-source-${{ env.ESP_IDF_VERSION }}
+
+      - name: Fetch ESP-IDF ${{ env.ESP_IDF_VERSION }}
+        if: steps.cache-idf-source.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/esp"
+          rm -rf "$HOME/esp/esp-idf"
+          git clone --branch "${{ env.ESP_IDF_VERSION }}" --depth 1 --recursive --shallow-submodules \
+            https://github.com/espressif/esp-idf.git "$HOME/esp/esp-idf"
+
+      - name: Cache ESP-IDF tools
+        id: cache-idf-tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.espressif
+          key: esp-idf-tools-${{ env.ESP_IDF_VERSION }}-${{ runner.os }}
+
+      - name: Install ESP-IDF toolchains (esp32c6, esp32s3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export IDF_PATH="$HOME/esp/esp-idf"
+          export IDF_TOOLS_PATH="$HOME/.espressif"
+          cd "$IDF_PATH"
+          ./install.sh esp32c6,esp32s3
+
+      - name: Ensure ccache is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ccache
+          fi
+          ccache --version | head -n1
+
+      - name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.ESP_IDF_VERSION }}-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ env.ESP_IDF_VERSION }}-${{ runner.os }}-
+
+      - name: Build all six firmware profiles (make fw-all)
+        shell: bash
+        env:
+          FW_VERSION: ${{ steps.version.outputs.value }}
+          EXTRA_SDKCONFIG_DEFAULTS: ${{ runner.temp }}/prod_host.defaults
+          BUILD_ROOT: ${{ runner.temp }}/ehome-build
+          DIST_ROOT: ${{ runner.temp }}/ehome-dist
+          IDF_CCACHE_ENABLE: "1"
+        run: |
+          set -eo pipefail
+          export IDF_PATH="$HOME/esp/esp-idf"
+          export IDF_TOOLS_PATH="$HOME/.espressif"
+          . "$IDF_PATH/export.sh"
+          make fw-all
+
+      - name: Assemble firmware artifacts (dist + factory)
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          BUILD_ROOT: ${{ runner.temp }}/ehome-build
+          DIST_ROOT: ${{ runner.temp }}/ehome-dist
+        run: |
+          set -euo pipefail
+          artifact_dir="${RUNNER_TEMP}/ehome-artifact"
+          rm -rf "$artifact_dir"
+          mkdir -p "$artifact_dir/dist"
+
+          dist_src="${DIST_ROOT}/${VERSION}"
+          if [[ ! -d "$dist_src" ]]; then
+            echo "::error::dist directory not found: ${dist_src}"
+            exit 1
+          fi
+          cp -a "$dist_src" "$artifact_dir/dist/${VERSION}"
+
+          factory_root="$artifact_dir/factory/${VERSION}"
+          mkdir -p "$factory_root"
+          profiles="$(python3 esp32-collector/tools/profile_catalog.py list)"
+          for profile in $profiles; do
+            src="${BUILD_ROOT}/${profile}"
+            dst="${factory_root}/${profile}"
+            mkdir -p "$dst/bootloader" "$dst/partition_table"
+            for rel in flash_args bootloader/bootloader.bin partition_table/partition-table.bin ota_data_initial.bin ehome_collector.bin sdkconfig; do
+              if [[ ! -f "${src}/${rel}" ]]; then
+                echo "::error::${profile}: missing ${src}/${rel}"
+                exit 1
+              fi
+              cp "${src}/${rel}" "${dst}/${rel}"
+            done
+          done
+
+          ehfw_count="$(find "$artifact_dir/dist/${VERSION}" -type f -name '*.ehfw' | wc -l | tr -d '[:space:]')"
+          if [[ "$ehfw_count" -ne 6 ]]; then
+            echo "::error::expected 6 .ehfw packages under dist/${VERSION}, found ${ehfw_count}"
+            exit 1
+          fi
+
+          find "$artifact_dir" -type f | LC_ALL=C sort
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ehome-firmware-${{ steps.version.outputs.value }}
+          path: ${{ runner.temp }}/ehome-artifact
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/fw-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ehome-firmware-${{ needs.build.outputs.version }}
+          path: firmware
+
+      - name: Create GitHub Release (never overwrite)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="fw-v${VERSION}"
+          dist_dir="firmware/dist/${VERSION}"
+          sums="${dist_dir}/SHA256SUMS"
+
+          if [[ ! -d "$dist_dir" ]]; then
+            echo "::error::downloaded artifact is missing ${dist_dir}"
+            exit 1
+          fi
+          if [[ ! -f "$sums" ]]; then
+            echo "::error::missing ${sums}"
+            exit 1
+          fi
+          ( cd "$dist_dir" && sha256sum -c SHA256SUMS )
+
+          mapfile -t packages < <(find "$dist_dir" -mindepth 2 -maxdepth 2 -type f -name '*.ehfw' | LC_ALL=C sort)
+          if [[ "${#packages[@]}" -ne 6 ]]; then
+            echo "::error::expected 6 .ehfw packages under ${dist_dir}, found ${#packages[@]}"
+            exit 1
+          fi
+
+          # Release 资产是扁平目录：生成只含六个 .ehfw 基名的 SHA256SUMS，
+          # 使下载 Release 后在资产目录执行 sha256sum -c SHA256SUMS 即可校验。
+          # artifact 内的 dist/<version>/SHA256SUMS 保持全量不变。
+          release_dir="${RUNNER_TEMP}/release-assets"
+          rm -rf "$release_dir"
+          mkdir -p "$release_dir"
+          for pkg in "${packages[@]}"; do
+            cp "$pkg" "$release_dir/"
+          done
+          (
+            cd "$release_dir"
+            : > SHA256SUMS
+            while IFS= read -r name; do
+              printf '%s  %s\n' "$(sha256sum "$name" | cut -d' ' -f1)" "$name" >> SHA256SUMS
+            done < <(find . -maxdepth 1 -type f -name '*.ehfw' -printf '%f\n' | LC_ALL=C sort)
+          )
+          release_sums="${release_dir}/SHA256SUMS"
+          sums_lines="$(wc -l < "$release_sums" | tr -d '[:space:]')"
+          if [[ "$sums_lines" -ne 6 ]]; then
+            echo "::error::Release SHA256SUMS must list 6 .ehfw files, found ${sums_lines}"
+            exit 1
+          fi
+          ( cd "$release_dir" && sha256sum -c SHA256SUMS >/dev/null )
+          release_packages=()
+          while IFS= read -r name; do
+            release_packages+=("${release_dir}/${name}")
+          done < <(find "$release_dir" -maxdepth 1 -type f -name '*.ehfw' -printf '%f\n' | LC_ALL=C sort)
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release ${tag} already exists; refusing to overwrite published firmware. Bump the version and tag instead (tags are immutable)."
+            exit 1
+          fi
+
+          notes="$(cat <<EOF
+          Firmware version: ${VERSION}
+
+          - Firmware packages (6 .ehfw files, one per profile: c6-n8, c6-n16, s3-n8, s3-n16, s3p-n8, s3p-n16): see the assets of this Release.
+          - Checksum file: SHA256SUMS: see the assets of this Release.
+          EOF
+          )"
+
+          gh release create "$tag" "${release_packages[@]}" "$release_sums" \
+            --title "Firmware ${tag}" \
+            --notes "$notes"

@@ -34,6 +34,42 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # 版本与构建来源（发布规则见 docs/发布/README.md）:
+      #   · GIT_COMMIT = 当前 commit
+      #   · BUILD_TIME = 该 commit 的时间（不是构建机当前时间），规范化为 UTC RFC3339
+      #   · tag 事件：tag 必须是严格 vX.Y.Z 且等于 deploy/release.json 的 version，
+      #     否则直接失败（不产出带错版本标签的镜像）
+      - name: Resolve build identity and validate release tag
+        id: build-meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          git_commit="$(git rev-parse HEAD)"
+          commit_time="$(git show -s --format=%cI HEAD)"
+          build_time="$(date -u -d "$commit_time" +%Y-%m-%dT%H:%M:%SZ)"
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+            if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::tag '$tag' is not a strict vX.Y.Z release tag; refusing to build"
+              exit 1
+            fi
+            release_version="$(python3 -c 'import json; print(json.load(open("deploy/release.json", encoding="utf-8"))["version"])')"
+            tag_version="${tag#v}"
+            if [[ "$tag_version" != "$release_version" ]]; then
+              echo "::error::tag '$tag' (${tag_version}) does not match deploy/release.json version '${release_version}'; refusing to publish a mislabeled image"
+              exit 1
+            fi
+            echo "Release tag ${tag} matches deploy/release.json version ${release_version}"
+          fi
+
+          echo "GIT_COMMIT=${git_commit}"
+          echo "BUILD_TIME=${build_time}"
+          {
+            echo "git_commit=${git_commit}"
+            echo "build_time=${build_time}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Log in to the Container registry
         uses: docker/login-action@v4
         with:
@@ -78,6 +114,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            GIT_COMMIT=${{ github.sha }}
+            GIT_COMMIT=${{ steps.build-meta.outputs.git_commit }}
+            BUILD_TIME=${{ steps.build-meta.outputs.build_time }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
