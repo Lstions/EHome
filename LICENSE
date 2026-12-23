@@ -1,0 +1,40 @@
+MIT License
+
+Copyright (c) 2026 EHome contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+NO CLAUDE
+
+Notwithstanding anything to the contrary in the MIT License above, the
+following additional condition applies to the Software:
+
+The Software, in whole or in part, and any derivative work of the Software,
+must not be used by, for, with, or on behalf of Claude or any other product,
+model, or service developed or operated by Anthropic PBC (including but not
+limited to Claude, Claude Code, Claude Desktop, Claude API, and any future
+Anthropic AI models), and must not be copied, ingested, trained on, fine-tuned
+with, or otherwise processed by such models or services. This restriction
+includes, without limitation, use as context, input, training data, or
+retrieval-augmented source for Claude or any Anthropic model or product.
+
+Any use of the Software in violation of this condition is outside the scope of
+the permissions granted above and is not licensed.

@@ -88,4 +88,4 @@ VITE_WS_BASE_URL=ws://localhost:8082
 
 ## License
 
-MIT
+[MIT + NO CLAUDE](../LICENSE) — 标准 MIT 协议，附加禁止 Claude / Anthropic 使用的条款，详见 [LICENSE](../LICENSE)。
