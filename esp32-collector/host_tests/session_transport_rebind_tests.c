@@ -1,6 +1,6 @@
 /* session_transport_rebind_tests.c —— task-13：会话重建后 transport 跟随新 session
  *
- * 真机故障：CERT_PUSH 证书重载 / SET_LINK_CFG 改端口触发 device_link 安全点
+ * 真机故障：SET_LINK_CFG 改端口触发 device_link 安全点
  * session_destroy(old)+session_create(new) 后，main 启动时创建的 session_transport
  * 仍持有已释放的旧 session 指针 -> StatusReport 广播失败（No transport connected），
  * 后端节点 offline 至重启。
@@ -9,7 +9,7 @@
  * 用假的 session（可注入阻塞 send）与真实 transport.c 验证：
  *   1. rebind 后 is_connected/send 走新 session；旧 session 可安全销毁（无 UAF）；
  *   2. rebind(NULL) 先解绑再 destroy：解绑期间不触碰旧指针，send 返回 NOT_READY；
- *   3. SET_LINK_CFG 与 CERT reload 两条重建路径（两次 detach->destroy->new->bind）；
+ *   3. 两次重建路径（SET_LINK_CFG + 第二次重建，两次 detach->destroy->new->bind）；
  *   4. 正常断线重连（同一 session 状态流转）不需要 rebind；
  *   5. 并发：send 阻塞在旧 session 上时 rebind(NULL) 等待其退出；返回后才销毁旧
  *      session，全程无 UAF（poison 检测）。
@@ -252,13 +252,13 @@ static void test_rebuild_path_set_link_cfg(void)
     sess_free(a); sess_free(b);
 }
 
-/* 4b) CERT_PUSH 证书重载路径：同样重建后 transport 跟随新 session。 */
-static void test_rebuild_path_cert_reload(void)
+/* 4b) 第二次重建路径（链路配置/重试）：同样重建后 transport 跟随新 session。 */
+static void test_rebuild_path_second_rebuild(void)
 {
     reset_env();
     session_t *a = sess_new(SESSION_READY);
     transport_t *t = session_transport_create(a);
-    CHECK(send_probe(t) == 0, "before cert reload: send via A");
+    CHECK(send_probe(t) == 0, "before second rebuild: send via A");
     session_transport_rebind(t, NULL);
     sess_destroy(a);
     session_t *b = sess_new(SESSION_WAIT_HANDSHAKE);
@@ -266,7 +266,7 @@ static void test_rebuild_path_cert_reload(void)
     CHECK(!t->ops->is_connected(t), "new session WAIT_HANDSHAKE not connected");
     b->state = SESSION_READY;
     CHECK(t->ops->is_connected(t), "after HelloAck READY connected via B");
-    CHECK(send_probe(t) == 0, "after cert reload rebuild: send via B");
+    CHECK(send_probe(t) == 0, "after second rebuild: send via B");
     CHECK(sess_send_calls(a) == 1, "old A not used");
     CHECK(sess_send_calls(b) == 1, "new B used");
     CHECK(s_uaf_touch == 0, "no uaf");
@@ -354,7 +354,7 @@ int main(void)
     test_normal_reconnect_same_session();
     test_detach_before_destroy_no_empty_broadcast();
     test_rebuild_path_set_link_cfg();
-    test_rebuild_path_cert_reload();
+    test_rebuild_path_second_rebuild();
     test_rebind_waits_inflight_send_no_uaf();
     printf("=== %s (failures=%d) ===\n", s_failures == 0 ? "PASS" : "FAIL", s_failures);
     return s_failures == 0 ? 0 : 1;

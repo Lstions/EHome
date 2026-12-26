@@ -1,0 +1,5 @@
+# 本机隔离模板显式沿用 mTLS，兼容旧证书设备；链路地址与证书路径由 docker-compose.yml
+# 中的 EHOME_DEVICE_* 环境变量提供。若改用纯 PSK 固件，按
+# docs/操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md 切到 auth_mode: psk + psk_file。
+device:
+  auth_mode: mtls

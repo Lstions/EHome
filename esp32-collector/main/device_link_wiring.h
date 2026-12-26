@@ -1,10 +1,10 @@
 /**
  * @file device_link_wiring.h
- * @brief 把 3.0 设备侧链路（TCP + mTLS）接进 main —— "固件里根本没有 3.0 链路"的直接修法
+ * @brief 把 3.0 设备侧链路（TCP + TLS 1.3 PSK）接进 main —— "固件里根本没有 3.0 链路"的直接修法
  *
  * ## 这一层接什么
  *
- *     tls_esp(mTLS I/O) ─注入 io─> session ─内含─> link_tcp / link_rx_adapt / rx_pump / wire
+ *     tls_esp(TLS 1.3 PSK I/O) ─注入 io─> session ─内含─> link_tcp / link_rx_adapt / rx_pump / wire
  *
  * `session` 自己就把 `link_tcp` / `link_rx_adapt` / `rx_pump` / `wire` 串起来了
  * （见 session.c 里 `rx_pump_create(...)`），所以 main 只需创建 tls_esp 的 I/O 配置
@@ -15,7 +15,7 @@
  * 真正**有判断**的三件事被抽成纯函数，可在宿主上测（`host_tests/device_link_wiring_tests.c`）：
  *   1. `device_link_delim_bytes` —— 定界器要一次性分配多少**连续**字节；
  *   2. `device_link_check_placement` —— 这个连续块在本型号上放得下吗（P8：差异只影响放置）；
- *   3. `devlink_cert_check` —— 单份证书材料的判定（空 / 超上限 / 可用）。
+ *   3. `devlink_psk_hex_decode` / `devlink_psk_identity_valid` —— 构建期 PSK hex 与 identity 的判定。
  * 剩下的只是**胶水**（读 NVS、建任务、装配置），不产生判断。
  *
  * ## 为什么不是 `#ifdef` 掉整段实现
@@ -92,13 +92,6 @@ extern "C" {
 
 /* ── 纯判定（宿主可测）── */
 
-/** 单份证书材料的判定。 */
-typedef enum {
-    DEVLINK_CERT_OK = 0,     /* 有材料且在容量上限内 */
-    DEVLINK_CERT_EMPTY,      /* 长度 0：没铺开 */
-    DEVLINK_CERT_TOO_BIG,    /* 超上限：**不放宽上限**，按不可用处理 */
-} devlink_cert_t;
-
 /** 放置判定：这条链路在本型号上起得来吗。 */
 typedef enum {
     DEVLINK_PLACE_OK = 0,
@@ -111,45 +104,20 @@ typedef enum {
     DEVLINK_PLACE_EXCEEDS_COEXIST,
 } devlink_place_t;
 
-const char *devlink_cert_name(devlink_cert_t v);
 const char *devlink_place_name(devlink_place_t v);
 
-/** 单份证书判定。cap 是容量上限。 */
-devlink_cert_t devlink_cert_check(size_t blob_bytes, size_t cap);
+/**
+ * 解析构建期 PSK hex（32 字节 = 64 个 hex 字符；大小写均可，不接受空白/前缀）。
+ * 空串、长度不符或非 hex 字符返回 false（fail-closed：不发起 TLS 连接）。
+ * 失败时不改写 out（不产生半个密钥）。
+ */
+bool devlink_psk_hex_decode(const char *hex, uint8_t out[32]);
 
 /**
- * 内嵌证书数据是否可直接交给 esp-tls（纯函数，宿主可测）。
- *
- * 判据：len >= 2 且 data[len-1] == 0（esp-tls 要求含 NUL 终止符）。
- * 见 device_link_wiring.c 里这个函数上方的长注释 —— 它防的是
- * "长度算成 (end-start)+1 而数据里没有 NUL" 这个会让设备永久失联的写法。
+ * PSK identity（node_id）是否合法：1..64 个可打印 ASCII（0x21..0x7E，无空白）。
+ * 与服务端 key 文件 identity 约束一致。
  */
-devlink_cert_t devlink_embedded_pem_check(const uint8_t *data, size_t len);
-
-/* ── PEM 终止符（2026-10-07，真机抓到 MBEDTLS_ERR_X509_INVALID_FORMAT 后补）──
- *
- * esp-tls 的契约（components/esp-tls/esp_tls.h:111-112, 137-140）：
- *   PEM 缓冲**必须以 NUL 终止**，且 *_bytes **含**这个终止符。
- * 而 NVS 里存的是文件原样字节（PEM 末尾是 0x0A，没有 NUL）
- * ⇒ 直接传 blob 与 blob 长度会让 mbedtls 解析失败。
- *
- * ⚠ 这两个函数存在的意义：把这条契约变成**一处具名定义**并有宿主测试钉住，
- * 而不是让每个调用点各自"记得 +1"。真机上就是漏了这一步。
- */
-
-/** NVS blob 转成 PEM 后应有的缓冲字节数（含终止符）。 */
-size_t devlink_pem_buf_bytes(size_t raw_len);
-
-/**
- * 在 buf 的 raw_len 处写入 NUL，并把长度（**含终止符**）写进 out_len。
- *
- * @param buf     至少 devlink_pem_buf_bytes(raw_len) 字节可写
- * @param cap     buf 容量
- * @param raw_len NVS blob 的原始字节数（不含终止符）
- * @param out_len 输出：**含终止符**的长度，可直接用于 esp-tls 的 *_bytes
- * @return true 成功；false = 参数为空或容量不足（此时**一个字节都不写**）
- */
-bool devlink_pem_terminate(uint8_t *buf, size_t cap, size_t raw_len, size_t *out_len);
+bool devlink_psk_identity_valid(const char *identity);
 /**
  * 定界器一次性分配的**连续**字节数 = max_payload + 12(头) + 4(CRC)。
  * 上界常量取自 wire.h（P5：唯一来源，不在这里重抄一份）。
@@ -293,44 +261,13 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
                                        devlink_dispatch_fn dispatch,
                                        devlink_rx_stats_t *stats);
 
-/* ── 证书材料来源与连接配置（task-2：cert_store / link_cfg 接线）──
+/* ── 连接配置（task-2：link_cfg 接线）──
  *
- * ## 为什么这里用**前置声明**而不是 include 那两个头
- * 本头文件会被 4 个宿主 target 包含（device_link_wiring_tests /
- * device_link_downlink_tests / session_transport_tests / firmware_tcp_e2e_client），
- * 而它们的 include 路径里**没有** esp_err.h 的桩（cert_store.h 与 link_cfg.h
- * 都 include 它）。为两个原型往 4 个 target 里塞 stubs/ 目录，会让
- * stubs/frame_codec.h 之类的**假头**参与头文件搜索 —— 那正是"宿主绿、目标红"
- * 的一类来源。⇒ 沿用本文件已有的写法（见 device_link_wiring_session 的
- * `struct session *`）：前置声明 + 注释钉住契约。
- *
- * ⚠ 返回值的类型：esp_err_t 在 IDF 与宿主桩里都是 `typedef int`，
- *   因此下面用 `int` 声明与实现**完全同型**（函数指针赋值不需要转换）。
- *   调用方（components/msg_handler/handler_cert.c）看到的是 esp_err_t 版本。 */
+ * 本头文件会被多个宿主 target 包含，而它们的 include 路径里没有 esp_err.h
+ * 的桩（link_cfg.h include 它）。沿用前置声明 + 注释钉住契约；
+ * 返回值的类型 esp_err_t 在 IDF 与宿主桩里都是 `typedef int`，用 `int` 声明同型。 */
 
-struct cert_bundle;   /* = cert_store.h 的 cert_bundle_t */
 struct link_cfg;      /* = link_cfg.h 的 link_cfg_t */
-
-/**
- * 用**候选**证书材料试连一次服务端（mTLS 握手完成即视为可用）。
- *
- * 为什么必须有：写进分区只证明"字节搬对了"，不证明"这套材料能建立 mTLS"。
- * 方案 §5.4 第 ④ 步："能连上"是证书有效的唯一证据。
- *
- * 连接参数（host/port）取**当前生效**配置（link_cfg），CA/客户端证书取
- * candidate ⇒ "服务端同时信任旧/新 CA" 期间，新证书能独立证明自己可用。
- *
- * @param candidate 候选材料（PEM 指针 + 长度；不需要 NUL 终止）
- * @return 0 成功；ESP_ERR_INVALID_STATE 链路未启用；其它 = 失败（原因见
- *         device_link_try_connect_reason()）
- *
- * ⚠ 阻塞调用（一次完整 TLS 握手，受 CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS 约束）。
- *   它在调用者任务的栈上运行，不要在中断/小栈任务里调。
- */
-int device_link_try_connect_with(const struct cert_bundle *candidate);
-
-/** 最近一次试连失败的原因（静态字符串；成功时返回 "OK"）。 */
-const char *device_link_try_connect_reason(void);
 
 /**
  * 应用新的服务器连接配置（host/port）并**重连**（方案 §4.4）。
@@ -343,9 +280,6 @@ const char *device_link_try_connect_reason(void);
  *         ESP_ERR_INVALID_STATE 链路未启用
  */
 int device_link_apply_cfg(const struct link_cfg *cfg);
-
-/** 按当前证书重新建链（证书轮换激活后调用；语义同 apply_cfg 但不改配置）。 */
-int device_link_reload_certs(void);
 
 /* ── 胶水 ── */
 

@@ -28,6 +28,7 @@ func TestEffectiveClientCAFilesDeduplicatesAndPreservesOrder(t *testing.T) {
 func TestDeviceValidateAcceptsClientCAFilesOnly(t *testing.T) {
 	d := DeviceConfig{
 		Addr:          ":8443",
+		AuthMode:      "mtls",
 		CertFile:      "server.crt",
 		KeyFile:       "server.key",
 		ClientCAFiles: []string{"old-ca.pem", "new-ca.pem"},

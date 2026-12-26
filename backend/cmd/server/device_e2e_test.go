@@ -8,13 +8,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/internal/downlink"
 	"ehome/backend/internal/nodemgr"
 	"ehome/backend/internal/transport"
@@ -149,6 +153,44 @@ func pemEncodeCert(der []byte) []byte {
 	return out
 }
 
+// mtlsAuthenticator writes the in-memory server cert/key and CA to temp files
+// (deviceauth loads material from disk, mirroring startup) and builds the
+// mTLS strategy.
+func (p *e2ePKI) mtlsAuthenticator(t *testing.T) deviceauth.Authenticator {
+	t.Helper()
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "server.crt")
+	keyFile := filepath.Join(dir, "server.key")
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: p.srvCert.Certificate[0],
+	}), 0o600); err != nil {
+		t.Fatalf("write server cert: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(p.srvCert.PrivateKey)
+	if err != nil {
+		t.Fatalf("marshal server key: %v", err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{
+		Type: "PRIVATE KEY", Bytes: keyDER,
+	}), 0o600); err != nil {
+		t.Fatalf("write server key: %v", err)
+	}
+	if err := os.WriteFile(caFile, p.caPEM, 0o600); err != nil {
+		t.Fatalf("write ca pem: %v", err)
+	}
+	auth, err := deviceauth.NewTLSAuthenticator(deviceauth.TLSAuthConfig{
+		Mode:          deviceauth.ModeMTLS,
+		CertFile:      certFile,
+		KeyFile:       keyFile,
+		ClientCAFiles: []string{caFile},
+	})
+	if err != nil {
+		t.Fatalf("NewTLSAuthenticator: %v", err)
+	}
+	return auth
+}
+
 // startE2EServer brings up the real listener with the real manager behind it.
 //
 // 签名保持不变（已有调用点依赖它）。需要 db / hub（例如要把 HTTP 路由挂上去）
@@ -187,8 +229,7 @@ func startE2EServerEx(t *testing.T, pki *e2ePKI) (
 
 	cfg := transport.Config{
 		Addr:             "127.0.0.1:0",
-		Cert:             pki.srvCert,
-		ClientCAs:        pki.pool,
+		Authenticator:    pki.mtlsAuthenticator(t),
 		HandshakeTimeout: 5 * time.Second,
 		OnFrame:          mgr.FrameHandler(),
 		// ⚠ Registry MUST be the same object the bridge holds.

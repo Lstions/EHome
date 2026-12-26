@@ -97,7 +97,7 @@
             <el-icon :size="14" :class="{ spin: refreshing }"><RefreshRight /></el-icon>{{ refreshing ? '刷新中...' : '刷新' }}
           </button>
           <!-- 蓝牙本地管理（Web Bluetooth 直连设备）：设备失联/换网时做本地配网、
-               服务器地址修改与证书恢复。不依赖设备到后端的链路，故不随离线置灰。 -->
+               服务器地址修改与恢复出厂等运维操作。不依赖设备到后端的链路，故不随离线置灰。 -->
           <button class="btn btn-plain" data-test="node-ble-entry" @click="goBleManage">
             <el-icon :size="14"><Connection /></el-icon>蓝牙本地管理
           </button>

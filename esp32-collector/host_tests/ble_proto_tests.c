@@ -10,8 +10,8 @@
  *   3. 分片重组：20 B MTU（9 B 数据区）多片、乱序/偏移/版本/长度错误、
  *      新 FIRST 丢弃半条、超时、断开复位；
  *   4. 命令分发：GET_INFO/GET_STATUS/WIFI_SCAN/WIFI_SET/GET_LINK_CFG/
- *      SET_LINK_CFG/CERT_BEGIN/CERT_DATA/CERT_COMMIT/CERT_STATUS/REBOOT/
- *      FACTORY_RESET 的字段号、状态码、错误码、参数校验与 ops 调用；
+ *      SET_LINK_CFG/REBOOT/FACTORY_RESET 的字段号、状态码、错误码、
+ *      参数校验与 ops 调用；
  *   5. 响应分片工具 ble_proto_frag_iter_*：FIRST/LAST/offset/seq/total 不变式。
  *
  * 所有"期望值"都从线上字节反解（frame_decoder），不信任实现内部结构。
@@ -91,7 +91,6 @@ typedef struct {
     int total_calls;
     int info_calls, status_calls, scan_calls, wifi_set_calls;
     int link_get_calls, link_set_calls;
-    int cert_begin_calls, cert_write_calls, cert_commit_calls, cert_status_calls;
     int reboot_calls, factory_calls;
     int ota_begin_calls, ota_status_calls, ota_end_calls, ota_abort_calls;
     int ota_active_calls;
@@ -99,7 +98,6 @@ typedef struct {
     int calls_at_emit; /* 最近一次 emit 时已发生的 ops 调用数（防先执行后鉴权） */
 
     esp_err_t info_err, status_err, scan_err, wifi_err, link_get_err, link_set_err;
-    esp_err_t cert_begin_err, cert_write_err, cert_commit_err, cert_status_err;
     esp_err_t factory_err;
     esp_err_t ota_begin_err, ota_status_err, ota_end_err, ota_abort_err;
 
@@ -108,13 +106,6 @@ typedef struct {
     char last_host[64];
     uint16_t last_port;
     bool applied;
-
-    uint32_t cert_total;
-    uint8_t cert_sha[32];
-    uint8_t cert_slot_hint;
-    uint32_t cert_offset;
-    uint8_t cert_data[BLE_PROTO_MAX_CERT_CHUNK];
-    size_t cert_data_len;
 
     int scan_count;
     int status_link;
@@ -164,8 +155,6 @@ static esp_err_t mock_info(void *ctx, ble_info_t *out)
     out->uptime_sec = 12345;
     out->wifi_state = 2;
     out->link_state = 1;
-    out->cert_active_slot = 1;
-    out->cert_epoch = 7;
     out->nvs_free_entries = 42;
     return ESP_OK;
 }
@@ -243,64 +232,6 @@ static esp_err_t mock_link_set(void *ctx, const char *host, uint16_t port, bool 
     m->last_port = port;
     *applied = m->applied;
     return m->link_set_err;
-}
-
-static esp_err_t mock_cert_begin(void *ctx, uint32_t total_len, const uint8_t sha256[32],
-                                 uint8_t slot_hint)
-{
-    mock_ops_t *m = (mock_ops_t *)ctx;
-    m->total_calls++;
-    m->cert_begin_calls++;
-    m->cert_total = total_len;
-    memcpy(m->cert_sha, sha256, 32);
-    m->cert_slot_hint = slot_hint;
-    return m->cert_begin_err;
-}
-
-static esp_err_t mock_cert_write(void *ctx, uint32_t offset, const uint8_t *data, size_t len)
-{
-    mock_ops_t *m = (mock_ops_t *)ctx;
-    m->total_calls++;
-    m->cert_write_calls++;
-    m->cert_offset = offset;
-    m->cert_data_len = len;
-    if (len > sizeof m->cert_data) {
-        len = sizeof m->cert_data;
-    }
-    if (data != NULL && len > 0) {
-        memcpy(m->cert_data, data, len);
-    }
-    return m->cert_write_err;
-}
-
-static esp_err_t mock_cert_commit(void *ctx, uint8_t *active_slot, uint32_t *epoch)
-{
-    mock_ops_t *m = (mock_ops_t *)ctx;
-    m->total_calls++;
-    m->cert_commit_calls++;
-    if (m->cert_commit_err != ESP_OK) {
-        return m->cert_commit_err;
-    }
-    *active_slot = 1;
-    *epoch = 8;
-    return ESP_OK;
-}
-
-static esp_err_t mock_cert_status(void *ctx, ble_cert_status_t *out)
-{
-    mock_ops_t *m = (mock_ops_t *)ctx;
-    m->total_calls++;
-    m->cert_status_calls++;
-    if (m->cert_status_err != ESP_OK) {
-        return m->cert_status_err;
-    }
-    memset(out, 0, sizeof *out);
-    out->slot_a_state = 1;
-    out->slot_b_state = 2;
-    out->active_slot = 0;
-    out->epoch = 7;
-    out->legacy_nvs = 0;
-    return ESP_OK;
 }
 
 static void mock_reboot(void *ctx)
@@ -421,10 +352,6 @@ static ble_proto_ops_t make_ops(void)
     ops.link_cfg_set = mock_link_set;
     ops.info_get = mock_info;
     ops.status_get = mock_status;
-    ops.cert_begin = mock_cert_begin;
-    ops.cert_write = mock_cert_write;
-    ops.cert_commit = mock_cert_commit;
-    ops.cert_status = mock_cert_status;
     ops.reboot = mock_reboot;
     ops.factory_reset = mock_factory_reset;
     ops.ota_begin = mock_ota_begin;
@@ -817,8 +744,7 @@ static void test_unauthorized_gate(void)
     setup_default();
     static const uint8_t ops[] = {
         BLE_OP_GET_INFO, BLE_OP_GET_STATUS, BLE_OP_WIFI_SCAN, BLE_OP_WIFI_SET,
-        BLE_OP_GET_LINK_CFG, BLE_OP_SET_LINK_CFG, BLE_OP_CERT_BEGIN,
-        BLE_OP_CERT_DATA, BLE_OP_CERT_COMMIT, BLE_OP_CERT_STATUS, BLE_OP_REBOOT,
+        BLE_OP_GET_LINK_CFG, BLE_OP_SET_LINK_CFG, BLE_OP_REBOOT,
         BLE_OP_FACTORY_RESET, 0x40, 0x41, 0x42, 0x43, 0x7F,
     };
     for (size_t i = 0; i < sizeof ops; i++) {
@@ -1219,8 +1145,6 @@ static void test_get_info_status(void)
         CHECK(resp_varint(13, &v) && v == 12345, "uptime field=%u", (unsigned)v);
         CHECK(resp_varint(14, &v) && v == 2, "wifi_state field=%u", (unsigned)v);
         CHECK(resp_varint(15, &v) && v == 1, "link_state field=%u", (unsigned)v);
-        CHECK(resp_varint(16, &v) && v == 1, "cert_active_slot field=%u", (unsigned)v);
-        CHECK(resp_varint(17, &v) && v == 7, "cert_epoch field=%u", (unsigned)v);
         CHECK(resp_varint(18, &v) && v == 42, "nvs_free field=%u", (unsigned)v);
         CHECK(resp_bytes(19, &p, &n) && n == 7 && memcmp(p, "s3p-n16", 7) == 0,
               "hw_profile field 19");
@@ -1463,164 +1387,6 @@ static void test_link_cfg_commands(void)
     send_req();
     expect_err(BLE_OP_SET_LINK_CFG, 80, "invalid_state");
     g_mock.link_set_err = ESP_OK;
-
-    teardown_default();
-}
-
-static void test_cert_commands(void)
-{
-    setup_default();
-    CHECK(do_handshake(), "handshake failed");
-
-    static const char *kShaHex =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    /* CERT_BEGIN 正常（带 slot hint） */
-    mock_reset();
-    req_begin(BLE_OP_CERT_BEGIN, 90);
-    req_varint(2, 4096);
-    req_string(3, kShaHex);
-    req_varint(4, 1);
-    send_req();
-    expect_ok(BLE_OP_CERT_BEGIN, 90);
-    CHECK(g_mock.cert_begin_calls == 1, "cert_begin calls");
-    CHECK(g_mock.cert_total == 4096, "total_len=%u", (unsigned)g_mock.cert_total);
-    CHECK(g_mock.cert_slot_hint == 1, "slot_hint=%u", g_mock.cert_slot_hint);
-    {
-        uint8_t expect_sha[32];
-        CHECK(tests_from_hex(kShaHex, expect_sha, 32) == 0, "test vector decode");
-        CHECK(memcmp(g_mock.cert_sha, expect_sha, 32) == 0, "sha256 parse mismatch");
-    }
-
-    /* CERT_BEGIN 缺省 slot hint ⇒ 0xFF */
-    mock_reset();
-    req_begin(BLE_OP_CERT_BEGIN, 91);
-    req_varint(2, 128);
-    req_string(3, kShaHex);
-    send_req();
-    expect_ok(BLE_OP_CERT_BEGIN, 91);
-    CHECK(g_mock.cert_slot_hint == 0xFF, "default slot_hint=%u", g_mock.cert_slot_hint);
-
-    /* CERT_BEGIN 非法参数 */
-    mock_reset();
-    req_begin(BLE_OP_CERT_BEGIN, 92);
-    req_varint(2, 0);
-    req_string(3, kShaHex);
-    send_req();
-    expect_err(BLE_OP_CERT_BEGIN, 92, "invalid_param");
-    CHECK(g_mock.cert_begin_calls == 0, "cert_begin called with total=0");
-
-    mock_reset();
-    req_begin(BLE_OP_CERT_BEGIN, 93);
-    req_varint(2, BLE_PROTO_MAX_CERT_LEN + 1u);
-    req_string(3, kShaHex);
-    send_req();
-    expect_err(BLE_OP_CERT_BEGIN, 93, "invalid_param");
-    CHECK(g_mock.cert_begin_calls == 0, "cert_begin called with too-large total");
-
-    mock_reset();
-    req_begin(BLE_OP_CERT_BEGIN, 94);
-    req_varint(2, 100);
-    req_string(3, "zzzz");
-    send_req();
-    expect_err(BLE_OP_CERT_BEGIN, 94, "invalid_param");
-    CHECK(g_mock.cert_begin_calls == 0, "cert_begin called with bad sha");
-
-    /* CERT_DATA 正常（含二进制数据） */
-    mock_reset();
-    uint8_t chunk[64];
-    for (size_t i = 0; i < sizeof chunk; i++) {
-        chunk[i] = (uint8_t)(i ^ 0xA5);
-    }
-    req_begin(BLE_OP_CERT_DATA, 100);
-    req_varint(2, 64);
-    req_bytes(3, chunk, sizeof chunk);
-    send_req();
-    expect_ok(BLE_OP_CERT_DATA, 100);
-    CHECK(g_mock.cert_write_calls == 1, "cert_write calls");
-    CHECK(g_mock.cert_offset == 64, "offset=%u", (unsigned)g_mock.cert_offset);
-    CHECK(g_mock.cert_data_len == sizeof chunk, "len=%u", (unsigned)g_mock.cert_data_len);
-    CHECK(memcmp(g_mock.cert_data, chunk, sizeof chunk) == 0, "cert data mismatch");
-
-    /* CERT_DATA 非法参数 */
-    mock_reset();
-    req_begin(BLE_OP_CERT_DATA, 101);
-    req_varint(2, 0);
-    /* 缺 data 字段 */
-    send_req();
-    expect_err(BLE_OP_CERT_DATA, 101, "invalid_param");
-    CHECK(g_mock.cert_write_calls == 0, "cert_write called without data");
-
-    mock_reset();
-    req_begin(BLE_OP_CERT_DATA, 102);
-    req_varint(2, BLE_PROTO_MAX_CERT_LEN);
-    req_bytes(3, chunk, 1);
-    send_req();
-    expect_err(BLE_OP_CERT_DATA, 102, "invalid_param");
-    CHECK(g_mock.cert_write_calls == 0, "cert_write called with offset >= max");
-
-    /* offset + len 越界 */
-    mock_reset();
-    req_begin(BLE_OP_CERT_DATA, 103);
-    req_varint(2, BLE_PROTO_MAX_CERT_LEN - 4u);
-    req_bytes(3, chunk, 8);
-    send_req();
-    expect_err(BLE_OP_CERT_DATA, 103, "invalid_param");
-    CHECK(g_mock.cert_write_calls == 0, "cert_write called with overflow range");
-
-    /* data > 512 */
-    mock_reset();
-    uint8_t big[BLE_PROTO_MAX_CERT_CHUNK + 1u];
-    memset(big, 0x11, sizeof big);
-    req_begin(BLE_OP_CERT_DATA, 104);
-    req_varint(2, 0);
-    req_bytes(3, big, sizeof big);
-    send_req_frag(247);
-    expect_err(BLE_OP_CERT_DATA, 104, "invalid_param");
-    CHECK(g_mock.cert_write_calls == 0, "cert_write called with >512 chunk");
-
-    /* CERT_COMMIT */
-    mock_reset();
-    req_begin(BLE_OP_CERT_COMMIT, 110);
-    send_req();
-    expect_ok(BLE_OP_CERT_COMMIT, 110);
-    CHECK(g_mock.cert_commit_calls == 1, "cert_commit calls");
-    {
-        uint32_t slot = 99, epoch = 0;
-        CHECK(resp_varint(4, &slot) && slot == 1, "active_slot=%u", (unsigned)slot);
-        CHECK(resp_varint(5, &epoch) && epoch == 8, "epoch=%u", (unsigned)epoch);
-    }
-
-    /* CERT_COMMIT 失败 */
-    mock_reset();
-    g_mock.cert_commit_err = ESP_ERR_INVALID_CRC;
-    req_begin(BLE_OP_CERT_COMMIT, 111);
-    send_req();
-    expect_err(BLE_OP_CERT_COMMIT, 111, "error"); /* 未映射错误码 => error */
-    g_mock.cert_commit_err = ESP_OK;
-
-    /* CERT_STATUS */
-    mock_reset();
-    req_begin(BLE_OP_CERT_STATUS, 120);
-    send_req();
-    expect_ok(BLE_OP_CERT_STATUS, 120);
-    {
-        uint32_t v = 0;
-        CHECK(resp_varint(10, &v) && v == 1, "slot_a_state");
-        CHECK(resp_varint(11, &v) && v == 2, "slot_b_state");
-        CHECK(resp_varint(12, &v) && v == 0, "active_slot");
-        CHECK(resp_varint(13, &v) && v == 7, "epoch");
-        CHECK(resp_varint(14, &v) && v == 0, "legacy_nvs");
-    }
-
-    /* CERT_BEGIN/DATA/COMMIT/STATUS 未认证同样拒绝（已由 gate 测试覆盖），
-     * 这里补一条：ops 返回 unsupported 时的错误映射 */
-    mock_reset();
-    g_mock.cert_status_err = ESP_ERR_NOT_SUPPORTED;
-    req_begin(BLE_OP_CERT_STATUS, 121);
-    send_req();
-    expect_err(BLE_OP_CERT_STATUS, 121, "unsupported");
-    g_mock.cert_status_err = ESP_OK;
 
     teardown_default();
 }
@@ -1950,7 +1716,6 @@ static void test_ota_commands(void)
     g_mock.ota_active = true;
     static const uint8_t blocked_ops[] = {
         BLE_OP_WIFI_SCAN, BLE_OP_WIFI_SET, BLE_OP_SET_LINK_CFG,
-        BLE_OP_CERT_BEGIN, BLE_OP_CERT_DATA, BLE_OP_CERT_COMMIT,
         BLE_OP_REBOOT, BLE_OP_FACTORY_RESET,
     };
     for (size_t i = 0; i < sizeof blocked_ops / sizeof blocked_ops[0]; i++) {
@@ -1959,8 +1724,7 @@ static void test_ota_commands(void)
         expect_err(blocked_ops[i], 300u + (uint32_t)i, "busy");
     }
     CHECK(g_mock.scan_calls == 0 && g_mock.wifi_set_calls == 0 &&
-          g_mock.link_set_calls == 0 && g_mock.cert_begin_calls == 0 &&
-          g_mock.cert_write_calls == 0 && g_mock.cert_commit_calls == 0 &&
+          g_mock.link_set_calls == 0 &&
           g_mock.reboot_calls == 0 && g_mock.factory_calls == 0,
           "blocked management ops must not execute while OTA active");
     CHECK(g_mock.ota_active_calls == (int)(sizeof blocked_ops / sizeof blocked_ops[0]),
@@ -1979,11 +1743,6 @@ static void test_ota_commands(void)
     req_begin(BLE_OP_GET_LINK_CFG, 322); send_req();
     expect_ok(BLE_OP_GET_LINK_CFG, 322);
     CHECK(g_mock.link_get_calls == 1, "GET_LINK_CFG allowed during OTA");
-    mock_reset(); g_mock.ota_active = true;
-    req_begin(BLE_OP_CERT_STATUS, 323); send_req();
-    expect_ok(BLE_OP_CERT_STATUS, 323);
-    CHECK(g_mock.cert_status_calls == 1, "CERT_STATUS allowed during OTA");
-
     /* OTA_STATUS/OTA_ABORT/OTA_END/OTA_BEGIN 不被 busy 门控拦截 */
     mock_reset(); g_mock.ota_active = true;
     req_begin(BLE_OP_OTA_STATUS, 330); send_req();
@@ -2012,7 +1771,7 @@ static void test_ota_commands(void)
 }
 
 /* ==================================================================== */
-/* 测试：20 B MTU 下的长命令（CERT_DATA 分片重组）                        */
+/* 测试：20 B MTU 下的长命令分片重组                                       */
 /* ==================================================================== */
 
 static void test_small_mtu_reassembly(void)
@@ -2020,32 +1779,34 @@ static void test_small_mtu_reassembly(void)
     setup_default();
     CHECK(do_handshake(), "handshake failed");
 
-    /* 300 B 的 CERT_DATA：att_payload=20 ⇒ 每片数据 12 B ⇒ 26 片 */
+    /* 约 300 B 的 SET_LINK_CFG（带一个未使用的大字段做填充）：
+     * att_payload=20 ⇒ 每片数据 12 B ⇒ 多片重组。 */
     uint8_t data[300];
     for (size_t i = 0; i < sizeof data; i++) {
         data[i] = (uint8_t)(i * 7u + 3u);
     }
     mock_reset();
-    req_begin(BLE_OP_CERT_DATA, 150);
-    req_varint(2, 1024);
-    req_bytes(3, data, sizeof data);
+    req_begin(BLE_OP_SET_LINK_CFG, 150);
+    req_string(2, "long.example.com");
+    req_varint(3, 8443);
+    req_bytes(9, data, sizeof data);
     CHECK(req_len() > 300, "request should be >300 B");
     send_req_frag(20);
-    expect_ok(BLE_OP_CERT_DATA, 150);
-    CHECK(g_mock.cert_write_calls == 1, "cert_write calls");
-    CHECK(g_mock.cert_offset == 1024, "offset");
-    CHECK(g_mock.cert_data_len == sizeof data, "len=%u", (unsigned)g_mock.cert_data_len);
-    CHECK(memcmp(g_mock.cert_data, data, sizeof data) == 0, "reassembled data mismatch");
+    expect_ok(BLE_OP_SET_LINK_CFG, 150);
+    CHECK(g_mock.link_set_calls == 1, "link_set calls");
+    CHECK(strcmp(g_mock.last_host, "long.example.com") == 0, "reassembled host=%s",
+          g_mock.last_host);
+    CHECK(g_mock.last_port == 8443, "reassembled port");
 
     /* 同样的请求用 247 MTU（单片数据 239 B）也能重组 */
     mock_reset();
-    req_begin(BLE_OP_CERT_DATA, 151);
-    req_varint(2, 2048);
-    req_bytes(3, data, sizeof data);
+    req_begin(BLE_OP_SET_LINK_CFG, 151);
+    req_string(2, "long.example.com");
+    req_varint(3, 8443);
+    req_bytes(9, data, sizeof data);
     send_req_frag(247);
-    expect_ok(BLE_OP_CERT_DATA, 151);
-    CHECK(g_mock.cert_data_len == sizeof data, "247 MTU len");
-    CHECK(memcmp(g_mock.cert_data, data, sizeof data) == 0, "247 MTU data mismatch");
+    expect_ok(BLE_OP_SET_LINK_CFG, 151);
+    CHECK(g_mock.link_set_calls == 1, "247 MTU link_set calls");
 
     teardown_default();
 }
@@ -2145,7 +1906,6 @@ int main(void)
     test_get_info_status();
     test_wifi_commands();
     test_link_cfg_commands();
-    test_cert_commands();
     test_reboot_factory();
     test_ota_commands();
     test_small_mtu_reassembly();

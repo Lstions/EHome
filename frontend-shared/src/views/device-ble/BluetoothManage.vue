@@ -2,7 +2,7 @@
   <div class="ble-page">
     <PageHeader
       title="蓝牙本地管理"
-      subtitle="通过 Web Bluetooth 直连设备：配网、修改服务器地址、推送证书与运维操作（不依赖设备到后端链路）"
+      subtitle="通过 Web Bluetooth 直连设备：配网、修改服务器地址与运维操作（不依赖设备到后端链路）"
     />
 
     <!-- 环境不支持：必须给出可执行的原因与替代路径，而不是让用户点按钮后看“未知错误”。
@@ -49,7 +49,7 @@
     >
       <template #title>固件升级进行中</template>
       <p class="ble-alert-text">
-        升级期间已禁用 WiFi、服务器地址、证书、恢复出厂与重启操作；仅保留升级进度与取消。请保持页面在前台、不要断电。
+        升级期间已禁用 WiFi、服务器地址、证书推送（旧证书固件）、恢复出厂与重启操作；仅保留升级进度与取消。请保持页面在前台、不要断电。
       </p>
     </el-alert>
 
@@ -110,7 +110,8 @@
           <div><dt>运行时长</dt><dd>{{ formatDuration(info.uptimeSec) }}</dd></div>
           <div><dt>WiFi 状态</dt><dd>#{{ info.wifiState }}（设备状态码）</dd></div>
           <div><dt>链路状态</dt><dd>#{{ info.linkState }}（设备状态码）</dd></div>
-          <div><dt>证书槽 / epoch</dt><dd>{{ certSlotLabel(info.certActiveSlot) }} / {{ info.certEpoch }}</dd></div>
+          <!-- 纯 PSK 固件不再上报证书槽字段（GET_INFO 16/17），该行隐藏。 -->
+          <div v-if="legacyCertInfo"><dt>证书槽 / epoch（旧证书固件）</dt><dd>{{ certSlotLabel(legacyCertInfo.slot) }} / {{ legacyCertInfo.epoch }}</dd></div>
           <div><dt>NVS 余量</dt><dd>{{ info.nvsFreeEntries }} 条</dd></div>
         </dl>
       </el-card>
@@ -191,10 +192,10 @@
         <p class="ble-hint">保存前会校验地址与端口；保存后设备按新地址重连，失败时仍可通过蓝牙再次修改。</p>
       </el-card>
 
-      <!-- 证书推送 -->
-      <el-card class="ble-card" shadow="never" data-test="ble-cert-card">
+      <!-- 证书推送仅旧证书固件：GET_INFO 上报字段 16/17；纯 PSK 固件省略这些字段且不处理 CERT_* -->
+      <el-card v-if="legacyCertInfo" class="ble-card" shadow="never" data-test="ble-cert-card">
         <template #header>
-          <div class="ble-card-header"><span>证书推送（CA / 设备证书 / 私钥）</span></div>
+          <div class="ble-card-header"><span>证书推送（CA / 设备证书 / 私钥，仅旧证书固件）</span></div>
         </template>
         <div class="ble-field">
           <label class="ble-label" for="ble-cert-ca">CA 证书（PEM）</label>
@@ -221,7 +222,7 @@
         <p v-if="certResult" class="ble-hint" data-test="ble-cert-result">
           推送成功：激活槽 {{ certSlotLabel(certResult.activeSlot) }}，epoch {{ certResult.epoch }}。
         </p>
-        <p class="ble-hint">证书包写入非激活槽 → 校验 → 试连 → 激活；失败自动回滚，不会影响当前 ACTIVE 槽。BLE 鉴权密钥由设备保留，不随包传输。</p>
+        <p class="ble-hint">证书包写入非激活槽 → 校验 → 试连 → 激活；失败自动回滚，不会影响当前 ACTIVE 槽。纯 PSK 固件隐藏此区域且不处理证书推送。</p>
       </el-card>
 
       <!-- 固件升级（BLE OTA） -->
@@ -249,7 +250,7 @@
           <el-button type="danger" :loading="busy === 'factory'" :disabled="!connected || otaActive" data-test="ble-factory-reset" @click="handleFactoryReset">恢复出厂</el-button>
         </div>
         <p class="ble-hint">
-          恢复出厂只清业务配置（WiFi、服务器地址等），默认保留证书槽与 BLE 鉴权密钥；清除身份材料请使用单独的运维工具。
+          恢复出厂只清业务配置（WiFi、服务器地址等），保留 BLE 鉴权密钥与固件内链路 PSK；旧证书固件的证书槽也不清除。
         </p>
       </el-card>
     </div>
@@ -329,6 +330,12 @@ const deviceChipText = computed(() => {
   if (profile?.chip) return chipPlatformText(profile.chip)
   if (info.value?.hwModel) return chipPlatformText(info.value.hwModel)
   return '—'
+})
+/** 仅旧证书固件在 GET_INFO 上报字段 16/17；纯 PSK 固件缺失，用于隐藏证书相关 UI。 */
+const legacyCertInfo = computed(() => {
+  const value = info.value
+  if (!value || value.certActiveSlot === undefined || value.certEpoch === undefined) return null
+  return { slot: value.certActiveSlot, epoch: value.certEpoch }
 })
 
 const wifiAps = ref<WifiAp[]>([])
@@ -620,6 +627,10 @@ function onCertFileChange(kind: 'ca' | 'cert' | 'key', event: Event): void {
 async function handleCertPush(): Promise<void> {
   if (!client.value?.isAuthenticated) return
   if (otaActive.value) return
+  if (!legacyCertInfo.value) {
+    feedback.warning('当前固件不支持证书推送（纯 PSK 固件不需要证书）')
+    return
+  }
   if (!certFiles.ca || !certFiles.cert || !certFiles.key) {
     feedback.warning('请选择 CA 证书、设备证书与设备私钥（PEM）')
     return
@@ -676,7 +687,7 @@ async function handleFactoryReset(): Promise<void> {
   if (!client.value?.isAuthenticated) return
   if (otaActive.value) return
   const confirmed = await feedback.confirmDanger(
-    '将清除设备的业务配置（WiFi、服务器地址等），默认保留证书槽与 BLE 鉴权密钥。此操作不可撤销。',
+    '将清除设备的业务配置（WiFi、服务器地址等），保留 BLE 鉴权密钥与固件内链路 PSK（旧证书固件的证书槽也不清除）。此操作不可撤销。',
     { title: '恢复出厂设置', confirmText: '恢复出厂' },
   )
   if (!confirmed) return

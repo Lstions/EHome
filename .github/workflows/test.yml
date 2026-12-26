@@ -57,6 +57,11 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: backend/go.sum
 
+      # internal/deviceauth/psktls uses cgo + OpenSSL 3.x (pkg-config) for the
+      # TLS 1.3 external PSK handshake; CI runners need the dev package.
+      - name: Install OpenSSL headers (cgo PSK tests)
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+
       - name: Go vet
         run: go vet ./...
 
@@ -147,6 +152,10 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: backend/go.sum
+
+      # 集成测试编译链同样包含 internal/deviceauth/psktls（cgo + OpenSSL）。
+      - name: Install OpenSSL headers (cgo PSK tests)
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
 
       - name: Run integration tests (PostgreSQL)
         env:

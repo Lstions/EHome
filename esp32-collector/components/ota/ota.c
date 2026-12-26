@@ -9,6 +9,7 @@
 #include "board_profile.h"
 #include "fw_identity.h"
 #include "ota_replay.h"
+#include "ota_url.h"
 #include "ota_cmd_mailbox.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -482,15 +483,13 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
     ESP_LOGI(TAG, "OTA partition check OK: running=0x%" PRIx32 " update=0x%" PRIx32,
              running_part->address, update_part_check->address);
 
-    bool is_https = (strncmp(url, "https://", 8) == 0);
-    bool is_http  = (strncmp(url, "http://", 7) == 0);
-
-    if (!is_http && !is_https) {
+    ota_url_scheme_t scheme = ota_url_scheme(url);
+    if (scheme == OTA_URL_SCHEME_INVALID) {
         ESP_LOGE(TAG, "Invalid URL scheme (must be http:// or https://)");
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (is_http && !is_https) {
+    if (scheme == OTA_URL_SCHEME_HTTP) {
 #if !CONFIG_COLLECTOR_OTA_ALLOW_HTTP
         ESP_LOGE(TAG, "HTTP not allowed (CONFIG_COLLECTOR_OTA_ALLOW_HTTP=n)");
         return ESP_ERR_NOT_SUPPORTED;

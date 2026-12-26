@@ -467,6 +467,120 @@ static void test_key_refetch_each_handshake(void)
     ble_auth_simple_destroy(NULL);
 }
 
+/* === 编译期 BLE 鉴权密钥 hex 解析 + provider 正向/缺失负向 === */
+
+static uint8_t s_compiled_key[BLE_AUTH_KEY_LEN];
+static bool    s_compiled_key_valid;
+
+static esp_err_t prov_compiled_key(void *ctx, uint8_t key_out[BLE_AUTH_KEY_LEN],
+                                   bool *has_key_out)
+{
+    (void)ctx;
+    if (!s_compiled_key_valid) {
+        *has_key_out = false;
+        return ESP_OK;  /* 缺密钥：has_key=false ⇒ ble_auth_simple fail-closed */
+    }
+    memcpy(key_out, s_compiled_key, BLE_AUTH_KEY_LEN);
+    *has_key_out = true;
+    return ESP_OK;
+}
+
+static ble_auth_t *make_compiled_auth(void)
+{
+    ble_auth_simple_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.node_id = kNodeId;
+    cfg.key_provider = prov_compiled_key;
+    cfg.hmac = prov_hmac;
+    cfg.random = prov_random;
+    return ble_auth_simple_create(&cfg);
+}
+
+static void test_compiled_key_parse_and_provider(void)
+{
+    uint8_t out[BLE_AUTH_KEY_LEN];
+    memset(out, 0xAA, sizeof out);
+    CHECK(ble_auth_key_parse_hex(
+              "000102030405060708090a0b0c0d0e0f", out) == ESP_OK,
+          "合法 32 位 hex（小写）应解析成功");
+    CHECK(memcmp(out, kKey, sizeof kKey) == 0, "解析结果与密钥字节不一致");
+
+    CHECK(ble_auth_key_parse_hex(
+              "000102030405060708090A0B0C0D0E0F", out) == ESP_OK,
+          "合法 32 位 hex（大写）应解析成功");
+    CHECK(memcmp(out, kKey, sizeof kKey) == 0, "大写解析结果不一致");
+
+    static const char *const bad[] = {
+        NULL,
+        "",
+        "00010203",
+        "000102030405060708090a0b0c0d0e0f00",
+        "000102030405060708090a0b0c0d0e0g",
+        "000102030405060708090a0b0c0d0e0 ",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memset(out, 0xAA, sizeof out);
+        CHECK(ble_auth_key_parse_hex(bad[i], out) == ESP_ERR_INVALID_ARG,
+              "非法密钥 hex #%u 应被拒绝", (unsigned)i);
+        CHECK(out[0] == 0xAA && out[BLE_AUTH_KEY_LEN - 1] == 0xAA,
+              "解析失败不得改写输出缓冲 #%u", (unsigned)i);
+    }
+    CHECK(ble_auth_key_parse_hex("000102030405060708090a0b0c0d0e0f", NULL)
+              == ESP_ERR_INVALID_ARG, "key_out=NULL 应拒绝");
+
+    /* 正向：provider 提供解析后的编译期密钥 ⇒ 已知向量握手成功 */
+    memset(out, 0, sizeof out);
+    CHECK(ble_auth_key_parse_hex(
+              "000102030405060708090a0b0c0d0e0f", out) == ESP_OK, "解析失败");
+    memcpy(s_compiled_key, out, sizeof s_compiled_key);
+    s_compiled_key_valid = true;
+    reset_providers();  /* 复位 nonce/随机源 */
+
+    ble_auth_t *auth = make_compiled_auth();
+    CHECK(auth != NULL, "编译期密钥 provider 应能构造鉴权实例");
+    if (auth != NULL) {
+        uint8_t server_nonce[BLE_AUTH_NONCE_LEN] = {0};
+        size_t server_nonce_len = sizeof server_nonce;
+        CHECK(ble_auth_begin(auth, kClientNonce, sizeof kClientNonce, server_nonce,
+                             &server_nonce_len) == ESP_OK,
+              "有编译期密钥时 begin 应成功");
+        uint8_t proof[BLE_AUTH_PROOF_LEN];
+        uint8_t expected_server[BLE_AUTH_PROOF_LEN];
+        uint8_t server_proof[BLE_AUTH_PROOF_LEN] = {0};
+        size_t server_proof_len = sizeof server_proof;
+        CHECK(tests_from_hex(kVecClientProof, proof, sizeof proof) == 0 &&
+              tests_from_hex(kVecServerProof, expected_server, sizeof expected_server) == 0,
+              "已知向量解析失败");
+        CHECK(ble_auth_verify_client(auth, proof, sizeof proof, server_proof,
+                                     &server_proof_len) == ESP_OK,
+              "有编译期密钥时应通过已知向量握手");
+        CHECK(server_proof_len == sizeof expected_server &&
+              memcmp(server_proof, expected_server, sizeof expected_server) == 0,
+              "server_proof 与已知向量不一致");
+        CHECK(ble_auth_is_authenticated(auth), "握手成功后应为已认证");
+        ble_auth_simple_destroy(auth);
+    }
+
+    /* 负向：编译期密钥为空/非法 ⇒ has_key=false ⇒ 握手 fail-closed（不崩溃） */
+    uint8_t dummy[BLE_AUTH_KEY_LEN];
+    memset(dummy, 0, sizeof dummy);
+    CHECK(ble_auth_key_parse_hex("", dummy) != ESP_OK, "空配置应解析失败");
+    s_compiled_key_valid = false;
+    memset(s_compiled_key, 0, sizeof s_compiled_key);
+    reset_providers();
+    auth = make_compiled_auth();
+    CHECK(auth != NULL, "无密钥时实例仍可构造（运行时拒绝握手）");
+    if (auth != NULL) {
+        uint8_t server_nonce[BLE_AUTH_NONCE_LEN] = {0};
+        size_t server_nonce_len = sizeof server_nonce;
+        CHECK(ble_auth_begin(auth, kClientNonce, sizeof kClientNonce, server_nonce,
+                             &server_nonce_len) == ESP_ERR_INVALID_STATE,
+              "无编译期密钥时必须拒绝 HELLO（fail-closed）");
+        CHECK(!ble_auth_is_authenticated(auth), "无密钥不得视为已认证");
+        ble_auth_simple_destroy(auth);
+    }
+}
+
 int main(void)
 {
     test_crypto_selftest();
@@ -478,6 +592,7 @@ int main(void)
     test_state_machine();
     test_no_key_fails_closed();
     test_key_refetch_each_handshake();
+    test_compiled_key_parse_and_provider();
 
     if (s_failures != 0) {
         printf("ble_auth_tests: %d FAILED\n", s_failures);

@@ -4,6 +4,8 @@
  * 依据：docs/计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md §6.2 / §6.3，
  * 以及主控 2026-12-17 的协议协调定稿（字段号、响应 opcode = 请求 opcode | 0x80、
  * 8 字节分片头小端、HMAC-SHA256 双向握手、证书字节流 little-endian 长度前缀）。
+ * 证书槽字段/证书命令仅旧证书固件兼容：纯 PSK 固件不返回 GET_INFO 字段 16/17，
+ * 且 CERT_* 返回 unsupported。
  *
  * 本文件只放**协议常量与纯数据类型**：不引用浏览器 API、不发请求。
  * 这样协议编解码可以在 Node（vitest）里被完整单测覆盖。
@@ -119,7 +121,7 @@ export const AUTH_PROOF_REQUEST_FIELDS = { clientProof: 2 } as const
 /** AUTH_PROOF 响应字段：3 = server_proof(bytes16)。 */
 export const AUTH_PROOF_RESPONSE_FIELDS = { serverProof: 3 } as const
 
-/** GET_INFO 响应字段（0x90）。 */
+/** GET_INFO 响应字段（0x90）。字段 16/17 仅旧证书固件上报；纯 PSK 固件省略。 */
 export const INFO_FIELDS = {
   nodeId: 10,
   hwModel: 11,
@@ -127,7 +129,9 @@ export const INFO_FIELDS = {
   uptimeSec: 13,
   wifiState: 14,
   linkState: 15,
+  /** 旧证书固件：证书槽状态；纯 PSK 固件缺失 */
   certActiveSlot: 16,
+  /** 旧证书固件：证书 epoch；纯 PSK 固件缺失 */
   certEpoch: 17,
   nvsFreeEntries: 18,
   /** 编译期硬件档位（旧固件缺失；方案 §3.6） */
@@ -275,7 +279,7 @@ export const LINK_CFG_SOURCE = {
   NVS: 1,
 } as const
 
-/** 证书槽状态（CERT_STATUS）。 */
+/** 证书槽状态（CERT_STATUS，仅旧证书固件）。 */
 export const CERT_SLOT_STATE = {
   EMPTY: 0,
   PROVISIONAL: 1,
@@ -283,7 +287,7 @@ export const CERT_SLOT_STATE = {
   STANDBY: 3,
 } as const
 
-/** 证书槽提示（CERT_BEGIN 字段 4，可选）。 */
+/** 证书槽提示（CERT_BEGIN 字段 4，可选；仅旧证书固件）。 */
 export const CERT_SLOT_HINT = {
   /** 缺省/自动：由设备自行选择非激活槽（固件默认值 0xFF） */
   AUTO: 0xff,
@@ -293,7 +297,7 @@ export const CERT_SLOT_HINT = {
   B: 1,
 } as const
 
-/** GET_INFO 的 cert_active_slot：设备无证书时返回 0xFF（ble_proto.h）。 */
+/** 旧证书固件 GET_INFO 的 cert_active_slot：无证书时 0xFF；纯 PSK 固件省略字段 16/17。 */
 export const CERT_SLOT_NONE = 0xff
 
 /** 单次 CERT_DATA 的建议负载上限（协调定稿：建议每片 ≤ 512 字节）。 */
@@ -349,8 +353,9 @@ export interface DeviceInfo {
   uptimeSec: number
   wifiState: number
   linkState: number
-  certActiveSlot: number
-  certEpoch: number
+  /** 字段 16/17：仅旧证书固件上报；纯 PSK 固件缺失时为 undefined（页面隐藏证书 UI） */
+  certActiveSlot?: number
+  certEpoch?: number
   nvsFreeEntries: number
   /** 字段 19：硬件档位；旧固件缺失时为 undefined（前端禁用 BLE 升级） */
   hwProfile?: string

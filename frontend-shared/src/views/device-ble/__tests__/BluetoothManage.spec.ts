@@ -215,6 +215,25 @@ describe('蓝牙本地管理页 — 环境与密钥', () => {
     expect(wrapper.find('[data-test="ble-status-card"]').text()).toContain('-55 dBm')
     expect(wrapper.find('[data-test="ble-link-source"]').text()).toContain('NVS 覆盖值')
     expect((wrapper.find('#ble-link-host').element as HTMLInputElement).value).toBe('ehome.example.com')
+    expect(wrapper.find('[data-test="ble-cert-card"]').exists()).toBe(true)
+  })
+
+  it('纯 PSK 固件未上报证书槽字段时隐藏证书槽与证书推送入口', async () => {
+    const client = createFakeClient()
+    client.getInfo = vi.fn(async () => ({
+      ...INFO,
+      certActiveSlot: undefined,
+      certEpoch: undefined,
+    }))
+    mockClientRef.current = client
+    const wrapper = mountPage()
+    await connectPage(wrapper)
+
+    const infoCard = wrapper.find('[data-test="ble-info-card"]').text()
+    expect(infoCard).toContain('c6-n8')
+    expect(infoCard).not.toContain('证书槽')
+    expect(wrapper.find('[data-test="ble-cert-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="ble-push-cert"]').exists()).toBe(false)
   })
 
   it('后端返回非法密钥 / 请求失败时都收敛为 api-error（不拿坏密钥握手）', async () => {
@@ -293,7 +312,7 @@ describe('蓝牙本地管理页 — 管理操作', () => {
     await wrapper.find('[data-test="ble-factory-reset"]').trigger('click')
     await flushPromises()
     expect(mockFeedback.confirmDanger).toHaveBeenCalledTimes(1)
-    expect(mockFeedback.confirmDanger.mock.calls[0][0]).toContain('保留证书槽与 BLE 鉴权密钥')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).toContain('保留 BLE 鉴权密钥')
     expect(client.factoryReset).toHaveBeenCalledTimes(1)
 
     mockFeedback.confirmDanger.mockResolvedValueOnce(false)

@@ -10,8 +10,8 @@
  * 2. **本型号放得下吗** —— 判据必须是 largest 类的 internal_contiguous_max，
  *    不是 free。OTA 那次"free=18464 但 largest=7680 ⇒ 8KB 静态栈失败"
  *    就是拿 free 判连续块的下场。
- * 3. **证书材料判定** —— 空、超上限、可用，三态必须分开：
- *    把"没铺开"和"配错了上限"混成一个错误，会让人往错方向修。
+ * 3. **PSK 配置判定** —— 64 位 hex 解析/identity 合法性（非法/空 = fail-closed，
+ *    不发起 TLS 连接）。
  *
  * 另外：文件里刻意**没有** #ifdef 掉整段实现，就是为了不出现
  * "门禁说可达、固件里却没有这段代码"的假绿。本测试用
@@ -192,45 +192,62 @@ static void test_coexist_is_guarded_not_just_single_block(void)
           "tls_in_bytes=0 时超单笔界仍应报 CONTIGUOUS");
 }
 
-/* ════════ 4. 证书三态必须分开 ════════ */
-static void test_cert_verdict_three_states(void)
+/* ════════ 4. 构建期 PSK / identity 判定（纯函数，fail-closed）════════ */
+static void test_psk_hex_and_identity(void)
 {
-    CHECK(devlink_cert_check(0, 4096) == DEVLINK_CERT_EMPTY,
-          "长度 0 应为 EMPTY（没铺开），实际 %s",
-          devlink_cert_name(devlink_cert_check(0, 4096)));
+    static const char *kKeyHex = "000102030405060708090a0b0c0d0e0f"
+                                 "101112131415161718191a1b1c1d1e1f";
+    uint8_t out[32];
+    memset(out, 0xAA, sizeof(out));
+    CHECK(devlink_psk_hex_decode(kKeyHex, out), "合法 64 位小写 hex 应解析成功");
+    for (size_t i = 0; i < 32; i++) {
+        CHECK(out[i] == (uint8_t)i, "byte %u = 0x%02X", (unsigned)i, out[i]);
+    }
 
-    CHECK(devlink_cert_check(4096, 4096) == DEVLINK_CERT_OK,
-          "恰好等于上限应判 OK（边界含端点）");
-    CHECK(devlink_cert_check(1, 4096) == DEVLINK_CERT_OK, "1 B 应判 OK");
+    /* 大写 hex 同样接受 */
+    const char *upper = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F";
+    memset(out, 0, sizeof(out));
+    CHECK(devlink_psk_hex_decode(upper, out), "合法大写 hex 应解析成功");
+    CHECK(out[15] == 0x0F && out[16] == 0x10 && out[31] == 0x1F, "大写解析值错误");
 
-    CHECK(devlink_cert_check(4097, 4096) == DEVLINK_CERT_TOO_BIG,
-          "超上限 1 B 应判 TOO_BIG（不放宽上限），实际 %s",
-          devlink_cert_name(devlink_cert_check(4097, 4096)));
+    const char *bad[] = {
+        NULL, "", "0001", "000102030405060708090a0b0c0d0e0f",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00",
+        "000102030405060708090a0b0c0d0e0g101112131415161718191a1b1c1d1e1f",
+        " 00102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memset(out, 0xAA, sizeof(out));
+        CHECK(!devlink_psk_hex_decode(bad[i], out), "非法 PSK hex #%u 应拒绝", (unsigned)i);
+        CHECK(out[0] == 0xAA && out[31] == 0xAA, "解析失败不得改写输出 #%u", (unsigned)i);
+    }
+    CHECK(!devlink_psk_hex_decode(kKeyHex, NULL), "out=NULL 应拒绝");
 
-    /* ⭐ 顺序性质：上限被配成 0 时，"空"仍须判 EMPTY 而不是 TOO_BIG。
-     * 两者修复方向完全不同：EMPTY=去铺证书，TOO_BIG=去改上限。
-     * 混成一个错误会让人往错方向修。 */
-    CHECK(devlink_cert_check(0, 0) == DEVLINK_CERT_EMPTY,
-          "cap=0 且长度 0 仍应是 EMPTY，实际 %s",
-          devlink_cert_name(devlink_cert_check(0, 0)));
-    CHECK(devlink_cert_check(1, 0) == DEVLINK_CERT_TOO_BIG,
-          "cap=0 且长度 1 应是 TOO_BIG");
+    CHECK(devlink_psk_identity_valid("DD84"), "node_id 可打印 ASCII 应合法");
+    CHECK(devlink_psk_identity_valid("node-2"), "带 '-' 的可打印 ASCII 应合法");
+    char max_id[65];
+    memset(max_id, 'a', 64);
+    max_id[64] = '\0';
+    CHECK(devlink_psk_identity_valid(max_id), "64 字符 identity 应合法");
+    char too_long[66];
+    memset(too_long, 'a', 65);
+    too_long[65] = '\0';
+    CHECK(!devlink_psk_identity_valid(too_long), "65 字符 identity 应拒绝");
+    CHECK(!devlink_psk_identity_valid(NULL), "NULL identity 应拒绝");
+    CHECK(!devlink_psk_identity_valid(""), "空 identity 应拒绝（fail-closed）");
+    CHECK(!devlink_psk_identity_valid("node id"), "含空白 identity 应拒绝");
+    CHECK(!devlink_psk_identity_valid("node\t"), "含控制字符 identity 应拒绝");
 }
 
 /* ════════ 5. 判定名字（日志/诊断会打印，不能是空串）════════ */
 static void test_names_are_nonempty(void)
 {
-    const devlink_cert_t cv[3] = { DEVLINK_CERT_OK, DEVLINK_CERT_EMPTY, DEVLINK_CERT_TOO_BIG };
-    for (int i = 0; i < 3; i++) {
-        CHECK(devlink_cert_name(cv[i])[0] != '\0', "证书判定名不应为空");
-    }
     const devlink_place_t pv[3] = { DEVLINK_PLACE_OK, DEVLINK_PLACE_NO_VARIANT,
                                     DEVLINK_PLACE_EXCEEDS_CONTIGUOUS };
     for (int i = 0; i < 3; i++) {
         CHECK(devlink_place_name(pv[i])[0] != '\0', "放置判定名不应为空");
     }
     /* 未知值不得崩、也不得返回 NULL */
-    CHECK(devlink_cert_name((devlink_cert_t)99) != NULL, "未知枚举应返回非 NULL");
     CHECK(devlink_place_name((devlink_place_t)99) != NULL, "未知枚举应返回非 NULL");
 }
 
@@ -444,77 +461,6 @@ static void test_frame_round_trips_through_the_wire_decoder(void)
 }
 
 
-/* ════════ 12. PEM 终止符（2026-10-07，真机抓到）════════
- *
- * ## 为什么这条必须有
- * 真机首次联调（S3 30EDA0A9A808）时链路起不来：
- *     E esp-tls-mbedtls: mbedtls_x509_crt_parse of CA cert returned -0x2180
- * -0x2180 = MBEDTLS_ERR_X509_INVALID_FORMAT。
- * 根因不是证书内容（宿主机 openssl verify 通过），而是 **NVS 里的 blob 没有 NUL**：
- * esp-tls 要求 PEM 缓冲以 NUL 终止、且 *_bytes **含**该终止符
- * （esp_tls.h:111-112, 137-140），而 NVS 存的是文件原样字节（末尾 0x0A）。
- *
- * ## 为什么宿主测试原本抓不到
- * 出错的那条路（devlink_load_certs）只能编进 IDF（要 NVS），宿主编不到；
- * 而全仓唯一构造 tls_esp_certs_t 的地方就是它 ⇒ 这段缝**从未被测过**。
- * ⇒ 修法之一就是把契约抽成**纯函数**，让它能被宿主钉住（本用例）。
- *
- * 与 §134（生产上行未成帧）同一族：宿主测试与真实调用之间有一条无人看守的缝。
- */
-static void test_pem_terminator_contract(void)
-{
-    /* 真实形态：NVS 里的 PEM 以 0x0A 结尾，没有 NUL */
-    uint8_t pem[] = { '-', '-', '-', '-', '-', 0x0A };
-    const size_t raw = sizeof(pem);
-
-    /* ① 所需缓冲 = 原始 + 1（不 +1 就是真机上那个 bug） */
-    CHECK(devlink_pem_buf_bytes(raw) == raw + 1,
-          "PEM 缓冲应为 raw+1 字节（含终止符），实际 %zu", devlink_pem_buf_bytes(raw));
-    CHECK(devlink_pem_buf_bytes(0) == 1, "空材料也要 1 字节放终止符，实际 %zu",
-          devlink_pem_buf_bytes(0));
-
-    /* ② 终止符必须真的写在第 raw 字节上 */
-    uint8_t buf[8];
-    memset(buf, 0xAA, sizeof(buf));
-    /* ⚠ 这个函数只**写终止符**，不复制数据（那是调用方的事：NVS 已经把它读进
-     *   同一块缓冲）。所以我第一版"直接把 buf 拿去和 pem 比"是**测试写错了** ——
-     *   它报"原始字节被改写"，而其实是我从没把 pem 放进去。
-     *   教训：断言失败时先怀疑测试自己的前提，再怀疑实现。 */
-    memcpy(buf, pem, raw);
-    size_t out = 0;
-    CHECK(devlink_pem_terminate(buf, sizeof(buf), raw, &out) == true, "正常路径应成功");
-    CHECK(buf[raw] == 0, "第 raw 字节必须是 NUL，实际 0x%02X", buf[raw]);
-    CHECK(out == raw + 1,
-          "返回长度必须**含**终止符（esp-tls 的 cacert_bytes 契约），实际 %zu", out);
-    CHECK(memcmp(buf, pem, raw) == 0, "原始字节不得被改写");
-
-    /* ③ ⭐ 长度含终止符这一条单独钉住 —— 真机上失败的正是它。
-     * 若有人把 out 改回 raw（"看起来更自然"），这条会红。 */
-    CHECK(out != raw, "长度**不能**等于原始长度：esp-tls 要求含终止符；"
-          "真机上正是这里传错导致 MBEDTLS_ERR_X509_INVALID_FORMAT");
-
-    /* ④ 容量不足 ⇒ 拒绝，且**一个字节都不写**（不半途而废） */
-    uint8_t small[4];
-    memset(small, 0x55, sizeof(small));
-    size_t out2 = 12345;
-    CHECK(devlink_pem_terminate(small, sizeof(small), raw, &out2) == false,
-          "容量不足应返回 false");
-    CHECK(small[0] == 0x55 && small[3] == 0x55, "失败时不得写入任何字节");
-    CHECK(out2 == 12345, "失败时不得改写 out_len");
-
-    /* ⑤ 边界：刚好够 */
-    uint8_t exact[7];      /* raw(6) + 1 —— 我第一版写 exact[6]，那是**差一个**，
-                           * 函数拒绝得对，是我的断言错了 */
-    CHECK(sizeof(exact) == raw + 1, "本边界用例的前提：cap 恰好 == raw+1");
-    CHECK(devlink_pem_terminate(exact, sizeof(exact), raw, &out2) == true,
-          "cap 恰好等于 raw+1 时必须成功");
-    CHECK(out2 == raw + 1 && exact[raw] == 0, "边界情形结果应正确");
-
-    /* ⑥ NULL 参数 */
-    CHECK(devlink_pem_terminate(NULL, 8, raw, &out2) == false, "buf=NULL 应拒绝");
-    CHECK(devlink_pem_terminate(buf, sizeof(buf), raw, NULL) == false, "out_len=NULL 应拒绝");
-}
-
 /* ⭐ task-34：链路缓冲的池选择（P8 归一化）。
  *
  * 为什么必须钉住：3.0 链路在内部 RAM 上新增 2 KB 读缓冲 + 4 KB 定界器缓冲，
@@ -537,52 +483,13 @@ static void test_buf_place_is_only_about_psram(void)
 }
 
 
-/* 内嵌证书长度的判定（2026-10-18）。
- *
- * 防的缺陷：第一版把内嵌证书长度算成 (end - start) + 1，理由是"esp-tls 要求
- * 含 NUL 终止符"。但 .S 里当时没有 NUL 字节，于是 +1 读到 .rodata 里紧邻下一个
- * 对象的首字节。后果不是崩溃 —— 是 mbedtls 解析一个末尾多一个垃圾字节的 PEM，
- * 行为不可预期，最坏情况是设备永久失联（连不上、MQTT 已删、无法远程恢复）。
- *
- * 正确约定：.S 自己带 NUL，长度就是 (end - start)，判据由数据保证而不是靠
- * 调用方"记得加 1"。
- *
- * 反向验证：把 devlink_embedded_pem_check 改成无条件 return DEVLINK_CERT_OK，
- * 本用例第 2 条立即变红。 */
-static void test_embedded_pem_needs_trailing_nul(void)
-{
-    /* 1) 正常：数据 + NUL */
-    static const uint8_t good[] = { (uint8_t)'A', (uint8_t)'B', 0 };
-    CHECK(devlink_embedded_pem_check(good, sizeof(good)) == DEVLINK_CERT_OK,
-          "内嵌 PEM：末字节为 NUL 应判定可用");
-
-    /* 2) 关键回归：没有 NUL 必须拒绝。
-     * 若这里放行，(end-start)+1 那类写法就会把越界字节当终止符发出去。 */
-    static const uint8_t no_nul[] = { (uint8_t)'A', (uint8_t)'B', (uint8_t)'C' };
-    CHECK(devlink_embedded_pem_check(no_nul, sizeof(no_nul)) != DEVLINK_CERT_OK,
-          "内嵌 PEM：**缺 NUL 终止符必须拒绝**（否则读越界字节当终止符）");
-
-    /* 3) 空 / 只有一个字节：都不可能是合法 PEM（至少要 1 数据 + 1 NUL） */
-    CHECK(devlink_embedded_pem_check(NULL, 10) != DEVLINK_CERT_OK,
-          "内嵌 PEM：NULL 应拒绝");
-    CHECK(devlink_embedded_pem_check(good, 0) != DEVLINK_CERT_OK,
-          "内嵌 PEM：长度 0 应拒绝");
-    CHECK(devlink_embedded_pem_check(good, 1) != DEVLINK_CERT_OK,
-          "内嵌 PEM：长度 1 应拒绝（至少要有数据字节 + NUL）");
-
-    /* 4) 边界：正好 2 字节（1 数据 + 1 NUL）应放行 —— 最短合法形态 */
-    static const uint8_t minimal[] = { (uint8_t)'A', 0 };
-    CHECK(devlink_embedded_pem_check(minimal, sizeof(minimal)) == DEVLINK_CERT_OK,
-          "内嵌 PEM：最短合法形态（1 数据 + NUL）应放行");
-}
-
 int main(void)
 {
     test_delim_bytes_matches_wire_constants();
     test_placement_across_all_three_variants();
     test_no_variant_is_refused_not_guessed();
     test_coexist_is_guarded_not_just_single_block();
-    test_cert_verdict_three_states();
+    test_psk_hex_and_identity();
     test_names_are_nonempty();
     test_net_edge_only_on_change();
     test_now_epoch_never_fabricates_and_never_clamps();
@@ -592,9 +499,7 @@ int main(void)
     test_frame_rejects_bad_input_instead_of_emitting_garbage();
     test_frame_max_payload_boundary_is_accepted();
     test_frame_round_trips_through_the_wire_decoder();
-    test_pem_terminator_contract();
     test_buf_place_is_only_about_psram();   /* task-34 */
-    test_embedded_pem_needs_trailing_nul();  /* 2026-10-18: NUL 终止符 */
 
     if (s_failures) { printf("device_link_wiring_tests: %d FAILURE(S)\n", s_failures); return 1; }
     printf("device_link_wiring_tests: all checks passed\n");

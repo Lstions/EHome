@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/pkg/protoframe"
 )
 
@@ -35,8 +36,8 @@ import (
 type SendResult int
 
 const (
-	SendOK         SendResult = iota
-	SendNotReady              // not connected / not handshaken
+	SendOK       SendResult = iota
+	SendNotReady            // not connected / not handshaken
 	// ⚠ SendBackpressure is currently a STUB: nothing in this file returns it.
 	//
 	// It exists because design §2.5.3 specifies it, and because the send window
@@ -100,6 +101,7 @@ type Session struct {
 	id     string
 	conn   net.Conn
 	remote string
+	auth   deviceauth.AuthResult
 
 	// writeMu serialises whole frames. WITHOUT this, two goroutines sending to
 	// the same device interleave their bytes and corrupt the stream -- and TCP
@@ -123,15 +125,27 @@ type Session struct {
 
 // NewSession wraps a connection for one node.
 func NewSession(id string, conn net.Conn, writeTimeout time.Duration) *Session {
+	return newSession(id, conn, writeTimeout, deviceauth.AuthResult{})
+}
+
+// newSession is the transport-internal constructor that also records how the
+// peer was authenticated (psk/mtls verified identity, or tls self-reported).
+func newSession(id string, conn net.Conn, writeTimeout time.Duration, auth deviceauth.AuthResult) *Session {
 	return &Session{
 		id:           id,
 		conn:         conn,
 		remote:       conn.RemoteAddr().String(),
 		writeTimeout: writeTimeout,
+		auth:         auth,
 	}
 }
 
 func (s *Session) ID() string { return s.id }
+
+// Auth returns the authentication result of the connection that owns this
+// session. In auth_mode=tls Authenticated is false and Peer is empty even
+// though ID() is the self-reported node_id.
+func (s *Session) Auth() deviceauth.AuthResult { return s.auth }
 
 // Remote is the peer address, for logs.
 func (s *Session) Remote() string { return s.remote }

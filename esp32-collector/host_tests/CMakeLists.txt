@@ -1243,17 +1243,6 @@ add_test(NAME mem_budget_thresholds
 #   枚举桩，不是本仓副本；config_apply_transaction_tests.c 的是宿主自用枚举）。
 #   ⇒ 无靶即删，而不是换个靶凑数（那会让门禁"看起来还在守"却守错东西）。
 
-# 证书 NVS 契约（命名空间 + 三个键名）两端必须一致。
-#
-# 它是**跨语言**契约：固件（C）读 eh_tls:{ca,cert,key}，工具（Python）写同样的名字，
-# 而此前**没有任何东西把它们钉在一起** —— 正是 P4 要防的形态。
-# 失效后果是静默的：两端漂移时工具照样生成镜像、**读回校验也照样全绿**，
-# 因为 verify() 比的是"镜像与它自己"，从没比过"镜像与固件读的名字"。
-# 真机上表现为 NVS_NOT_FOUND / 证书缺失 ⇒ 链路 FATAL，
-# 而"我刚生成的镜像校验全过"会把人引向错误方向。
-add_test(NAME cert_nvs_contract
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cert_nvs_contract.py)
-
 # 门禁分类器自检：证明每条门禁**真的会咬**（喂坏输入 ⇒ 必须非零）。
 #
 # 为什么它配得上一条 ctest（而不是"偶尔手动跑跑"）：
@@ -1434,6 +1423,15 @@ add_executable(tls_guard_tests
 target_include_directories(tls_guard_tests PRIVATE ../components/tls_guard/include)
 target_compile_options(tls_guard_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME tls_guard_tests COMMAND tls_guard_tests)
+
+# tls_esp 的纯配置判定（TLS 1.3 external PSK 长度/identity；不编 IDF 适配）
+add_executable(tls_esp_config_tests
+    tls_esp_config_tests.c
+    ../components/tls_esp/tls_esp_config.c
+)
+target_include_directories(tls_esp_config_tests PRIVATE ../components/tls_esp/include)
+target_compile_options(tls_esp_config_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME tls_esp_config_tests COMMAND tls_esp_config_tests)
 
 add_test(NAME check_tls_constants
     COMMAND ${CMAKE_COMMAND} -E env
@@ -1745,6 +1743,7 @@ add_executable(ble_auth_tests
     ble_auth_tests.c
     ../components/ble_auth/ble_auth.c
     ../components/ble_auth/ble_auth_simple.c
+    ../components/ble_auth/ble_auth_key.c
 )
 target_include_directories(ble_auth_tests PRIVATE
     stubs
@@ -1752,25 +1751,6 @@ target_include_directories(ble_auth_tests PRIVATE
 )
 target_compile_options(ble_auth_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ble_auth_tests COMMAND ble_auth_tests)
-
-# ---- certs 分区双槽存储（方案 v0.2 §5.2/§5.3，task-2）----
-# 被测：cert_store_codec.c（CRC/SHA/槽头/证书包/选槽）+ cert_store.c
-# （stage->verify->activate->rollback、非激活槽写入失败/半写/损坏不破坏
-# ACTIVE、旧 NVS 回退、BLE 上传保留 ble_auth_key）。
-# 真实后端 cert_store_idf.c 依赖 esp_partition，不进宿主；测试用 RAM 假后端
-# 并自己提供 cert_store_default_io()。
-add_executable(cert_store_tests
-    cert_store_tests.c
-    ../components/cert_store/cert_store.c
-    ../components/cert_store/cert_store_codec.c
-)
-target_include_directories(cert_store_tests PRIVATE
-    stubs
-    ../components/cert_store/include
-    ../components/cert_store
-)
-target_compile_options(cert_store_tests PRIVATE -Wall -Wextra -Werror)
-add_test(NAME cert_store_tests COMMAND cert_store_tests)
 
 # ---- 服务器连接信息运行期配置（方案 v0.2 §4.4，task-2）----
 # 被测：link_cfg_codec.c（IPv4/域名/port 校验、单 blob 编解码/CRC）+
@@ -1786,27 +1766,6 @@ target_include_directories(link_cfg_tests PRIVATE
 )
 target_compile_options(link_cfg_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME link_cfg_tests COMMAND link_cfg_tests)
-
-# ---- CERT_PUSH (0x24) / CERT_PUSH_ACK (0x25) 处理（方案 v0.2 §5.4，task-2）----
-# 被测：handler_cert.c（解析、sha256/epoch 校验、写非激活槽、校验、试连、
-# 激活、ACK 编码/发送顺序）。试连/ACK/重连由 main 注入，这里用 mock 观察
-# “只有试连成功才激活”与失败面不动 ACTIVE 槽。
-add_executable(handler_cert_tests
-    handler_cert_tests.c
-    ../components/msg_handler/handler_cert.c
-    ../components/cert_store/cert_store.c
-    ../components/cert_store/cert_store_codec.c
-    ../components/frame/frame_codec.c
-)
-target_include_directories(handler_cert_tests PRIVATE
-    stubs
-    ../components/frame
-    ../components/msg_handler
-    ../components/cert_store/include
-    ../components/cert_store
-)
-target_compile_options(handler_cert_tests PRIVATE -Wall -Wextra -Werror)
-add_test(NAME handler_cert_tests COMMAND handler_cert_tests)
 
 # ---- BLE 本地管理命令协议（方案 v0.2 §6.3 / §9.3）----
 # 被测：ble_proto.c（分片重组 + 鉴权门控 + 命令分发），真实 ble_auth.c /
@@ -1840,6 +1799,16 @@ target_compile_definitions(ota_cmd_mailbox_tests PRIVATE _POSIX_C_SOURCE=200809L
 target_compile_options(ota_cmd_mailbox_tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(ota_cmd_mailbox_tests PRIVATE pthread)
 add_test(NAME ota_cmd_mailbox_tests COMMAND ota_cmd_mailbox_tests)
+
+# ---- OTA URL scheme 判定（HTTP + HTTPS，纯逻辑）----
+add_executable(ota_url_scheme_tests
+    ota_url_scheme_tests.c
+)
+target_include_directories(ota_url_scheme_tests PRIVATE
+    ../components/ota
+)
+target_compile_options(ota_url_scheme_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ota_url_scheme_tests COMMAND ota_url_scheme_tests)
 
 # ---- BLE OTA（蓝牙本地固件升级 方案 2026-12-17）----
 # ota_local：本地镜像写入状态机/大小/SHA/中止/互斥（RAM 假 esp_ota 后端）。

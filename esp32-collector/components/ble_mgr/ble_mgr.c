@@ -22,7 +22,7 @@
  *  - 每个 ATT Notify 有效载荷 ≤ MTU-3，由 ble_proto_frag_iter_* 统一切片
  *    （20 B MTU 也能工作：8 B 分片头 + 12 B 数据）；
  *  - 所有业务/密钥/链路/证书/重启/恢复出厂动作都经 ble_proto_ops_t 注入，
- *    本文件不 include cert_store/link_cfg/wifi_mgr/device_link/factory_reset；
+ *    本文件不 include link_cfg/wifi_mgr/device_link/factory_reset；
  *  - 不做 SMP 配对/绑定：鉴权在 ble_proto + ble_auth 层完成（方案 §10.2）。
  */
 

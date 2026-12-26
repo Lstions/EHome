@@ -24,14 +24,13 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/internal/downlink"
 	"ehome/backend/internal/nodemgr"
 	"ehome/backend/internal/transport"
@@ -64,18 +63,14 @@ func TestRealDeviceLink(t *testing.T) {
 		fmt.Sscanf(v, "%d", &waitSec)
 	}
 
-	srvCert, err := tls.LoadX509KeyPair(
-		filepath.Join(pkiDir, "server.crt"), filepath.Join(pkiDir, "server.key"))
+	auth, err := deviceauth.NewTLSAuthenticator(deviceauth.TLSAuthConfig{
+		Mode:          deviceauth.ModeMTLS,
+		CertFile:      filepath.Join(pkiDir, "server.crt"),
+		KeyFile:       filepath.Join(pkiDir, "server.key"),
+		ClientCAFiles: []string{filepath.Join(pkiDir, "ca.crt")},
+	})
 	if err != nil {
-		t.Fatalf("读服务器证书失败: %v", err)
-	}
-	caPEM, err := os.ReadFile(filepath.Join(pkiDir, "ca.crt"))
-	if err != nil {
-		t.Fatalf("读 CA 失败: %v", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		t.Fatal("CA 不是合法 PEM")
+		t.Fatalf("加载 mTLS 认证材料失败: %v", err)
 	}
 
 	// ── 真实装配（与 startE2EServerEx 同源）──────────────────────────────
@@ -88,8 +83,7 @@ func TestRealDeviceLink(t *testing.T) {
 
 	cfg := transport.Config{
 		Addr:             addr,
-		Cert:             srvCert,
-		ClientCAs:        pool,
+		Authenticator:    auth,
 		HandshakeTimeout: 10 * time.Second,
 		OnFrame:          mgr.FrameHandler(),
 		Registry:         reg, // ⚠ 必须与 bridge 同一个对象，否则下行找不到会话

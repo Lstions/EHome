@@ -36,7 +36,7 @@
 ## 2. 固件版本与 tag
 
 - 版本解析顺序（单一真源）：`FW_VERSION` 环境变量 → 当前提交上精确的 `fw-v*` tag → 仓库根 `VERSION` 文件 → 都没有则失败。`make fw-version` 打印解析结果与来源。
-- 版本必须是严格 `X.Y.Z`：各段为无前导零的非负整数（`0` 允许，`01` 不接受），不接受 `-dirty`/`+sha`/预发布后缀；带后缀会被版本比较当成同一版本，导致 OTA 闸门误判。当前根 `VERSION` 为 `2.10.0`（已发布基线）；下一次固件发布需提升 `VERSION` 并打新的 `fw-vX.Y.Z` tag。
+- 版本必须是严格 `X.Y.Z`：各段为无前导零的非负整数（`0` 允许，`01` 不接受），不接受 `-dirty`/`+sha`/预发布后缀；带后缀会被版本比较当成同一版本，导致 OTA 闸门误判。当前根 `VERSION` 为 `2.11.0`（已发布基线）；下一次固件发布需提升 `VERSION` 并打新的 `fw-vX.Y.Z` tag。
 - 正式发布：把根 `VERSION` 更新为目标 `X.Y.Z` 并提交，然后推送 tag `fw-vX.Y.Z`。工作流校验 tag 版本必须等于根 `VERSION`，不一致则失败；校验通过后以该版本作为 `FW_VERSION` 构建六档位。tag 一经发布不可移动、不可复用；需要重新发布时提升版本。
 - 本地临时测试构建可以用 `FW_VERSION=x.y.z`，但不属于正式发布；同一版本只有一个来源。
 - 固件版本与平台版本是两条独立发布线：平台用 `deploy/release.json` 与 `vX.Y.Z` tag，固件用根 `VERSION` 与 `fw-vX.Y.Z` tag，两者不要求同号，tag 前缀互不混用。详见[发布目录规则](../发布/README.md)。
@@ -155,7 +155,7 @@ python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root e
 - `--build-root` 的默认值是 `esp32-collector/build`（也可用 `BUILD_ROOT` 环境变量），工具在其下找 `<profile>/`。用下载的 artifact 时改为 `<解压目录>/factory/<version>`。
 - 其他参数：`--port` 指定串口（省略时自动探测）；`--baud` 烧录波特率；`--monitor N` 烧录后抓 N 秒启动日志并判定 `BOOT_OK`/`BOOT_FAIL`（可加 `--no-reset`）；`--erase` 烧录前执行整片擦除。
 - **烧录前校验（`--dry-run` 也执行）**：镜像文件齐全且非空；`flash_args` 声明的 flash 容量与档位一致；最终 `ehome_collector.bin` 的身份块 `EHOMEID1` 与档位、`sdkconfig`、镜像头版本一致（复用打包器 `gate_bin`）。真实烧录前还会用 esptool 读取实际的芯片型号与 Flash 容量，必须与档位匹配，否则拒绝烧录。
-- **NVS 保留**：默认不做整片擦除，只按镜像清单写入，NVS 中的 Wi-Fi 凭据/配置/链路设置与独立证书分区保留；只有显式 `--erase` 才会整片擦除，之后需要重新配网/下发证书。
+- **NVS 保留**：默认不做整片擦除，只按镜像清单写入；NVS 中的 Wi-Fi 凭据/配置/链路设置保留，`certs` 分区不再使用但默认不读写、不擦除；只有显式 `--erase` 才会整片擦除，之后需要重新配网（链路 PSK 与 BLE 鉴权密钥为构建期注入，无需下发证书）。
 - 退出码：`0` 成功；`1` 运行期错误（esptool 失败、串口打开失败等）；`2` 参数或校验错误（档位非法、缺镜像、芯片/容量不匹配、身份块不符、档位目录读取失败等）；`3` `--monitor` 判定 `BOOT_FAIL`。
 - 工具不依赖 `PATH` 中的 esptool，改用选定 Python 的 `-m esptool`；无法找到带 esptool 的解释器时会给出明确错误，按 §1.2 设置 `IDF_PYTHON_ENV_PATH`。
 
@@ -164,7 +164,7 @@ python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root e
 ### 7.1 配网与恢复出厂
 
 - 首次上电没有 Wi-Fi 凭据：设备自启 SoftAP 与 HTTP 配网页，提交后凭据写入 NVS；之后自动重连。
-- 支持 BLE 的档位（默认 `c6-*`/`s3p-*`）提供 BLE 本地管理：可配置 Wi-Fi、读写服务器 host/port（写入 NVS，缺省回退编译期默认）、上传证书、重启与恢复出厂。
+- 支持 BLE 的档位（默认 `c6-*`/`s3p-*`）提供 BLE 本地管理：可配置 Wi-Fi、读写服务器 host/port（写入 NVS，缺省回退编译期默认）、重启与恢复出厂；纯 PSK 固件不再提供证书上传/推送 UI 与命令。
 - 恢复出厂：**BOOT 键长按 5 秒**（S3 GPIO0 / C6 GPIO9）清除 NVS 并重启（含 Wi-Fi 凭据与同步元数据）。
 - 现场改过服务器 host/port 的 BLE 配置会持久化；重新烧录默认不会清除 NVS，只有 `--erase` 或恢复出厂会清掉。
 

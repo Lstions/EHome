@@ -9,14 +9,14 @@ interface ApiResponse<T> {
 // nodeBleAuthKey.ts -- BLE 本地管理的鉴权密钥获取。
 //
 // 为什么单独一个文件而不是塞进 api/node.ts：node.ts 是节点 CRUD/遥测的大杂烩，
-// 而 BLE 鉴权密钥是**证书清单域**（方案 v0.2 §5.4：设备证书清单同时保存该设备的
-// BLE 鉴权密钥，供已登录且有权访问该设备的 App/网页获取）。它的权限语义、缓存策略
-// 与脱敏要求都与节点列表不同 —— 合并会让 `nodeApi` 的每个使用者都多一份密钥风险。
+// 而 BLE 鉴权密钥归 certmgr 管理（`device_ble_auth_keys`；旧证书方案存放在证书清单域），
+// 供已登录且有权访问该设备的 App/网页获取。它的权限语义、缓存策略与脱敏要求都与
+// 节点列表不同 —— 合并会让 `nodeApi` 的每个使用者都多一份密钥风险。
 
 /** GET /api/v1/nodes/:nodeId/ble-auth-key 的响应 data。 */
 export interface NodeBleAuthKey {
   node_id: string
-  /** 32 位十六进制（16 字节）BLE 握手密钥；设备固件内不编译，随证书包下发。 */
+  /** 32 位十六进制（16 字节）BLE 握手密钥；现由固件构建期注入（与后端该值一致），不再随证书包下发。 */
   ble_auth_key: string
 }
 

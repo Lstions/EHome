@@ -2,6 +2,8 @@ package config
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -262,7 +264,12 @@ func TestParserShards_ClampUpperBound(t *testing.T) {
 // 新部署「节点永远离线且无报错」。现在三件套齐全就监听，少一件就不监听
 // （半配置的 mTLS 由 Validate 拒绝）。
 func TestLoadDeviceListenerFromCerts(t *testing.T) {
-	os.Setenv("CONFIG_PATH", "/nonexistent/sim-no-config.yaml")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("device:\n  auth_mode: mtls\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("CONFIG_PATH", cfgPath)
 	os.Setenv("EHOME_DEVICE_ADDR", "127.0.0.1:18443")
 	os.Setenv("EHOME_DEVICE_CERT_FILE", "/tmp/x/server.crt")
 	os.Setenv("EHOME_DEVICE_KEY_FILE", "/tmp/x/server.key")
@@ -276,7 +283,7 @@ func TestLoadDeviceListenerFromCerts(t *testing.T) {
 
 	cfg := Load()
 	if !cfg.Device.Enabled {
-		t.Errorf("证书三件套齐全时必须监听（不再有 EHOME_DEVICE_ENABLED）")
+		t.Errorf("有 device 配置且 addr 非空时必须监听（不再有 EHOME_DEVICE_ENABLED）")
 	}
 	if cfg.Device.Addr != "127.0.0.1:18443" {
 		t.Errorf("Addr = %q, want 127.0.0.1:18443", cfg.Device.Addr)
@@ -290,10 +297,26 @@ func TestLoadDeviceListenerFromCerts(t *testing.T) {
 	if cfg.Device.ClientCAFile != "/tmp/x/ca.crt" {
 		t.Errorf("ClientCAFile = %q", cfg.Device.ClientCAFile)
 	}
-	// 少一件证书 ⇒ 不监听。半配置的 mTLS（有 cert/key 但没 CA）比不监听更危险。
+	if err := cfg.Device.Validate(); err != nil {
+		t.Fatalf("完整 mtls 配置被 Validate 拒绝: %v", err)
+	}
+	// 缺少 client CA 时 Enabled 仍为 true（由 Validate 拒绝半配置，而不是静默不监听）；
+	// 半配置的 mTLS（有 cert/key 但没 CA）比不监听更危险，必须可见地报错。
 	os.Unsetenv("EHOME_DEVICE_CLIENT_CA_FILE")
-	if Load().Device.Enabled {
-		t.Errorf("缺少 client CA 时设备监听不应开启")
+	half := Load()
+	if !half.Device.Enabled {
+		t.Errorf("Enabled 应仅由『有配置且 addr 非空』推导；半配置应由 Validate 拒绝")
+	}
+	if err := half.Device.Validate(); err == nil {
+		t.Error("缺少 client CA 的半配置 mtls 被 Validate 接受")
+	}
+	// 旧环境变量证书 material 没有显式 auth_mode ⇒ 默认 psk，缺 psk_file 必须拒绝，
+	// 不得静默按未认证 tls 或旧 mTLS 启动。
+	os.Setenv("EHOME_DEVICE_CLIENT_CA_FILE", "/tmp/x/ca.crt")
+	os.Setenv("CONFIG_PATH", "/nonexistent/sim-no-config.yaml")
+	legacy := Load()
+	if err := legacy.Device.Validate(); err == nil || !strings.Contains(err.Error(), "psk_file") {
+		t.Errorf("旧证书 env 配置无 auth_mode 应因默认 psk 缺 psk_file 被拒绝，got %v", err)
 	}
 }
 

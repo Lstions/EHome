@@ -3,7 +3,7 @@
  * @brief 蓝牙本地管理命令协议（方案 v0.2 §6.3 + 协调定稿契约）
  *
  * 本层是**纯逻辑**：不 include 任何 IDF 头（只用 esp_err_t），不碰 NimBLE、
- * 不碰 wifi_mgr / cert_store / link_cfg —— 那些通过 `ble_proto_ops_t` 注入。
+ * 不碰 wifi_mgr / link_cfg —— 那些通过 `ble_proto_ops_t` 注入。
  * 于是：
  *   - 命令编解码、分片重组、鉴权门控、参数校验全部可宿主编译并测试；
  *   - 集成方（ble_mgr / main 接线）只负责把 ops 绑到真实组件；
@@ -35,18 +35,13 @@
  * | 0x01 AUTH_HELLO | 2:client_nonce(16B) | 3:device_nonce(16B) |
  * | 0x02 AUTH_PROOF | 2:client_proof(16B) | 3:server_proof(16B) |
  * | 0x10 GET_INFO    | — | 10 node_id,11 hw_model,12 fw_version,13 uptime_sec,
- * |                 |   | 14 wifi_state,15 link_state,16 cert_active_slot,
- * |                 |   | 17 cert_epoch,18 nvs_free_entries,
+ * |                 |   | 14 wifi_state,15 link_state,18 nvs_free_entries,
  * |                 |   | 19 hw_profile,20 fw_elf_sha256（64 位小写 hex；旧固件缺失）|
  * | 0x11 GET_STATUS | — | 10 free_heap,11 min_heap,12 last_error,13 wifi_rssi,14 link_connected |
  * | 0x12 WIFI_SCAN  | — | 10 count, 11×{1:ssid,2:rssi,3:authmode} |
  * | 0x13 WIFI_SET   | 2:ssid, 3:password | — |
  * | 0x14 GET_LINK_CFG | — | 10 host,11 port,12 source(0=编译默认,1=NVS) |
  * | 0x15 SET_LINK_CFG | 2:host, 3:port | 4:applied |
- * | 0x20 CERT_BEGIN | 2:total_len, 3:sha256(hex64), 4:slot_hint(可选) | — |
- * | 0x21 CERT_DATA  | 2:offset, 3:data(≤512B) | — |
- * | 0x22 CERT_COMMIT| — | 4:active_slot, 5:epoch |
- * | 0x23 CERT_STATUS| — | 10 slot_a_state,11 slot_b_state,12 active_slot,13 epoch,14 legacy_nvs |
  * | 0x30 REBOOT     | — | — （先回响应再重启） |
  * | 0x31 FACTORY_RESET | 2:confirm(必须=1) | — |
  * | 0x40 OTA_BEGIN  | 2:total_size(varint), 3:sha256(hex64), 4:version(可选), 5:confirm(必须=1) | 10:chunk_max, 11:window_bytes, 12:max_image_size, 13:partition_size |
@@ -56,18 +51,11 @@
  *
  * OTA 期间（ops.ota_active()==true，即接收/校验态）除只读查询、OTA_STATUS、
  * OTA_ABORT、AUTH 外，其它管理命令（WIFI_SCAN/WIFI_SET/SET_LINK_CFG/
- * CERT_BEGIN/CERT_DATA/CERT_COMMIT/FACTORY_RESET/REBOOT）一律返回 `busy`。
+ * FACTORY_RESET/REBOOT）一律返回 `busy`。
  *
  * 除 0x01/0x02 外，任何命令在鉴权成功前一律回 `status=1, error="unauthorized"`，
  * 且**不会调用任何 ops**（宿主测试用「ops 调用计数必须为 0」锁定这一点）。
  *
- * ## 证书上传字节流（0x20/0x21/0x22）
- * App 把完整证书包按小端长度前缀拼成一条字节流：
- * `[u16 ca_len][ca_pem][u16 cert_len][cert_pem][u16 key_len][key_pem]`，
- * `total_len` = 这条流的长度，`sha256` = 对**整条流**做 SHA-256 的 hex。
- * 流里**不带 ble_auth_key**：设备保留现有密钥（协调定稿）。
- * 分片写入由 cert_store（`ops.cert_begin/cert_write`）按 offset 承接，
- * 本层不做整包缓存（§6.2「证书/OTA 数据流式处理，不申请整包大缓存」）。
  */
 #ifndef EHOME_BLE_PROTO_H
 #define EHOME_BLE_PROTO_H
@@ -93,11 +81,6 @@ extern "C" {
 /** 响应编码缓冲（扫描结果最大 12 个 AP × ~40 B + 头部）。 */
 #define BLE_PROTO_MAX_TX        1024u
 #define BLE_PROTO_MAX_SCAN_APS  12u
-/** 证书包上限：整个证书包（CA+设备证书+私钥 PEM）约 8 KB，留一倍余量。 */
-#define BLE_PROTO_MAX_CERT_LEN  16384u
-/** 单条 CERT_DATA 的数据上限（协调定稿建议 ≤512 B）。 */
-#define BLE_PROTO_MAX_CERT_CHUNK 512u
-
 /* 超时（毫秒，可由 ble_proto_config_t 覆盖）。 */
 #define BLE_PROTO_DEFAULT_AUTH_TIMEOUT_MS        30000u  /* HELLO → PROOF 窗口 */
 #define BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS  15000u  /* 分片重组窗口 */
@@ -111,10 +94,6 @@ extern "C" {
 #define BLE_OP_WIFI_SET        0x13u
 #define BLE_OP_GET_LINK_CFG    0x14u
 #define BLE_OP_SET_LINK_CFG    0x15u
-#define BLE_OP_CERT_BEGIN      0x20u
-#define BLE_OP_CERT_DATA       0x21u
-#define BLE_OP_CERT_COMMIT     0x22u
-#define BLE_OP_CERT_STATUS     0x23u
 #define BLE_OP_REBOOT          0x30u
 #define BLE_OP_FACTORY_RESET   0x31u
 #define BLE_OP_OTA_BEGIN       0x40u
@@ -149,8 +128,6 @@ typedef struct {
     uint32_t uptime_sec;
     uint8_t  wifi_state;        /* 0 断开 / 1 连接中 / 2 已连接 / 3 失败（wifi_mgr_state_t） */
     uint8_t  link_state;        /* device_link 会话状态 */
-    uint8_t  cert_active_slot;  /* cert_slot_t；无证书给 0xFF */
-    uint32_t cert_epoch;
     uint32_t nvs_free_entries;
 } ble_info_t;
 
@@ -176,15 +153,6 @@ typedef struct {
     uint16_t port;
     uint8_t  source;   /* 0 = 编译期默认；1 = NVS 覆盖（link_cfg 语义） */
 } ble_link_cfg_t;
-
-/** CERT_STATUS(0x23) 的 payload 来源（对应 cert_store_status_t）。 */
-typedef struct {
-    uint8_t  slot_a_state;  /* cert_slot_state_t */
-    uint8_t  slot_b_state;
-    uint8_t  active_slot;
-    uint32_t epoch;
-    uint8_t  legacy_nvs;    /* 1 = 旧 NVS eh_tls 兼容读取 */
-} ble_cert_status_t;
 
 /** OTA_BEGIN(0x40) 成功响应 payload（10~13）。 */
 typedef struct {
@@ -216,7 +184,7 @@ typedef struct {
  *
  * 为什么用回调而不是直接 include 目标组件：
  *   - ble_proto 必须能宿主编译（协议 bug 只有宿主测试抓得住）；
- *   - cert_store / link_cfg 当前尚在并行落地，硬依赖会让本组件无法独立交付；
+ *   - link_cfg 当前尚在并行落地，硬依赖会让本组件无法独立交付；
  *   - 回调是**强类型**的编译期契约（签名不一致直接编译失败），不是弱符号，
  *     因此不会重演本仓「弱默认实现 ⇒ 功能静默消失」的历史缺陷
  *     （tools/check_no_weak_symbols.py 明确禁止弱符号钩子）。
@@ -237,20 +205,10 @@ typedef struct {
     /** 校验并持久化，再调 device_link_apply_cfg() 重连；applied 表示是否已生效。 */
     esp_err_t (*link_cfg_set)(void *ctx, const char *host, uint16_t port, bool *applied);
 
-    /** 运行信息（uptime/版本/WiFi 状态/证书槽/NVS 余量）。 */
+    /** 运行信息（uptime/版本/WiFi 状态/NVS 余量）。 */
     esp_err_t (*info_get)(void *ctx, ble_info_t *out);
     /** 运行状态（堆/错误码/RSSI/链路连接）。 */
     esp_err_t (*status_get)(void *ctx, ble_status_t *out);
-
-    /** 证书包开始：total_len、整包 sha256（32 B 原始值）、slot 提示（0xFF=自动）。 */
-    esp_err_t (*cert_begin)(void *ctx, uint32_t total_len, const uint8_t sha256[32],
-                            uint8_t slot_hint);
-    /** 证书包分片写入（offset 由 App 给，cert_store 负责校验连续性）。 */
-    esp_err_t (*cert_write)(void *ctx, uint32_t offset, const uint8_t *data, size_t len);
-    /** 证书包提交：校验 → 试连 → 激活（成功写 active_slot/epoch）。 */
-    esp_err_t (*cert_commit)(void *ctx, uint8_t *active_slot, uint32_t *epoch);
-    /** 两个槽的状态（CERT_STATUS）。 */
-    esp_err_t (*cert_status)(void *ctx, ble_cert_status_t *out);
 
     /**
      * BLE OTA（0x40~0x43）。由集成交付绑定 ble_ota_*；未接线时相关命令回

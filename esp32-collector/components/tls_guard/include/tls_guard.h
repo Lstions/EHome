@@ -1,6 +1,6 @@
 /**
  * @file tls_guard.h
- * @brief mTLS 的**前置条件守卫**：时间可信性 + 失败分级
+ * @brief 设备链路 TLS 的失败分级（含时间可信性；纯逻辑，宿主可测）
  *
  * ## 为什么需要它（本轮实测证实的设计风险 U6 / K11）
  *
@@ -57,6 +57,7 @@ typedef enum {
     TLS_FAIL_PROTOCOL,          /* TLS 版本/密码套件协商失败 */
     TLS_FAIL_CONFIG,            /* 本地配置缺失（没证书、没私钥、没 CA）*/
     TLS_FAIL_UNKNOWN,           /* 认不出的错误 —— **按可重试处理**，不按永久失败 */
+    TLS_FAIL_PSK_AUTH,          /* 对端拒绝 PSK/identity/版本/套件（TLS1.3 external PSK）*/
     TLS_FAIL_COUNT
 } tls_failure_t;
 
@@ -99,6 +100,7 @@ bool tls_guard_time_is_trusted(uint64_t now_epoch);
  * | NETWORK | — | RETRY_BACKOFF | 与证书无关，退避即可 |
  * | PROTOCOL | — | FATAL | 版本/套件谈不拢，重试不会变 |
  * | CONFIG | — | FATAL | 本地就没装证书，重试无用 |
+ * | PSK_AUTH | — | RETRY_BACKOFF | 对端拒绝 PSK/identity/版本/套件；可重试（等价于网络类） |
  *
  * **最关键的一条**：时间不可信时，**绝不能**把证书失败报成 FATAL
  * —— 那会让设备永久放弃，而它其实只要校个时就能自愈。
@@ -233,6 +235,13 @@ bool tls_failure_is_time_related(tls_failure_t f);
 #define TLS_ESP_ERR_SE_FAILED               (TLS_ESP_ERR_BASE + 0x07)
 #define TLS_ESP_ERR_TCP_CLOSED_FIN          (TLS_ESP_ERR_BASE + 0x08)
 #define TLS_ESP_ERR_SERVER_HANDSHAKE_TIMEOUT (TLS_ESP_ERR_BASE + 0x09)
+#define TLS_ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED (TLS_ESP_ERR_BASE + 0x1A)
+#define TLS_ESP_ERR_MBEDTLS_SSL_CONF_PSK_FAILED  (TLS_ESP_ERR_BASE + 0x1B)
+
+/** 镜像 mbedtls/ssl.h 的握手拒绝错误码（负值）。 */
+#define TLS_MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE    (-0x7780)
+#define TLS_MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE      (-0x6E00)
+#define TLS_MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION   (-0x6E80)
 
 /** 判据边界：0x8001..0x800F 是"连接/网络"码段；0x8010 起是 mbedtls 码段。 */
 #define TLS_ESP_ERR_NET_FIRST  (TLS_ESP_ERR_BASE + 0x01)

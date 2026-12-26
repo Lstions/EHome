@@ -232,6 +232,20 @@ describe('各命令 payload 解码', () => {
     expect(info.fwElfSha256).toBeUndefined()
   })
 
+  it('纯 PSK 固件 GET_INFO 缺字段 16/17：certActiveSlot/certEpoch 为 undefined', () => {
+    const frame = responseFrame(0x10, 1, (w) => {
+      w.writeString(10, 'node-psk')
+      w.writeString(11, 'c6-n8')
+      w.writeString(12, '2.11.0')
+      w.writeVarint(13, 10)
+      w.writeString(19, 'c6-n8')
+    })
+    const info = decodeDeviceInfo(decodeResponse(frame).reader)
+    expect(info.certActiveSlot).toBeUndefined()
+    expect(info.certEpoch).toBeUndefined()
+    expect(info.hwProfile).toBe('c6-n8')
+  })
+
   it('GET_STATUS（0x91）含负 RSSI（32 位补码 varint）', () => {
     const frame = responseFrame(0x11, 1, (w) => {
       w.writeVarint(10, 120000)

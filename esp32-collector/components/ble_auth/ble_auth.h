@@ -22,13 +22,12 @@
  * 不能冒充另一个方向。
  *
  * ## 密钥从哪来
- * 每台设备一个 16 字节 `ble_auth_key`，随证书包下发、存放在 `certs` 分区，
- * **不编进固件**（方案 §5.1 / §10.2）。本组件不认识 `cert_store`，
- * 只通过 `ble_auth_key_provider_t` 取密钥：集成时把 provider 绑到
- * `cert_store`（读 `cert_bundle_t.ble_auth_key`）。这样：
- *   - 工厂产线换证书不需要重编固件；
- *   - 组件可宿主测试（provider 换成测试密钥）；
- *   - 不会出现「密钥编进固件」的静默回退。
+ * 每台设备一个 16 字节 `ble_auth_key`，通过构建期 Kconfig
+ * `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX`（32 位 hex）注入固件，
+ * 必须与后端该设备的 BLE auth key 一致；默认空串 = fail-closed（拒绝握手）。
+ * 设备证书/证书分区/cert_store 已移除，BLE 鉴权不再从它们读取密钥；
+ * 本组件仍只通过 `ble_auth_key_provider_t` 取密钥，由 main.c 的 provider
+ * 解析编译期配置提供（组件自身可宿主测试，provider 可换成测试密钥）。
  *
  * ## 线程/并发约定
  * 状态是**每连接**的：`begin()` 打开一次握手，`verify_client()` 消费它。
@@ -109,19 +108,29 @@ bool ble_auth_is_authenticated(const ble_auth_t *auth);
 /** 复位为未认证（断开连接、超时、或重新握手前调用）。 */
 void ble_auth_reset(ble_auth_t *auth);
 
-/* === 密钥/随机/哈希 provider（集成交付绑定，组件不直连 cert_store）=== */
+/* === 密钥/随机/哈希 provider（集成交付绑定；密钥来自编译期注入）=== */
 
 /**
  * @brief 读取本设备的 16 字节 `ble_auth_key`。
  *
- * 集成实现：从 `cert_store` 读取（`cert_bundle_t.ble_auth_key` + `has_ble_auth_key`）。
- * 每次握手都调用（不缓存），这样证书/密钥轮换后无需重启 BLE 栈。
+ * 集成实现：main.c 的 provider 解析编译期 `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX`
+ * （经由 `ble_auth_key_parse_hex`）；未配置/非法时 `has_key_out=false`（拒绝握手）。
+ * 每次握手都会调用 provider；实现方可以缓存编译期解析结果。
  *
  * @param key_out       输出，恰好 BLE_AUTH_KEY_LEN 字节
  * @param has_key_out   输出，false 表示设备尚无密钥（拒绝握手，而不是放行）
  */
 typedef esp_err_t (*ble_auth_key_provider_t)(void *ctx, uint8_t key_out[BLE_AUTH_KEY_LEN],
                                              bool *has_key_out);
+
+/**
+ * @brief 解析 32 位 hex 字符串为 16 字节 BLE 鉴权密钥。
+ *
+ * 空串、长度不符、非 hex 字符或 NULL 参数都返回 ESP_ERR_INVALID_ARG；
+ * 失败时不会写 key_out（不产生半个密钥）。成功返回 ESP_OK。
+ * 本函数不打印/记录密钥内容，供 main.c provider 与宿主测试共用。
+ */
+esp_err_t ble_auth_key_parse_hex(const char *hex, uint8_t key_out[BLE_AUTH_KEY_LEN]);
 
 /**
  * @brief 计算 HMAC-SHA256。

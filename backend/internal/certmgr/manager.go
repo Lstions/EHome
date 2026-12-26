@@ -36,10 +36,11 @@ import (
 //
 // # Downlink is the authentication boundary
 //
-// Publisher.Publish only delivers to a live 3.0 session, and a 3.0 session
-// only exists after mTLS client-certificate verification (transport/server.go).
-// "Only push certificates over an authenticated mTLS session" is therefore a
-// property of the transport, not a check that could be forgotten here.
+// Publisher.Publish only delivers to a live session, which is established by
+// the configured device transport authentication (psk by default; tls/mtls
+// remain compatible). Certificate push targets legacy certificate firmware:
+// pure TLS-PSK firmware removed CERT_PUSH handling and does not ACK, so pushes
+// to PSK devices fail without activating anything.
 
 // Errors callers distinguish by (each maps to a different operator action).
 var (

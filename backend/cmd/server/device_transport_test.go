@@ -54,11 +54,11 @@ func TestDisabledIgnoresIncompleteSettings(t *testing.T) {
 func TestEnabledWithoutCertificatesFailsLoudly(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Device.Enabled = true
-	cfg.Device.Addr = ""
+	cfg.Device.Addr = ":0"
 	// Validation is normally done in main(); this asserts the transport
 	// helper does not paper over a bad config.
 	if err := cfg.Device.Validate(); err == nil {
-		t.Fatal("Validate accepted an enabled-but-empty device config")
+		t.Fatal("Validate accepted an enabled device config without auth material")
 	}
 
 	// And with validation bypassed, attempting to start must still fail

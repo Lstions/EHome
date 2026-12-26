@@ -9,15 +9,19 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/pkg/protoframe"
 )
 
@@ -35,6 +39,11 @@ type testPKI struct {
 	caPEM   []byte
 	srvCert tls.Certificate
 	pool    *x509.CertPool
+
+	// Files for deviceauth.NewTLSAuthenticator.
+	caFile      string
+	srvCertFile string
+	srvKeyFile  string
 }
 
 func newPKI(t *testing.T) *testPKI {
@@ -88,12 +97,47 @@ func newPKI(t *testing.T) *testPKI {
 		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	}
 
-	return &testPKI{
+	p := &testPKI{
 		caCert:  caCert,
 		caKey:   caKey,
 		pool:    pool,
 		srvCert: issue("ehome-server", true, []string{"localhost"}),
 	}
+	dir := t.TempDir()
+	p.caFile = filepath.Join(dir, "ca.pem")
+	p.srvCertFile = filepath.Join(dir, "server.crt")
+	p.srvKeyFile = filepath.Join(dir, "server.key")
+	if err := os.WriteFile(p.caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatalf("write ca pem: %v", err)
+	}
+	if err := os.WriteFile(p.srvCertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.srvCert.Certificate[0]}), 0o600); err != nil {
+		t.Fatalf("write server cert: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(p.srvCert.PrivateKey)
+	if err != nil {
+		t.Fatalf("marshal server key: %v", err)
+	}
+	if err := os.WriteFile(p.srvKeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write server key: %v", err)
+	}
+	return p
+}
+
+func (p *testPKI) authenticator(t *testing.T, mode deviceauth.Mode) deviceauth.Authenticator {
+	t.Helper()
+	cfg := deviceauth.TLSAuthConfig{
+		Mode:     mode,
+		CertFile: p.srvCertFile,
+		KeyFile:  p.srvKeyFile,
+	}
+	if mode == deviceauth.ModeMTLS {
+		cfg.ClientCAFiles = []string{p.caFile}
+	}
+	auth, err := deviceauth.NewTLSAuthenticator(cfg)
+	if err != nil {
+		t.Fatalf("NewTLSAuthenticator(%s): %v", mode, err)
+	}
+	return auth
 }
 
 // startServer brings up a real listener on an ephemeral port.
@@ -101,8 +145,9 @@ func startServer(t *testing.T, pki *testPKI, cfg Config) (*Server, string, *fram
 	t.Helper()
 	sink := &frameSink{}
 	cfg.Addr = "127.0.0.1:0"
-	cfg.Cert = pki.srvCert
-	cfg.ClientCAs = pki.pool
+	if cfg.Authenticator == nil {
+		cfg.Authenticator = pki.authenticator(t, deviceauth.ModeMTLS)
+	}
 	if cfg.OnFrame == nil {
 		cfg.OnFrame = sink.onFrame
 	}
@@ -181,7 +226,7 @@ func dialDevice(t *testing.T, pki *testPKI, addr, clientCN string) *tls.Conn {
 // If it came from the peer, any certificate holder could impersonate any node.
 func TestNodeIDComesFromClientCertificate(t *testing.T) {
 	pki := newPKI(t)
-	_, addr, sink := startServer(t, pki, Config{})
+	srv, addr, sink := startServer(t, pki, Config{})
 
 	conn := dialDevice(t, pki, addr, "node-1001")
 	frame := buildFrame(t, 0x03, 1, []byte{0xAA})
@@ -196,6 +241,14 @@ func TestNodeIDComesFromClientCertificate(t *testing.T) {
 	}
 	if len(frames[0]) != 1 || frames[0][0] != 0xAA {
 		t.Fatalf("payload = %x, want aa", frames[0])
+	}
+	sess, ok := srv.Registry().Get("node-1001")
+	if !ok {
+		t.Fatal("mTLS session not registered")
+	}
+	wantAuth := deviceauth.AuthResult{Peer: "node-1001", Authenticated: true, Method: deviceauth.ModeMTLS}
+	if got := sess.Auth(); got != wantAuth {
+		t.Fatalf("Session.Auth() = %+v, want %+v", got, wantAuth)
 	}
 }
 
@@ -373,16 +426,15 @@ func TestTooLargePayloadIsRefusedAndCounted(t *testing.T) {
 	t.Fatal("oversized declared payload was not refused/counted")
 }
 
-// TestMissingClientCAsIsRejected -- constructing a device-facing server
-// without client verification must fail loudly (fail closed).
-func TestMissingClientCAsIsRejected(t *testing.T) {
-	pki := newPKI(t)
-	_, err := New(Config{Addr: "127.0.0.1:0", Cert: pki.srvCert, OnFrame: func(string, protoframe.Header, []byte) error { return nil }})
+// TestMissingAuthenticatorIsRejected -- a device-facing server without an
+// authentication strategy must fail loudly (fail closed).
+func TestMissingAuthenticatorIsRejected(t *testing.T) {
+	_, err := New(Config{Addr: "127.0.0.1:0", OnFrame: func(string, protoframe.Header, []byte) error { return nil }})
 	if err == nil {
-		t.Fatal("New accepted a config with no ClientCAs -- that is not mTLS")
+		t.Fatal("New accepted a config with no Authenticator")
 	}
-	if !strings.Contains(err.Error(), "ClientCAs") {
-		t.Fatalf("error should name ClientCAs, got %v", err)
+	if !strings.Contains(err.Error(), "Authenticator") {
+		t.Fatalf("error should name Authenticator, got %v", err)
 	}
 }
 

@@ -132,23 +132,6 @@ typedef enum {
 #define MSG_DEVICE_OP_ACK    0x23   /* 上行：执行结果（重启前送出） */
 #endif
 
-/* v3.0 证书轮换（方案 §5.2 / 证书轮换方案 §2.2）。
- *
- * 为什么放回这张权威表：设备侧消息号只在 components/frame/frame_codec.h 定义
- * 一次（tools/check_message_types.py 就是按它扫的）。0x22/0x23 曾经只躺在
- * components/device_op/include/device_op.h 里，导致"设备侧有这个号"在权威表里
- * 查不到 —— 门禁因此看不见，两端各自的测试都绿而合起来静默不通。
- *
- * 语义（字段号是契约，见 components/msg_handler/handler_cert.h）：
- *   0x24 CERT_PUSH     下行：epoch / sha256(hex) / ca_pem / cert_pem / key_pem
- *                            / [ble_auth_key 16B] / [slot_hint]
- *   0x25 CERT_PUSH_ACK 上行：epoch / status / [error_msg] / active_slot / active_epoch
- *
- * ⚠ 0x24/0x25 必须与 backend/pkg/frame/frame.go 的同号常量一致
- *   （check_message_types.py 会逐号对锚）。 */
-#define MSG_CERT_PUSH        0x24   /* 下行：服务端下发设备身份材料 */
-#define MSG_CERT_PUSH_ACK    0x25   /* 上行：处理结果（含 active_slot/epoch） */
-
 /* === Encoder === */
 typedef struct {
     uint8_t *buf;

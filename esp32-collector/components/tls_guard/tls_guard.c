@@ -14,6 +14,7 @@ static const char *const s_fail_names[] = {
     [TLS_FAIL_PROTOCOL]       = "PROTOCOL",
     [TLS_FAIL_CONFIG]         = "CONFIG",
     [TLS_FAIL_UNKNOWN]        = "UNCLASSIFIED",   /* 故意不叫 UNKNOWN：留给越界兜底 */
+    [TLS_FAIL_PSK_AUTH]       = "PSK_AUTH",
 };
 
 const char *tls_failure_name(tls_failure_t f)
@@ -70,6 +71,9 @@ tls_action_t tls_guard_classify(bool time_trusted, tls_failure_t failure)
     case TLS_FAIL_CONFIG:
         /* 本地没装证书/私钥/CA：重试无用 */
         return TLS_ACTION_FATAL;
+    case TLS_FAIL_PSK_AUTH:
+        /* 对端拒绝 PSK/identity/版本/套件：与网络类一样退避重试（不永久放弃） */
+        return TLS_ACTION_RETRY_BACKOFF;
     case TLS_FAIL_UNKNOWN:
         /* ⭐ 认不出的错误按**可重试**处理，不按永久失败。
          * 理由：误判成 FATAL 会让设备再也不回来（不可逆）；
@@ -178,6 +182,18 @@ tls_failure_t tls_guard_reduce_esp_error(unsigned last_error,
         /* 例外：安全元件失败属本地配置/硬件问题，退避重试无用 */
         if (last_error == TLS_ESP_ERR_SE_FAILED) return TLS_FAIL_CONFIG;
         return TLS_FAIL_NETWORK;
+    }
+
+    /* 2.5) TLS 1.3 external PSK：本地 PSK 配置失败 -> CONFIG（FATAL）；
+     * 握手被对端拒绝（alert/版本/套件/identity）-> PSK_AUTH（RETRY_BACKOFF）。 */
+    if (last_error == TLS_ESP_ERR_MBEDTLS_SSL_CONF_PSK_FAILED) {
+        return TLS_FAIL_CONFIG;
+    }
+    if (last_error == TLS_ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED ||
+        esp_tls_code == TLS_MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE ||
+        esp_tls_code == TLS_MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE ||
+        esp_tls_code == TLS_MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION) {
+        return TLS_FAIL_PSK_AUTH;
     }
 
     /* 3) mbedtls 码段（0x8010+）：只能知道"mbedtls 层出错"，

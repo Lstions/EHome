@@ -19,6 +19,7 @@ import (
 
 	"ehome/backend/internal/certmgr"
 	"ehome/backend/internal/config"
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/pkg/protoframe"
 
 	"gorm.io/driver/sqlite"
@@ -245,9 +246,9 @@ func TestLoadClientCAPoolDualCA(t *testing.T) {
 	dir := t.TempDir()
 	oldCA := newWiringTestCA(t, dir, "old-ca", time.Now().Add(30*24*time.Hour))
 	newCA := newWiringTestCA(t, dir, "new-ca", time.Now().Add(365*24*time.Hour))
-	pool, err := loadClientCAPool([]string{oldCA.file, newCA.file})
+	pool, err := deviceauth.LoadClientCAPool([]string{oldCA.file, newCA.file})
 	if err != nil {
-		t.Fatalf("loadClientCAPool: %v", err)
+		t.Fatalf("LoadClientCAPool: %v", err)
 	}
 	for _, ca := range []*wiringTestCA{oldCA, newCA} {
 		leaf := ca.issueClient(t, "node-1")
@@ -258,17 +259,17 @@ func TestLoadClientCAPoolDualCA(t *testing.T) {
 			t.Fatalf("client cert signed by %s is not trusted by the pool: %v", ca.cert.Subject, err)
 		}
 	}
-	if _, err := loadClientCAPool(nil); err == nil {
+	if _, err := deviceauth.LoadClientCAPool(nil); err == nil {
 		t.Fatal("empty CA file list was accepted")
 	}
-	if _, err := loadClientCAPool([]string{filepath.Join(dir, "missing.pem")}); err == nil {
+	if _, err := deviceauth.LoadClientCAPool([]string{filepath.Join(dir, "missing.pem")}); err == nil {
 		t.Fatal("missing CA file was accepted")
 	}
 	garbage := filepath.Join(dir, "garbage.pem")
 	if err := os.WriteFile(garbage, []byte("not a certificate"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadClientCAPool([]string{garbage}); err == nil {
+	if _, err := deviceauth.LoadClientCAPool([]string{garbage}); err == nil {
 		t.Fatal("CA file with no certificates was accepted")
 	}
 }
@@ -322,6 +323,7 @@ func TestStartDeviceTransportTrustsAllClientCAFiles(t *testing.T) {
 	cfg := &config.Config{Device: config.DeviceConfig{
 		Enabled:      true,
 		Addr:         "127.0.0.1:0",
+		AuthMode:     "mtls",
 		CertFile:     certFile,
 		KeyFile:      keyFile,
 		ClientCAFile: oldCA.file,

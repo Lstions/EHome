@@ -19,20 +19,19 @@
  * 连接建立后由 controller 自动停止广播；断开/连接失败/广播结束后立即恢复。
  * 无需按键、PIN、二维码或系统配对。
  *
- * ## 鉴权/业务接线（全部通过回调，不直接依赖 cert_store/link_cfg/device_link）
- *   - `ops`：ble_proto_ops_t，由集成交付绑定 wifi_mgr / link_cfg / cert_store /
+ * ## 鉴权/业务接线（全部通过回调，不直接依赖 link_cfg/device_link）
+ *   - `ops`：ble_proto_ops_t，由集成交付绑定 wifi_mgr / link_cfg /
  *     device_link_apply_cfg / factory_reset_trigger / esp_restart 等真实实现。
  *   - `auth`：可注入外部创建的 ble_auth_t（替换鉴权实现时使用）；
  *     为 NULL 时本组件用 `key_provider` + ble_auth_esp 的 HMAC/RNG 创建
- *     ble_auth_simple（首期实现）。key_provider 由集成交付绑定到 cert_store 的
- *     `ble_auth_key`（见 ble_auth.h 的 provider 契约）。
+ *     ble_auth_simple（首期实现）。key_provider 由 main.c 从构建期注入的
+ *     `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX` 提供（见 ble_auth.h 的 provider 契约）。
  *
  * ## 集成顺序（见 main.c 集成说明）
  *   1. nvs_flash_init() 成功（NimBLE controller/PHY 校准依赖 NVS 可用）
- *   2. cert_store_init()（key_provider 能读到 ble_auth_key）
- *   3. ble_mgr_init(&cfg) —— 创建 ble_proto/鉴权实例、nimble_port_init()、
+ *   2. ble_mgr_init(&cfg) —— 创建 ble_proto/鉴权实例、nimble_port_init()、
  *      注册 GATT 服务、设置设备名与首选 MTU（**不**启动 host 任务）
- *   4. ble_mgr_start() —— 启动 NimBLE host 任务；sync 后自动开始广播
+ *   3. ble_mgr_start() —— 启动 NimBLE host 任务；sync 后自动开始广播
  *
  * ## 线程模型（连接可靠性优化 2026-12-17）
  *  - NimBLE 回调（GAP/GATT/同步）仍在 NimBLE host 任务执行；GATT 写回调只把
@@ -90,7 +89,7 @@ typedef struct {
     ble_auth_t *auth;
 
     /**
-     * 可选：16 字节 ble_auth_key 提供者（绑定 cert_store）。
+     * 可选：16 字节 ble_auth_key 提供者（main.c 从编译期配置提供）。
      * 仅当 auth == NULL 时使用：本组件用 ble_auth_esp_hmac_sha256 /
      * ble_auth_esp_random 创建 ble_auth_simple。NULL 且 auth == NULL ⇒ 初始化失败
      * （fail closed，不会退化为免鉴权）。
@@ -123,7 +122,7 @@ typedef struct {
 /**
  * @brief 初始化 BLE 传输层（不启动 host 任务，不开始广播）。
  *
- * 前置：NVS 已初始化；若使用 key_provider，cert_store 已 init。
+ * 前置：NVS 已初始化；key_provider 就绪（main.c 的编译期密钥解析）。
  * 幂等性：重复调用返回 ESP_ERR_INVALID_STATE。
  *
  * @return ESP_OK；ESP_ERR_INVALID_ARG（cfg/node_id 非法/缺鉴权来源）；

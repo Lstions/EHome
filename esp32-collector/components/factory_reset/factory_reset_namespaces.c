@@ -13,7 +13,7 @@ const char *const FACTORY_RESET_NAMESPACES[] = {
     "config",
     "ota",
     /* 设备链路 server host/port 运行期覆盖值（方案 v0.2 §4.4/§10 决策 1：属于
-     * 业务配置，恢复出厂应回到编译期默认；证书槽在 certs 分区不受影响）。 */
+     * 业务配置，恢复出厂应回到编译期默认；certs 数据分区不在此模块擦除范围）。 */
     "link_cfg",
 };
 

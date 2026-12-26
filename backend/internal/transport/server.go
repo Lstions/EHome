@@ -28,17 +28,15 @@ package transport
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"go.uber.org/zap"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/pkg/protoframe"
 )
 
@@ -54,12 +52,17 @@ type Config struct {
 	// Addr is the listen address, e.g. ":8443".
 	Addr string
 
-	// Cert is the server certificate chain.
-	Cert tls.Certificate
+	// Authenticator performs the per-connection handshake and reports the
+	// resulting AuthResult. Required: without it there is no authentication
+	// strategy at all.
+	Authenticator deviceauth.Authenticator
 
-	// ClientCAs verifies device certificates. Required: without it we would
-	// accept any client, which is the opposite of mTLS.
-	ClientCAs *x509.CertPool
+	// Identify derives a node_id from the first complete frame of an
+	// unauthenticated connection (auth_mode=tls). It is required for ModeTLS
+	// and unused for authenticated modes (psk/mtls), whose identity is fixed
+	// by the handshake. Returning an error closes the connection without a
+	// session or lifecycle hooks.
+	Identify func(h protoframe.Header, payload []byte) (nodeID string, err error)
 
 	// ReadTimeout is applied per read. 0 means no deadline.
 	ReadTimeout time.Duration
@@ -143,6 +146,11 @@ type Stats struct {
 
 	// Frames counts successfully delivered frames.
 	Frames atomic.Uint64
+
+	// Unauthenticated counts sessions established by the unauthenticated
+	// tls strategy (auth_mode=tls). Their node_id is self-reported, never
+	// verified; the count makes that mode visible instead of silent.
+	Unauthenticated atomic.Uint64
 }
 
 // Server accepts device connections.
@@ -155,6 +163,8 @@ type Server struct {
 	mu       sync.Mutex
 	closing  bool
 	conns    map[net.Conn]struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // Registry exposes the live-session directory so callers can send downlinks
@@ -176,14 +186,10 @@ func (s *Server) Send(nodeID string, frame []byte) SendResult {
 
 // New creates a server. It does not listen yet.
 func New(cfg Config) (*Server, error) {
-	// Fail closed: a device-facing server without client verification is not
-	// mTLS at all, and silently accepting it would defeat the entire point of
-	// replacing MQTT username/password with certificates.
-	if cfg.ClientCAs == nil {
-		return nil, errors.New("transport: ClientCAs is required (mTLS without client verification is not mTLS)")
-	}
-	if len(cfg.Cert.Certificate) == 0 {
-		return nil, errors.New("transport: server certificate is required")
+	// Fail closed: without an authentication strategy the listener cannot
+	// establish any device identity.
+	if cfg.Authenticator == nil {
+		return nil, errors.New("transport: Authenticator is required")
 	}
 	if cfg.Addr == "" {
 		return nil, errors.New("transport: Addr is required")
@@ -191,30 +197,31 @@ func New(cfg Config) (*Server, error) {
 	if cfg.OnFrame == nil {
 		return nil, errors.New("transport: OnFrame is required")
 	}
+	switch cfg.Authenticator.Mode() {
+	case deviceauth.ModePSK, deviceauth.ModeMTLS:
+		// Handshake identity is authoritative; first-frame Identify is not used.
+	case deviceauth.ModeTLS:
+		// Unauthenticated mode: node_id comes from the first frame, so the
+		// server cannot accept connections without an Identify hook.
+		if cfg.Identify == nil {
+			return nil, errors.New("transport: Identify is required for auth_mode=tls (unauthenticated identity comes from the first frame)")
+		}
+	default:
+		return nil, fmt.Errorf("transport: unsupported authenticator mode %q", cfg.Authenticator.Mode())
+	}
 	cfg = cfg.withDefaults()
 	reg := cfg.Registry
 	if reg == nil {
 		reg = NewRegistry()
 	}
+	baseCtx, cancel := context.WithCancel(context.Background())
 	return &Server{
 		cfg:      cfg,
 		registry: reg,
 		conns:    map[net.Conn]struct{}{},
+		ctx:      baseCtx,
+		cancel:   cancel,
 	}, nil
-}
-
-// tlsConfig builds the mTLS configuration.
-//
-// ClientAuth is RequireAndVerifyClientCert: the client certificate is both
-// required and verified against ClientCAs, so an unauthenticated peer cannot
-// even complete the handshake.
-func (s *Server) tlsConfig() *tls.Config {
-	return &tls.Config{
-		Certificates: []tls.Certificate{s.cfg.Cert},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    s.cfg.ClientCAs,
-		MinVersion:   tls.VersionTLS12,
-	}
 }
 
 // Listen opens the socket. Split from Serve so tests can learn the actual
@@ -238,6 +245,12 @@ func (s *Server) StatsSnapshot() (frames, badHeader, resyncBytes, tooLarge, badC
 		s.stats.BadCRC.Load(), s.stats.Overflow.Load()
 }
 
+// UnauthenticatedCount reports how many sessions were established through
+// the unauthenticated tls strategy (self-reported node_id).
+func (s *Server) UnauthenticatedCount() uint64 {
+	return s.stats.Unauthenticated.Load()
+}
+
 // Addr reports the bound address (useful with ":0").
 func (s *Server) Addr() net.Addr {
 	if s.ln == nil {
@@ -251,7 +264,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	if s.ln == nil {
 		return errors.New("transport: Serve called before Listen")
 	}
-	tlsLn := tls.NewListener(s.ln, s.tlsConfig())
 
 	go func() {
 		<-ctx.Done()
@@ -259,7 +271,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}()
 
 	for {
-		conn, err := tlsLn.Accept()
+		conn, err := s.ln.Accept()
 		if err != nil {
 			s.mu.Lock()
 			closing := s.closing
@@ -273,12 +285,13 @@ func (s *Server) Serve(ctx context.Context) error {
 			continue
 		}
 		s.wg.Add(1)
-		go s.handleConn(ctx, conn)
+		go s.handleConn(s.ctx, conn)
 	}
 }
 
 // Close stops accepting and drops existing connections.
 func (s *Server) Close() error {
+	s.cancel()
 	s.mu.Lock()
 	s.closing = true
 	ln := s.ln
@@ -294,54 +307,17 @@ func (s *Server) Close() error {
 	return err
 }
 
-// nodeIDFromCert derives the node identity from the client certificate.
-//
-// Design §4.1: "session identity = client cert CN/SAN = node_id". We therefore
-// trust ONLY the verified certificate -- never a value sent in a Hello frame,
-// which would let any certificate holder impersonate any node.
-//
-// SAN email is accepted as a fallback because the CN field is deprecated for
-// this purpose and many PKI setups now only populate SAN. The first non-empty
-// of (CN, SAN DNS, SAN email) wins; we do NOT concatenate, because a compound
-// identity would have to match on both sides and neither end knows the rule.
-//
-// NodeIDFromCert is the exported form for packages that must apply the SAME
-// identity rule outside the handshake (certmgr validates a bundle before
-// pushing it: a certificate whose CN is not the node id would authenticate as
-// a different device). One definition, two callers.
-func NodeIDFromCert(cert *x509.Certificate) (string, error) { return nodeIDFromCert(cert) }
-
-func nodeIDFromCert(cert *x509.Certificate) (string, error) {
-	if cert == nil {
-		return "", errors.New("transport: no client certificate")
-	}
-	if cn := strings.TrimSpace(cert.Subject.CommonName); cn != "" {
-		return cn, nil
-	}
-	if len(cert.DNSNames) > 0 {
-		if d := strings.TrimSpace(cert.DNSNames[0]); d != "" {
-			return d, nil
-		}
-	}
-	if len(cert.EmailAddresses) > 0 {
-		if e := strings.TrimSpace(cert.EmailAddresses[0]); e != "" {
-			return e, nil
-		}
-	}
-	return "", errors.New("transport: client certificate has no CN/SAN to use as node_id")
-}
-
 // handleConn runs one device connection.
-func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	defer s.wg.Done()
 
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
-		_ = conn.Close()
+		_ = raw.Close()
 		return
 	}
-	s.conns[conn] = struct{}{}
+	s.conns[raw] = struct{}{}
 	s.mu.Unlock()
 
 	// ⚠ nodeID is declared here, BEFORE the deferred cleanup, so the closure
@@ -355,6 +331,8 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	var nodeID string
 	var closeErr error
 	var session *Session
+	var conn net.Conn = raw
+	tracked := raw
 
 	defer func() {
 		// Deregister BEFORE closing the connection: a stale session finishing
@@ -364,7 +342,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			s.registry.RemoveIfSame(session)
 		}
 		s.mu.Lock()
-		delete(s.conns, conn)
+		delete(s.conns, tracked)
 		s.mu.Unlock()
 		if session != nil {
 			session.Close("connection closed")
@@ -380,30 +358,74 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	}()
 
 	if s.cfg.HandshakeTimeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+		_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 	}
-	tlsConn, ok := conn.(*tls.Conn)
-	if !ok {
-		closeErr = errors.New("transport: accepted connection is not TLS")
-		return
+	mode := s.cfg.Authenticator.Mode()
+	hsCtx := ctx
+	var cancel context.CancelFunc
+	if s.cfg.HandshakeTimeout > 0 {
+		hsCtx, cancel = context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
 	}
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		closeErr = fmt.Errorf("transport: TLS handshake: %w", err)
-		s.cfg.Logger.Warnw("transport: handshake failed", "remote", conn.RemoteAddr(), "err", err)
+	authConn, err := s.cfg.Authenticator.Handshake(hsCtx, raw)
+	if cancel != nil {
+		cancel()
+	}
+	if err != nil {
+		closeErr = fmt.Errorf("transport: handshake: %w", err)
+		s.cfg.Logger.Warnw("transport: handshake failed", "auth", mode, "remote", raw.RemoteAddr(), "err", err)
 		return
 	}
 	// Past the handshake we manage deadlines per-operation.
-	_ = conn.SetDeadline(time.Time{})
-
-	state := tlsConn.ConnectionState()
-	var err error
-	nodeID, err = nodeIDFromCert(state.PeerCertificates[0])
-	if len(state.PeerCertificates) == 0 {
-		nodeID, err = "", errors.New("transport: no peer certificate after verified handshake")
+	_ = raw.SetDeadline(time.Time{})
+	conn = authConn
+	// From here on Close must close the authenticated wrapper (for psktls the
+	// ciphertext runs on a duplicated fd; closing raw alone would not wake a
+	// blocked Read).
+	s.mu.Lock()
+	delete(s.conns, raw)
+	if s.closing {
+		s.mu.Unlock()
+		closeErr = errors.New("transport: server closing during handshake")
+		return
 	}
-	if err != nil {
-		closeErr = err
-		s.cfg.Logger.Warnw("transport: no node identity", "remote", conn.RemoteAddr(), "err", err)
+	s.conns[authConn] = struct{}{}
+	tracked = authConn
+	s.mu.Unlock()
+
+	res := authConn.Auth()
+	if res.Method == "" {
+		res.Method = mode
+	}
+	if res.Method != mode {
+		closeErr = fmt.Errorf("transport: authenticator mode %q returned auth method %q", mode, res.Method)
+		s.cfg.Logger.Warnw("transport: auth result mode mismatch", "auth", mode, "remote", raw.RemoteAddr(), "err", closeErr)
+		return
+	}
+
+	switch mode {
+	case deviceauth.ModePSK, deviceauth.ModeMTLS:
+		// Authenticated modes must return a verified peer identity.
+		if !res.Authenticated {
+			closeErr = fmt.Errorf("transport: auth_mode=%s returned an unauthenticated connection", mode)
+			s.cfg.Logger.Warnw("transport: refusing unauthenticated connection", "auth", mode, "remote", raw.RemoteAddr())
+			return
+		}
+		if res.Peer == "" {
+			closeErr = fmt.Errorf("transport: auth_mode=%s returned an empty peer identity", mode)
+			s.cfg.Logger.Warnw("transport: refusing connection with empty identity", "auth", mode, "remote", raw.RemoteAddr())
+			return
+		}
+		nodeID = res.Peer
+	case deviceauth.ModeTLS:
+		// Unauthenticated mode: the handshake result must not claim an
+		// authenticated peer; node_id is only learned from the first frame.
+		if res.Authenticated || res.Peer != "" {
+			closeErr = errors.New("transport: auth_mode=tls reported an authenticated peer")
+			s.cfg.Logger.Warnw("transport: refusing invalid tls auth result", "auth", mode, "remote", raw.RemoteAddr())
+			return
+		}
+	default:
+		closeErr = fmt.Errorf("transport: unsupported authenticator mode %q", mode)
 		return
 	}
 
@@ -412,19 +434,54 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// Registration happens BEFORE OnConnect: a hook that wants to send
 	// something immediately (a config sync, say) would otherwise find no
 	// session for the node that just connected.
-	publish := func() {
+	publishWith := func(auth deviceauth.AuthResult, unauthenticated bool) {
 		if session != nil {
 			return
 		}
-		session = NewSession(nodeID, conn, s.cfg.WriteTimeout)
+		session = newSession(nodeID, conn, s.cfg.WriteTimeout, auth)
 		if s.registry != nil {
 			s.registry.Register(session) // closes any previous session for this node
 		}
 		if s.cfg.OnConnect != nil {
 			s.cfg.OnConnect(nodeID, conn.RemoteAddr().String())
 		}
-		s.cfg.Logger.Infow("transport: device connected", "node", nodeID, "remote", conn.RemoteAddr())
+		if unauthenticated {
+			s.stats.Unauthenticated.Add(1)
+			s.cfg.Logger.Warnw("transport: device connected (UNAUTHENTICATED, node_id self-reported)",
+				"auth", mode, "authenticated", false, "node", nodeID, "remote", conn.RemoteAddr())
+		} else {
+			s.cfg.Logger.Infow("transport: device connected",
+				"auth", mode, "authenticated", true, "node", nodeID, "remote", conn.RemoteAddr())
+		}
 	}
+
+	if mode == deviceauth.ModeTLS {
+		identify := func(h protoframe.Header, payload []byte) (string, error) {
+			id, err := s.cfg.Identify(h, payload)
+			if err != nil {
+				return "", err
+			}
+			if id == "" {
+				return "", errors.New("transport: Identify returned an empty node_id")
+			}
+			nodeID = id
+			publishWith(deviceauth.AuthResult{Peer: "", Authenticated: false, Method: deviceauth.ModeTLS}, true)
+			return id, nil
+		}
+		closeErr = s.readLoop(conn, "", nil, identify)
+		if closeErr != nil {
+			if session == nil {
+				s.cfg.Logger.Warnw("transport: unauthenticated connection closed before a valid first frame",
+					"auth", mode, "remote", raw.RemoteAddr(), "err", closeErr)
+			} else {
+				s.cfg.Logger.Infow("transport: device disconnected", "auth", mode, "node", nodeID, "err", closeErr)
+			}
+		}
+		_ = conn.Close()
+		return
+	}
+
+	publish := func() { publishWith(res, false) }
 
 	// Do not let a bare TLS handshake displace an existing session.
 	//
@@ -444,7 +501,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if s.registry != nil {
 		if _, exists := s.registry.Get(nodeID); exists {
 			s.cfg.Logger.Debugw("transport: second connection for node; deferring session replacement until first frame",
-				"node", nodeID, "remote", conn.RemoteAddr())
+				"node", nodeID, "remote", raw.RemoteAddr())
 		} else {
 			publish()
 		}
@@ -452,12 +509,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		publish()
 	}
 
-	closeErr = s.readLoop(conn, nodeID, publish)
+	closeErr = s.readLoop(conn, nodeID, publish, nil)
 	if closeErr != nil {
 		if session == nil {
 			// Trial / abandoned connection: it never owned the node's session.
 			s.cfg.Logger.Debugw("transport: connection closed before its first frame (no session published)",
-				"node", nodeID, "remote", conn.RemoteAddr(), "err", closeErr)
+				"node", nodeID, "remote", raw.RemoteAddr(), "err", closeErr)
 		} else {
 			s.cfg.Logger.Infow("transport: device disconnected",
 				"node", nodeID, "err", closeErr)
@@ -467,7 +524,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 }
 
 // readLoop delimits the stream into frames and dispatches them.
-func (s *Server) readLoop(conn net.Conn, nodeID string, onFirstFrame func()) error {
+//
+// identify is non-nil only for the unauthenticated tls mode: the first
+// complete frame must yield a node_id (and publish the session) before it is
+// dispatched. While Identify is pending the first-frame wait is bounded by
+// HandshakeTimeout.
+func (s *Server) readLoop(conn net.Conn, nodeID string, onFirstFrame func(), identify func(h protoframe.Header, payload []byte) (string, error)) error {
 	// buf accumulates bytes until a whole frame (header + payload + optional
 	// CRC) is present. A TCP read boundary means nothing: one Read may return
 	// half a header, and one frame may span many Reads. Treating a Read as a
@@ -475,9 +537,20 @@ func (s *Server) readLoop(conn net.Conn, nodeID string, onFirstFrame func()) err
 	buf := make([]byte, 0, 32*1024)
 	tmp := make([]byte, 16*1024)
 	firstFrame := true
+	waitingIdentify := identify != nil
+
+	// 单向 tls 模式的 unknown-until-first-frame 阶段使用绝对截止时间：
+	// 每次 Read 都重置 now+HandshakeTimeout 会让慢速滴字节无限延长首帧窗口。
+	var firstFrameDeadline time.Time
+	if waitingIdentify && s.cfg.HandshakeTimeout > 0 {
+		firstFrameDeadline = time.Now().Add(s.cfg.HandshakeTimeout)
+	}
 
 	for {
-		if s.cfg.ReadTimeout > 0 {
+		switch {
+		case waitingIdentify && !firstFrameDeadline.IsZero():
+			_ = conn.SetReadDeadline(firstFrameDeadline)
+		case s.cfg.ReadTimeout > 0:
 			_ = conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
 		}
 		n, err := conn.Read(tmp)
@@ -543,7 +616,17 @@ func (s *Server) readLoop(conn net.Conn, nodeID string, onFirstFrame func()) err
 			s.stats.Frames.Add(1)
 			if firstFrame {
 				firstFrame = false
-				if onFirstFrame != nil {
+				if waitingIdentify {
+					id, ierr := identify(h, payload)
+					if ierr != nil {
+						return fmt.Errorf("transport: identify first frame: %w", ierr)
+					}
+					nodeID = id
+					waitingIdentify = false
+					if s.cfg.ReadTimeout == 0 {
+						_ = conn.SetReadDeadline(time.Time{})
+					}
+				} else if onFirstFrame != nil {
 					// A deferred candidate connection replaces the old session
 					// HERE, before its first frame is dispatched. Hello handling
 					// needs the session registered so the HelloAck can be sent

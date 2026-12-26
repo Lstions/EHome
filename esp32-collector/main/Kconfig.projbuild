@@ -51,6 +51,20 @@ menu "EHome Collector Configuration"
                 menus. Disabled: these EHome BLE application components are
                 compiled out (no ble_mgr/ble_ota sources or objects).
 
+        config EHOME_DEVICE_BLE_AUTH_KEY_HEX
+            string "BLE auth key (32 hex chars = 16 bytes; empty = fail-closed)"
+            default ""
+            help
+                Per-device 16-byte BLE local-management auth key as 32 hex
+                characters (lower/upper case). It must equal the backend's
+                device_ble_auth_keys entry for this device's node_id.
+                Inject the real value at build time via an out-of-repo
+                EXTRA_SDKCONFIG_DEFAULTS file; never commit it and never log it.
+                Empty (default) or malformed => the BLE auth provider reports
+                has_key=false and BLE authentication is fail-closed (no
+                handshake, no crash). This is not provisioned over BLE/TLS in
+                this firmware; no cert_store/NVS/certs partition is read.
+
     endmenu
 
     menu "Model Configuration"
@@ -143,14 +157,15 @@ menu "EHome Collector Configuration"
 
     endmenu
 
-    menu "3.0 Device Link (TCP + mTLS)"
+    menu "3.0 Device Link (TCP + TLS 1.3 PSK)"
 
         config EHOME_DEVICE_LINK_ENABLED
-            bool "Enable 3.0 device link (device is TCP client, mTLS)"
+            bool "Enable 3.0 device link (device is TCP client, TLS 1.3 PSK)"
             default y
             help
-                Turns on the 3.0 uplink: tls_esp (mTLS I/O) -> session, where
-                session internally drives link_tcp / link_rx_adapt / rx_pump / wire.
+                Turns on the 3.0 uplink: tls_esp (TLS 1.3 external PSK I/O) ->
+                session, where session internally drives link_tcp /
+                link_rx_adapt / rx_pump / wire.
 
                 ⚠⚠ 2026-10-08（§194）：**默认改为 y**（原 default n）。
 
@@ -162,40 +177,18 @@ menu "EHome Collector Configuration"
                   （不连、不上报、收不到配置，且不报错）。
                 ⇒ 故必须 default y。关掉它现在**只**在"确定不要任何上行"时才有意义。
 
-                NOTE: enabling this does **not** yet make the link usable.
-                Prerequisites (status reviewed 2026-10-07):
-
-                  * SNTP -- **LANDED**.  sntp_mgr is created in
-                    device_link_wiring.c before tls_esp is configured, so
-                    now_epoch is real once the network is up.  With an empty
-                    CONFIG_EHOME_NTP_SERVER it reports DISABLED and does not
-                    pretend to have time; certificate failures are then graded
-                    "self-healing" (retry with backoff) rather than fatal.
-                    (This bullet used to read "SNTP is not landed" -- that was
-                    true when written and became stale; a stale prerequisite
-                    list is worse than none, because it hides real remaining
-                    work behind a list that looks complete.)
-
-                  * Certificate provisioning into an NVS **encrypted**
-                    partition -- **NOT IMPLEMENTED**.  There is no nvs_keys
-                    partition and the guard still yields hard_fatal with no
-                    certs => SESSION_FATAL (deliberately: no retry storm
-                    masking a provisioning gap).  Consequence to be explicit
-                    about: written certs (and the **private key**) sit in NVS
-                    as **plaintext in flash** today.
-
-                  * Framing -- **FIXED** in the same review window.  See below;
-                    it is called out because it was missing from this list
-                    while being the most fatal of the three.
-
-                A prerequisite list is only useful if it is *complete*: the
-                original "Two prerequisites" omitted 3.0 uplink framing, so a
-                build with both of those satisfied still could not complete a
-                handshake.  When you close one item, update this list in the
-                same commit (tools/check_baseline_sync.py guards doc drift).
+                Device authentication is TLS 1.3 external PSK only. The device
+                has no CA, client certificate, private key, cert_store or
+                certs partition; nothing is read from NVS/certs for device
+                identity. The PSK and identity (node_id) come from
+                CONFIG_EHOME_DEVICE_LINK_PSK_HEX injected at build time and
+                must match the backend's /certs/link-psk.keys entry.
+                If the PSK is empty/malformed or node_id is invalid the link
+                does not initiate a TLS connection (fail-closed, local config
+                error). SNTP remains optional for logging/time grading.
 
         config EHOME_DEVICE_LINK_HOST
-            string "Backend host (SNI + certificate CN)"
+            string "Backend host (SNI)"
             depends on EHOME_DEVICE_LINK_ENABLED
             default "192.0.2.1"
             help
@@ -253,45 +246,37 @@ menu "EHome Collector Configuration"
                 by the caller so the session never implicitly allocates a large
                 block.
 
-        config EHOME_DEVICE_LINK_CERT_BYTES
-            int "Max bytes per certificate material"
-            depends on EHOME_DEVICE_LINK_ENABLED
-            default 4096
-            help
-                Per-material cap for ca / cert / key read from NVS.  A blob
-                larger than this is rejected (and reported) rather than accepted
-                by growing the allocation on request.
-
         config EHOME_NTP_SERVER
             string "NTP server (empty = SNTP disabled)"
             depends on EHOME_DEVICE_LINK_ENABLED
             default ""
             help
-                SNTP server used to obtain a trusted wall clock.  mTLS needs it
-                to evaluate certificate notBefore/notAfter: with no NTP the
-                device believes it is 1970, every certificate looks "not yet
-                valid", and the handshake can never succeed (design U6 / K11).
+                SNTP server used to obtain a trusted wall clock for logs/time
+                grading (TLS 1.3 PSK authentication itself does not depend on
+                wall time).
 
                 Empty (the default) puts sntp_mgr straight into DISABLED: no
                 query is ever sent and no time is pretended.  now_epoch then
-                returns 0, tls_guard grades certificate failures as
-                self-healing, and the device degrades instead of lying.
+                returns 0 and the device degrades instead of lying.
 
                 Deliberately NOT defaulted to a public pool: a shipped device
                 must not silently start talking to a third party the operator
                 never chose.  Set it explicitly per deployment.
                 Examples: "pool.ntp.org", "ntp.aliyun.com".
 
-        config EHOME_DEVICE_LINK_NVS_NS
-            string "NVS namespace holding ca/cert/key"
+        config EHOME_DEVICE_LINK_PSK_HEX
+            string "Device link PSK (64 hex chars = 32 bytes; empty = no connection)"
             depends on EHOME_DEVICE_LINK_ENABLED
-            default "eh_tls"
+            default ""
             help
-                Namespace containing three blobs: "ca", "cert", "key" (PEM).
-                The design specifies an NVS **encrypted** partition for these;
-                that partition is not implemented yet, so provisioning currently
-                has to be done manually.  Missing material is reported and leads
-                to SESSION_FATAL.
+                Per-device 32-byte external PSK as exactly 64 hex characters
+                (lower/upper case, no prefix/whitespace). It is the TLS 1.3
+                external PSK for this device and must match the backend's
+                /certs/link-psk.keys entry for the same identity (node_id).
+                Inject the real value at build time via an out-of-repo
+                EXTRA_SDKCONFIG_DEFAULTS file; never commit it and never log it.
+                Empty (default) or malformed => no TLS connection is initiated
+                (fail-closed, local config error; no cert/TLS1.2 fallback).
 
         # ⭐ 2026-10-08（§194）：EHOME_DEVICE_LINK_MQTT_FALLBACK **已删除**。
         #   MQTT 已彻底移除（用户明令）⇒ 不存在"兜底给谁"这个问题。

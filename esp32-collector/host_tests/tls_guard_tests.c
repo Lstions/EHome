@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "tls_guard.h"
 
@@ -330,6 +331,41 @@ static void test_esp_error_end_to_end_recoverable(void)
     CHECK(a != TLS_ACTION_FATAL, "**绝不能 FATAL**（否则 K11：设备永久失联）");
 }
 
+/* ============ 14. PSK 认证失败分级：对端拒绝 -> RETRY_BACKOFF（绝不 FATAL） ============ */
+static void test_psk_auth_failure_is_retry_backoff(void)
+{
+    CHECK(tls_guard_classify(true, TLS_FAIL_PSK_AUTH) == TLS_ACTION_RETRY_BACKOFF,
+          "时间可信时 PSK 认证失败应退避重试");
+    CHECK(tls_guard_classify(false, TLS_FAIL_PSK_AUTH) == TLS_ACTION_RETRY_BACKOFF,
+          "时间不可信时 PSK 认证失败同样应退避重试");
+    CHECK(tls_guard_classify(true, TLS_FAIL_PSK_AUTH) != TLS_ACTION_FATAL,
+          "PSK 认证失败绝不能永久放弃（dummy/错误 key 场景需可恢复）");
+    CHECK(strcmp(tls_failure_name(TLS_FAIL_PSK_AUTH), "PSK_AUTH") == 0,
+          "PSK 失败类别名应为 PSK_AUTH");
+
+    /* 对端拒绝握手（alert/握手失败/版本不兼容）-> PSK_AUTH */
+    CHECK(tls_guard_reduce_esp_error(TLS_ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED, 0, 0)
+              == TLS_FAIL_PSK_AUTH,
+          "mbedtls 握手失败（无 cert_flags）应归 PSK_AUTH");
+    CHECK(tls_guard_reduce_esp_error(TLS_ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED,
+                                     TLS_MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE, 0)
+              == TLS_FAIL_PSK_AUTH,
+          "对端 alert 应归 PSK_AUTH");
+    CHECK(tls_guard_reduce_esp_error(0, TLS_MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION, 0)
+              == TLS_FAIL_PSK_AUTH,
+          "TLS1.2 客户端被拒（bad protocol version）应归 PSK_AUTH");
+    CHECK(tls_guard_reduce_esp_error(0, TLS_MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE, 0)
+              == TLS_FAIL_PSK_AUTH,
+          "套件/握手失败应归 PSK_AUTH");
+
+    /* 本地 PSK 配置失败 -> CONFIG（FATAL；重试无用） */
+    CHECK(tls_guard_reduce_esp_error(TLS_ESP_ERR_MBEDTLS_SSL_CONF_PSK_FAILED, 0, 0)
+              == TLS_FAIL_CONFIG,
+          "本地 conf_psk 失败应归 CONFIG");
+    CHECK(tls_guard_classify(true, TLS_FAIL_CONFIG) == TLS_ACTION_FATAL,
+          "本地配置失败应为 FATAL");
+}
+
 int main(void)
 {
     test_time_trusted_bounds();
@@ -345,6 +381,7 @@ int main(void)
     test_reduce_then_classify_integration();
     test_reduce_covers_all_types();
     test_field_scenario_without_sntp();
+    test_psk_auth_failure_is_retry_backoff();
 
     if (s_failures) { printf("tls_guard_tests: %d FAILURE(S)\n", s_failures); return 1; }
     printf("tls_guard_tests: all checks passed\n");

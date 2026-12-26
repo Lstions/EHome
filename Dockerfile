@@ -4,6 +4,11 @@
 # ── Stage 1: Backend build ──────────────────────────────────────────────
 FROM golang:1.27.3-alpine AS backend-builder
 
+# The PSK device-auth strategy (internal/deviceauth/psktls) uses cgo against
+# OpenSSL 3.x (TLS 1.3 external PSK has no Go crypto/tls API), so the builder
+# needs gcc/musl-headers, OpenSSL headers/libs and pkg-config for cgo.
+RUN apk --no-cache add build-base openssl-dev pkgconf && rm -rf /var/cache/apk/*
+
 # Go 模块代理：默认官方代理，保证 GitHub Actions 等海外 CI 直连可用；
 # 国内网络本地构建时覆盖：docker build --build-arg GOPROXY=https://goproxy.cn,direct .
 ARG GOPROXY=https://proxy.golang.org,direct
@@ -30,7 +35,7 @@ RUN sed -i \
       -e "s/\"commit\": \"\"/\"commit\": \"${GIT_COMMIT}\"/" \
       -e "s/\"build_time\": \"\"/\"build_time\": \"${BUILD_TIME}\"/" \
       ./internal/buildinfo/release.json
-RUN CGO_ENABLED=0 GOOS=linux go build -buildvcs=false \
+RUN CGO_ENABLED=1 GOOS=linux go build -buildvcs=false \
     -ldflags="-X main.buildCommit=${GIT_COMMIT} -X main.buildTime=${BUILD_TIME}" \
     -o ehome-server ./cmd/server/
 # 主机运维 CLI (BMS 页慢修复 §1.4): 部署维护窗口需要
@@ -101,7 +106,8 @@ LABEL org.opencontainers.image.revision=${GIT_COMMIT} \
       org.opencontainers.image.title="EHomeSystem" \
       org.opencontainers.image.description="EHome backend + web (built from git archive of main)"
 
-RUN apk --no-cache add ca-certificates tzdata && rm -rf /var/cache/apk/*
+# Runtime libraries for the cgo-linked ehome-server (OpenSSL 3.x shared libs).
+RUN apk --no-cache add ca-certificates tzdata libssl3 libcrypto3 && rm -rf /var/cache/apk/*
 
 WORKDIR /app
 COPY --from=backend-builder /app/ehome-server .

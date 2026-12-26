@@ -18,6 +18,17 @@ control:
   # diagnostics service is implemented.
   raw_diagnostics_enabled: false
 # 证书轮换与 BLE 鉴权密钥服务（仅 config.yaml，不新增 EHOME_* 环境变量）。
+# 3.0 设备链路认证（2026-12-27）：默认 auth_mode=psk（TLS 1.3 external PSK）；
+# 也可显式 tls（单向证书、不认证设备）或 mtls（双向证书，需 client CA）。
+# 旧 mTLS 配置升级必须显式写 auth_mode: mtls；缺省按 psk 且缺 psk_file 会启动失败。
+# psk_file 仅从 config.yaml 配置（文件 0600，每行 node_id=<64 位 hex>，不含 key 打印）。
+# device:
+#   addr: ":8443"
+#   auth_mode: psk
+#   psk_file: /certs/link-psk.keys
+#   cert_file: /certs/server.crt   # tls/mtls 必填（保留）
+#   key_file: /certs/server.key    # tls/mtls 必填（保留）
+#   client_ca_file: /certs/ca.pem  # mtls 必填（client_ca_files 仍合并）
 # 未配置 device.client_ca_file(s) 且未配置 cert.trusted_ca_files 时服务以 API-only
 # 启动（BLE 密钥/库存可用），但证书 Import/Issue fail-closed（503 cert_trust_unconfigured）。
 # 完整说明与双 CA 轮换示例见 docs/设计/证书轮换方案-2026-10-18.md §6。

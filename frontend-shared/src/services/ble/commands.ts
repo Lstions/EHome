@@ -174,8 +174,13 @@ export function decodeDeviceInfo(reader: TlvReader): DeviceInfo {
     uptimeSec: reader.getVarint(INFO_FIELDS.uptimeSec, 0),
     wifiState: reader.getVarint(INFO_FIELDS.wifiState, 0),
     linkState: reader.getVarint(INFO_FIELDS.linkState, 0),
-    certActiveSlot: reader.getVarint(INFO_FIELDS.certActiveSlot, 0),
-    certEpoch: reader.getVarint(INFO_FIELDS.certEpoch, 0),
+    // 字段 16/17 仅旧证书固件上报；纯 PSK 固件不发即 undefined（页面据此隐藏证书 UI）。
+    certActiveSlot: reader.has(INFO_FIELDS.certActiveSlot)
+      ? reader.getVarint(INFO_FIELDS.certActiveSlot, 0)
+      : undefined,
+    certEpoch: reader.has(INFO_FIELDS.certEpoch)
+      ? reader.getVarint(INFO_FIELDS.certEpoch, 0)
+      : undefined,
     nvsFreeEntries: reader.getVarint(INFO_FIELDS.nvsFreeEntries, 0),
     // 字段 19/20 是方案新增：旧固件不发即 undefined，页面据此禁用 BLE 升级。
     hwProfile: reader.has(INFO_FIELDS.hwProfile) ? reader.getString(INFO_FIELDS.hwProfile, '') : undefined,

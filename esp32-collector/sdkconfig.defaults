@@ -207,6 +207,17 @@ CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=8192
 #   而 OUT 也是一笔连续内部 RAM。IN/OUT 分开设正是因为两者需求差 4 倍。
 
 # ============================================================================
+# Device link: TLS 1.3 external PSK only (no certificates on the device)
+# ============================================================================
+# esp_tls needs PSK verification and mbedTLS must actually compile TLS 1.3
+# (plus its PSK key-exchange modes); tls_esp.c has a compile-time #error if
+# any of these are missing so the stack can never silently fall back to TLS 1.2.
+CONFIG_ESP_TLS_PSK_VERIFICATION=y
+CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
+CONFIG_MBEDTLS_SSL_TLS1_3_KEXM_PSK=y
+CONFIG_MBEDTLS_SSL_TLS1_3_KEXM_PSK_EPHEMERAL=y
+
+# ============================================================================
 # Bootloader rollback protection（M3a/T3a.1，2026-11-18：由 n 改为 y）
 # ============================================================================
 #
@@ -301,4 +312,3 @@ CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
 # 启动时不延迟：sntp_mgr 决定**何时**发起（网络就绪后），
 # 不需要 lwip 自己再等一轮。
 CONFIG_LWIP_SNTP_STARTUP_DELAY=n
-

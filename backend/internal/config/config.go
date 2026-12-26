@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"ehome/backend/internal/deviceauth"
 	"ehome/backend/pkg/frame"
 
 	"gopkg.in/yaml.v3"
@@ -157,16 +158,35 @@ func (c *Config) TelemetrySettings() TelemetryConfig {
 // skipped, because "I enabled it and nothing listens" is indistinguishable
 // from "the device cannot connect" once you are debugging at 3am.
 type DeviceConfig struct {
-	// Enabled 表示「本次进程是否启动 3.0 mTLS 监听」。
+	// Enabled 表示「本次进程是否启动 3.0 设备监听」。
 	//
-	// **它不是配置项**（yaml:"-"）：2026-11-14 起由「证书三件套是否齐全」推导
-	// （见 Load）。删除了 EHOME_DEVICE_ENABLED 与 device.enabled：
+	// **它不是配置项**（yaml:"-"）：由「有 device 配置且 addr 非空」推导（见 Load）。
+	// 是否真能启动由 Validate 按 auth_mode 校验材料是否齐全决定，不再以证书
+	// 三件套推导（否则 PSK 配置会被误判为“未配置”而静默不监听）。
+	// 删除了 EHOME_DEVICE_ENABLED 与 device.enabled：
 	// 默认 false + 需要手设 true 的后果是「新部署节点永远离线且无报错」，
 	// 而这恰恰是 11-13 复盘里真实发生过的静默失败。
 	Enabled bool `yaml:"-"`
 
 	// Addr is the listen address, e.g. ":8443" (design §4.1 default port).
 	Addr string `yaml:"addr"`
+
+	// AuthMode selects the device authentication strategy:
+	//   psk  (default when omitted): TLS 1.3 external PSK; requires PSKFile.
+	//   tls  : server certificate only; the device is NOT authenticated
+	//          (node_id is self-reported from the first frame).
+	//   mtls : server + verified client certificate; requires CertFile, KeyFile
+	//          and at least one client CA file.
+	// Missing auth_mode defaults to psk. Legacy mTLS deployments must add
+	// auth_mode: mtls explicitly after upgrading; otherwise startup fails
+	// closed on the missing psk_file.
+	AuthMode string `yaml:"auth_mode"`
+
+	// PSKFile holds the psk identity->32-byte key file (line format
+	// node_id=<64 hex chars>) for auth_mode=psk. It is read once at startup;
+	// missing/empty/malformed files fail startup. PSK material is only taken
+	// from config.yaml (no environment variable override).
+	PSKFile string `yaml:"psk_file"`
 
 	// CertFile / KeyFile are the server certificate chain and private key.
 	CertFile string `yaml:"cert_file"`
@@ -187,6 +207,21 @@ type DeviceConfig struct {
 	// 0 means "use the built-in default".
 	ReadTimeoutSec  int `yaml:"read_timeout_sec"`
 	WriteTimeoutSec int `yaml:"write_timeout_sec"`
+}
+
+// IsConfigured reports whether any device listener setting is present.
+//
+// "Any setting" includes addr, auth_mode, psk_file, certificate/CA paths and
+// timeouts: a partial configuration must be rejected visibly instead of
+// silently leaving the listener off.
+func (d DeviceConfig) IsConfigured() bool {
+	return strings.TrimSpace(d.Addr) != "" ||
+		strings.TrimSpace(d.AuthMode) != "" ||
+		strings.TrimSpace(d.PSKFile) != "" ||
+		strings.TrimSpace(d.CertFile) != "" ||
+		strings.TrimSpace(d.KeyFile) != "" ||
+		len(d.EffectiveClientCAFiles()) > 0 ||
+		d.ReadTimeoutSec != 0 || d.WriteTimeoutSec != 0
 }
 
 // Validate refuses a partially configured listener.
@@ -215,18 +250,24 @@ func (d DeviceConfig) EffectiveClientCAFiles() []string {
 }
 
 func (d DeviceConfig) Validate() error {
-	if !d.Enabled && d.CertFile == "" && d.KeyFile == "" && len(d.EffectiveClientCAFiles()) == 0 {
+	if !d.IsConfigured() {
 		return nil // 完全没配：不监听（合法）
 	}
-	if d.Addr == "" {
-		return fmt.Errorf("device.addr is required when device mTLS material is configured")
+	if strings.TrimSpace(d.Addr) == "" {
+		return fmt.Errorf("device.addr is required when device settings are configured")
 	}
-	if d.CertFile == "" || d.KeyFile == "" {
-		return fmt.Errorf("device.cert_file and device.key_file are required when device mTLS material is configured")
+	mode, err := deviceauth.ResolveMode(d.AuthMode)
+	if err != nil {
+		return fmt.Errorf("device: %w", err)
 	}
-	if len(d.EffectiveClientCAFiles()) == 0 {
-		return fmt.Errorf("device.client_ca_file (or device.client_ca_files) is required when device mTLS material is configured " +
-			"(a device listener without client verification is not mTLS)")
+	if err := (deviceauth.Config{
+		Mode:          mode,
+		CertFile:      d.CertFile,
+		KeyFile:       d.KeyFile,
+		ClientCAFiles: d.EffectiveClientCAFiles(),
+		PSKFile:       d.PSKFile,
+	}).Validate(); err != nil {
+		return fmt.Errorf("device: %w", err)
 	}
 	return nil
 }
@@ -468,10 +509,10 @@ func Load() *Config {
 	// Override with environment variables (highest priority)
 	overrideWithEnv(cfg)
 
-	// 设备监听 = 「证书三件套齐全」。没有 enabled 开关，也就没有「忘了开」：
-	// 部分配置（例如只给 cert/key 没给 CA）会被 Validate 拒绝 —— 半配置的 mTLS
-	// 比不监听更危险。
-	cfg.Device.Enabled = cfg.Device.CertFile != "" && cfg.Device.KeyFile != "" && len(cfg.Device.EffectiveClientCAFiles()) > 0
+	// 设备监听 = 「有 device 配置且 addr 非空」。没有 enabled 开关，也就没有
+	// 「忘了开」：具体材料是否齐全由 Validate/启动加载按 auth_mode 判定并报错，
+	// 半配置不会被静默跳过（也不会仅凭证书三件套把 PSK 配置误判成未配置）。
+	cfg.Device.Enabled = cfg.Device.IsConfigured() && strings.TrimSpace(cfg.Device.Addr) != ""
 
 	return cfg
 }

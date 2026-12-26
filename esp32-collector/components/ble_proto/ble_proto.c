@@ -5,8 +5,7 @@
  * 设计约束（对应方案 §6.2/§6.3 与协调定稿）：
  * 1. **并发最多 1 条命令**：所有入口都在 NimBLE host 任务里同步执行，
  *    因此不做队列/锁；重组状态天然串行。
- * 2. **不申请整包大缓存**：证书走 cert_store 的流式写入，本层只透传
- *    `offset + data`；重组缓冲 2 KB 是**请求消息**上限（§6.3「设置最大消息尺寸」）。
+ * 2. **不申请整包大缓存**：重组缓冲 2 KB 是**请求消息**上限（§6.3「设置最大消息尺寸」）。
  * 3. **所有输入都校验**：长度/偏移/序号/总长/字段 wire type；任何不合规
  *    ⇒ 丢弃 + ERROR 响应（能定位 opcode 时），绝不「猜着执行」。
  * 4. **错误可诊断**：响应带短错误码（unauthorized / invalid_param / frag /
@@ -324,7 +323,7 @@ static int hex_nibble(uint8_t c)
     return -1;
 }
 
-/** 解析 64 个 hex 字符 → 32 字节（CERT_BEGIN 的 sha256 字段）。 */
+/** 解析 64 个 hex 字符 → 32 字节（OTA_BEGIN 的 sha256 字段）。 */
 static bool parse_sha256_hex(const uint8_t *hex, size_t len, uint8_t out[32])
 {
     if (len != 64 || hex == NULL) {
@@ -487,8 +486,6 @@ static void cmd_get_info(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
         frame_encode_varint(&r.enc, 13, info.uptime_sec) != FRAME_OK ||
         frame_encode_varint(&r.enc, 14, info.wifi_state) != FRAME_OK ||
         frame_encode_varint(&r.enc, 15, info.link_state) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 16, info.cert_active_slot) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 17, info.cert_epoch) != FRAME_OK ||
         frame_encode_varint(&r.enc, 18, info.nvs_free_entries) != FRAME_OK ||
         frame_encode_string(&r.enc, 19, info.hw_profile) != FRAME_OK ||
         frame_encode_string(&r.enc, 20, info.fw_elf_sha256) != FRAME_OK) {
@@ -668,135 +665,6 @@ static void cmd_set_link_cfg(ble_proto_t *p, uint32_t req_id, const uint8_t *fra
     }
     /* applied=0 表示已保存但链路尚未重连成功（§6.3：连接失败不收回配置）。 */
     if (frame_encode_varint(&r.enc, 4, applied ? 1u : 0u) != FRAME_OK) {
-        r.overflow = true;
-    }
-    resp_send(&r);
-}
-
-/* --- 0x20 CERT_BEGIN --- */
-static void cmd_cert_begin(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
-                           size_t len)
-{
-    uint32_t total_len = 0;
-    if (!find_varint(frame, len, 2, &total_len) || total_len == 0 ||
-        total_len > BLE_PROTO_MAX_CERT_LEN) {
-        reply_error(p, BLE_OP_CERT_BEGIN, req_id, "invalid_param");
-        return;
-    }
-
-    const uint8_t *sha_hex = NULL;
-    size_t sha_hex_len = 0;
-    if (!find_bytes(frame, len, 3, &sha_hex, &sha_hex_len)) {
-        reply_error(p, BLE_OP_CERT_BEGIN, req_id, "invalid_param");
-        return;
-    }
-    uint8_t sha256[32];
-    if (!parse_sha256_hex(sha_hex, sha_hex_len, sha256)) {
-        reply_error(p, BLE_OP_CERT_BEGIN, req_id, "invalid_param");
-        return;
-    }
-
-    uint32_t slot_hint = 0xFFu;  /* 缺省让 cert_store 自己选非激活槽 */
-    (void)find_varint(frame, len, 4, &slot_hint);
-
-    esp_err_t err = (p->cfg.ops.cert_begin != NULL)
-                        ? p->cfg.ops.cert_begin(p->cfg.ops.ctx, total_len, sha256,
-                                                (uint8_t)slot_hint)
-                        : ESP_ERR_NOT_SUPPORTED;
-    memset(sha256, 0, sizeof sha256);
-
-    ble_resp_t r;
-    resp_begin(&r, p, BLE_OP_CERT_BEGIN, req_id, err == ESP_OK, BLE_F_ERROR);
-    if (err != ESP_OK) {
-        resp_error(&r, err_code(err));
-    }
-    resp_send(&r);
-}
-
-/* --- 0x21 CERT_DATA --- */
-static void cmd_cert_data(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
-                          size_t len)
-{
-    uint32_t offset = 0;
-    if (!find_varint(frame, len, 2, &offset) || offset >= BLE_PROTO_MAX_CERT_LEN) {
-        reply_error(p, BLE_OP_CERT_DATA, req_id, "invalid_param");
-        return;
-    }
-    const uint8_t *data = NULL;
-    size_t data_len = 0;
-    if (!find_bytes(frame, len, 3, &data, &data_len) || data_len == 0 ||
-        data_len > BLE_PROTO_MAX_CERT_CHUNK) {
-        reply_error(p, BLE_OP_CERT_DATA, req_id, "invalid_param");
-        return;
-    }
-    if ((uint64_t)offset + data_len > BLE_PROTO_MAX_CERT_LEN) {
-        reply_error(p, BLE_OP_CERT_DATA, req_id, "invalid_param");
-        return;
-    }
-
-    esp_err_t err = (p->cfg.ops.cert_write != NULL)
-                        ? p->cfg.ops.cert_write(p->cfg.ops.ctx, offset, data, data_len)
-                        : ESP_ERR_NOT_SUPPORTED;
-
-    ble_resp_t r;
-    resp_begin(&r, p, BLE_OP_CERT_DATA, req_id, err == ESP_OK, BLE_F_ERROR);
-    if (err != ESP_OK) {
-        resp_error(&r, err_code(err));
-    }
-    resp_send(&r);
-}
-
-/* --- 0x22 CERT_COMMIT --- */
-static void cmd_cert_commit(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
-                            size_t len)
-{
-    (void)frame;
-    (void)len;
-    uint8_t  active_slot = 0xFFu;
-    uint32_t epoch = 0;
-    esp_err_t err = (p->cfg.ops.cert_commit != NULL)
-                        ? p->cfg.ops.cert_commit(p->cfg.ops.ctx, &active_slot, &epoch)
-                        : ESP_ERR_NOT_SUPPORTED;
-
-    ble_resp_t r;
-    resp_begin(&r, p, BLE_OP_CERT_COMMIT, req_id, err == ESP_OK, BLE_F_ERROR);
-    if (err != ESP_OK) {
-        resp_error(&r, err_code(err));
-        resp_send(&r);
-        return;
-    }
-    if (frame_encode_varint(&r.enc, 4, active_slot) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 5, epoch) != FRAME_OK) {
-        r.overflow = true;
-    }
-    resp_send(&r);
-}
-
-/* --- 0x23 CERT_STATUS --- */
-static void cmd_cert_status(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
-                            size_t len)
-{
-    (void)frame;
-    (void)len;
-    ble_cert_status_t st;
-    memset(&st, 0, sizeof st);
-    esp_err_t err = (p->cfg.ops.cert_status != NULL)
-                        ? p->cfg.ops.cert_status(p->cfg.ops.ctx, &st)
-                        : ESP_ERR_NOT_SUPPORTED;
-
-    ble_resp_t r;
-    resp_begin(&r, p, BLE_OP_CERT_STATUS, req_id, err == ESP_OK, BLE_F_ERROR);
-    if (err != ESP_OK) {
-        resp_error(&r, err_code(err));
-        resp_send(&r);
-        return;
-    }
-
-    if (frame_encode_varint(&r.enc, 10, st.slot_a_state) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 11, st.slot_b_state) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 12, st.active_slot) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 13, st.epoch) != FRAME_OK ||
-        frame_encode_varint(&r.enc, 14, st.legacy_nvs) != FRAME_OK) {
         r.overflow = true;
     }
     resp_send(&r);
@@ -1094,9 +962,6 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
         case BLE_OP_WIFI_SCAN:
         case BLE_OP_WIFI_SET:
         case BLE_OP_SET_LINK_CFG:
-        case BLE_OP_CERT_BEGIN:
-        case BLE_OP_CERT_DATA:
-        case BLE_OP_CERT_COMMIT:
         case BLE_OP_REBOOT:
         case BLE_OP_FACTORY_RESET:
             reply_error(p, op, req_id, "busy");
@@ -1115,10 +980,6 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
     case BLE_OP_WIFI_SET:      cmd_wifi_set(p, req_id, frame, len); break;
     case BLE_OP_GET_LINK_CFG:  cmd_get_link_cfg(p, req_id, frame, len); break;
     case BLE_OP_SET_LINK_CFG:  cmd_set_link_cfg(p, req_id, frame, len); break;
-    case BLE_OP_CERT_BEGIN:    cmd_cert_begin(p, req_id, frame, len); break;
-    case BLE_OP_CERT_DATA:     cmd_cert_data(p, req_id, frame, len); break;
-    case BLE_OP_CERT_COMMIT:   cmd_cert_commit(p, req_id, frame, len); break;
-    case BLE_OP_CERT_STATUS:   cmd_cert_status(p, req_id, frame, len); break;
     case BLE_OP_REBOOT:        cmd_reboot(p, req_id, frame, len); break;
     case BLE_OP_FACTORY_RESET: cmd_factory_reset(p, req_id, frame, len); break;
     case BLE_OP_OTA_BEGIN:     cmd_ota_begin(p, req_id, frame, len); break;

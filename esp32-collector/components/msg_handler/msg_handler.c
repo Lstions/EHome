@@ -37,7 +37,6 @@ extern void handler_writecmd_process(frame_decoder_t *dec);
 extern void handler_writecmd_process_scan(frame_decoder_t *dec);
 extern void handler_writecmd_process_query(frame_decoder_t *dec);
 extern void handler_data_process_ota(frame_decoder_t *dec);
-extern void handler_cert_process(frame_decoder_t *dec);
 
 /* === DMA pool injection === */
 
@@ -216,7 +215,6 @@ MSG_ROUTE(hello_ack, handler_hello_process_ack)
 MSG_ROUTE(query_resources, handler_config_process_query_resources)
 MSG_ROUTE(periph_cmd, handler_periph_process)
 MSG_ROUTE(diag_ack, handler_diag_process_ack)
-MSG_ROUTE(cert_push, handler_cert_process)
 
 #undef MSG_ROUTE
 
@@ -234,11 +232,10 @@ static const disp_route_t s_msg_routes[] = {
     { MSG_QUERY_RESOURCES, route_query_resources, "query_resources" },
     { MSG_PERIPH_CMD,      route_periph_cmd,      "periph_cmd"      },
     { MSG_DIAG_ACK,        route_diag_ack,        "diag_ack"        },
-    { MSG_CERT_PUSH,       route_cert_push,       "cert_push"       },
 };
 
 /* 条数是**手写**的：新增一种消息却忘了加行，编译期就红（而不是静默进 default）。 */
-_Static_assert(sizeof(s_msg_routes) / sizeof(s_msg_routes[0]) == 14,
+_Static_assert(sizeof(s_msg_routes) / sizeof(s_msg_routes[0]) == 13,
                "路由表必须覆盖 msg_handler 认识的每一种消息（新增类型请同时加行）");
 
 void msg_handler_process(const uint8_t *data, size_t len)

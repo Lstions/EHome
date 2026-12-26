@@ -61,8 +61,8 @@ static void test_should_erase_accepts_whitelisted(void)
  * 为什么最要紧：恒 true 会把**用户不该丢的**命名空间一起擦掉 —— 破坏性。 */
 static void test_should_erase_rejects_others(void)
 {
-    CHECK(!factory_reset_namespace_should_erase("eh_tls"),
-          "证书命名空间 eh_tls **不在**白名单 ⇒ 不得擦（擦了就再也连不上后端）");
+    CHECK(!factory_reset_namespace_should_erase("phy"),
+          "射频校准命名空间 phy 不在白名单 ⇒ 不得擦（丢了会影响射频校准）");
     CHECK(!factory_reset_namespace_should_erase("crash"),
           "崩溃记录不在白名单 ⇒ 不得擦");
     CHECK(!factory_reset_namespace_should_erase("wifi_mgr"),

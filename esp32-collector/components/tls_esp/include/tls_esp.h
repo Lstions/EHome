@@ -1,34 +1,26 @@
 /**
  * @file tls_esp.h
- * @brief 真 esp_tls 的薄适配：把 esp_tls 接成 link_tcp_io_t 的实现
+ * @brief 真 esp_tls 的薄适配：把 esp_tls 接成 link_tcp_io_t 的实现（TLS 1.3 external PSK）
  *
- * ## 这一层做什么
- * 前面几层已经把"判定"与"翻译"都做成可宿主测试的纯函数：
- *   - tls_io              : esp_tls 裸返回值 -> 四态归约（§56）
- *   - tls_link_adapt      : 四态 -> link_tcp_io_t 的 int 约定（§58）
- *   - tls_guard [+ reduce]: 时间可信性 + 失败分级 -> 下一步动作（§52/§54）
+ * 设备链路认证为纯 TLS 1.3 external PSK：
+ *   - 不加载 CA / 客户端证书 / 私钥，不回退 TLS 1.2；
+ *   - PSK 与 identity（node_id）由调用方提供（main/device_link_wiring.c 从
+ *     构建期 CONFIG_EHOME_DEVICE_LINK_PSK_HEX 解析）；
+ *   - PSK 配置缺失/非法 ⇒ 本地配置错误（hard_fatal=true），不发起握手；
+ *   - 对端拒绝 PSK/identity/版本/套件 ⇒ TLS_FAIL_PSK_AUTH，可重试退避。
  *
- * 本层**只做三件事**，尽量不引入新判断：
- *   1. 调 esp_tls（init / conn_new_sync / read / write / destroy）；
- *   2. 把裸返回值交给上面三层去判；
- *   3. 把 hard_fatal / 连接句柄如实交回给 link_tcp。
+ * ## 编译期护栏
+ * 本文件在 IDF 未开启 CONFIG_ESP_TLS_PSK_VERIFICATION 或
+ * CONFIG_MBEDTLS_SSL_PROTO_TLS1_3 时直接 #error：esp_tls 在缺少 TLS1.3 时
+ * 只会告警后回退默认版本，绝不能让它静默回退 TLS 1.2。
  *
  * ## ⚠ 为什么"不做前置阻断"是有意的
- * `tls_guard` 的定位是**失败【后】归因**，不是前置闸门：
- * 时间不可信只说明"证书类失败很可能是 1970 造成的"，不说明"一定连不上"
- * （例如服务端根本没要求校验时间、或失败原因其实是网络）。
- * ⇒ 先尝试，失败后再按 (time_trusted, failure) 分类。
- * 若一上来就因"时间不可信"拒绝连接，反而会把**本来能通**的路径挡死。
- *
- * ## hard_fatal 的语义（设计 §4.2）
- *   true  -> 重试无意义（证书真不对 / 本地配置缺失），上层应停止盲目退避
- *   false -> 可重试（网络问题，**以及"时间不可信"**）
- *
- * ⭐ 最要紧的一条：**时间不可信导致的证书失败必须 hard_fatal=false**。
- * 报 true 就是 K11（设备永久放弃，而它其实只要校个时就能自愈）。
+ * tls_guard 的定位是失败【后】归因，不是前置闸门。PSK 握手是否成功仍由
+ * esp_tls 尝试后按错误类别分级：网络/对端拒绝 PSK → 退避重试；
+ * 本地配置缺失/PSK 非法 → FATAL（重试无用）。
  *
  * 本组件依赖 IDF（esp_tls / esp_log），**不参与宿主测试**；
- * 它的判断部分已尽量下沉到上述可测层。
+ * 其纯配置判定在 tls_esp_config.c（可宿主测试）。
  */
 #ifndef EHOME_TLS_ESP_H
 #define EHOME_TLS_ESP_H
@@ -38,34 +30,25 @@
 #include <stdint.h>
 
 #include "link_tcp.h"
+#include "tls_esp_config.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** 证书材料。全部为 PEM 文本；长度含结尾 NUL 与否不限（esp_tls 按长度解析）。 */
+/** 连接配置（纯 TLS 1.3 external PSK）。 */
 typedef struct {
-    const unsigned char *ca_pem;      size_t ca_len;       /* 服务端 CA（必填）*/
-    const unsigned char *cert_pem;    size_t cert_len;     /* 客户端证书（mTLS 必填）*/
-    const unsigned char *key_pem;     size_t key_len;      /* 客户端私钥（mTLS 必填）*/
-} tls_esp_certs_t;
-
-/** 连接配置。 */
-typedef struct {
-    const char *host;        /* 后端主机名（同时用于 SNI 与证书 CN 校验）*/
+    const char *host;        /* 后端主机名（用于 SNI；无证书校验）*/
     uint16_t    port;        /* 设备端口，设计建议 8443 */
     int         timeout_ms;  /* 连接超时；<=0 表示用底层 socket 默认 */
 
-    tls_esp_certs_t certs;
+    /* TLS 1.3 external PSK；指针/字符串生命周期由调用方保证到连接结束。 */
+    const uint8_t *psk;
+    size_t         psk_len;
+    const char    *psk_identity;
 
     /** 时间源（注入）。返回 Unix 秒；**取不到返回 0**（= 不可信，不在此钳制）。
-     *  为什么要注入：a) 宿主/仿真可替；b) 把"时间从哪来"与"怎么判"解耦 ——
-     *  判定逻辑在 tls_guard（可测），这里只负责取数。
-     *
-     *  ⚠ 括号里原写"（SNTP 尚未落地）"，**已过期**：SNTP 已落地
-     *  （components/sntp_mgr，由 main/device_link_wiring.c 在配置 tls_esp
-     *  **之前**创建，注入的就是它）。注入的理由本身仍然成立 —— 它使本模块
-     *  不依赖具体时间源，宿主测试可给任意时间。 */
+     *  PSK 认证本身不依赖墙上时间；保留该注入点用于既有 tls_guard 分级/日志。 */
     uint64_t (*now_epoch)(void);
 } tls_esp_config_t;
 
@@ -75,21 +58,20 @@ typedef struct tls_esp_conn tls_esp_conn_t;
 /** 取本模块用的 link_tcp_io_t 实现（无状态，可直接传给 link_tcp_config_t.io）。 */
 const link_tcp_io_t *tls_esp_io(void);
 
-/** 创建配置对象（复制 cfg；证书缓冲需在连接生命周期内保持有效）。 */
+/** 创建配置对象（复制 cfg；psk/identity 缓冲需在连接生命周期内保持有效）。 */
 tls_esp_config_t *tls_esp_config_new(const tls_esp_config_t *cfg);
 void tls_esp_config_free(tls_esp_config_t *cfg);
 
 /**
- * 建立 mTLS 连接（也是 link_tcp_io_t.connect 的实现）。
+ * 建立 TLS 1.3 PSK 连接（也是 link_tcp_io_t.connect 的实现）。
  * @param io_ctx     由 tls_esp_config_new 得到的配置
  * @param hard_fatal 输出：true = 重试无意义
  * @return 句柄；失败返回 NULL（此时 *hard_fatal 已按 tls_guard 的判定填好）
  *
  * 失败路径：
- *   - 配置缺失（无 CA / 无客户端证书）-> hard_fatal = **true**（重试不会长出证书）
- *   - 证书类失败且**时间不可信**       -> hard_fatal = **false**（先校时可自愈）
- *   - 证书类失败且时间可信             -> hard_fatal = **true**
- *   - 网络 / 未归类错误                -> hard_fatal = **false**（退避重试）
+ *   - 本地配置缺失/PSK 长度非 32/identity 空或非法 -> hard_fatal = **true**
+ *   - 对端拒绝 PSK/identity/版本/套件（TLS_FAIL_PSK_AUTH）-> hard_fatal = **false**
+ *   - 网络 / 超时 / 未归类错误 -> hard_fatal = **false**（退避重试）
  */
 void *tls_esp_connect(void *io_ctx, bool *hard_fatal);
 
@@ -107,8 +89,7 @@ typedef struct {
     uint32_t connects_ok;
     uint32_t connects_failed;
     uint32_t connects_hard_fatal;
-    uint32_t connects_soft;        /* 失败但可重试（含"时间不可信"）*/
-    uint32_t cert_fail_while_time_untrusted;  /* ⭐ K11 现场计数（应 >0 且不致命）*/
+    uint32_t connects_soft;        /* 失败但可重试 */
 } tls_esp_stats_t;
 
 void tls_esp_get_stats(tls_esp_stats_t *out);

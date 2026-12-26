@@ -16,7 +16,7 @@ import (
 	"os"
 	"time"
 
-	"ehome/backend/internal/transport"
+	"ehome/backend/internal/deviceauth"
 )
 
 // x509.go -- trust-bundle loading, bundle validation and (optional) server-side
@@ -201,7 +201,7 @@ func validateBundle(caPEM, certPEM, keyPEM []byte, nodeID string, now time.Time,
 	if err != nil {
 		return nil, err
 	}
-	identity, err := transport.NodeIDFromCert(leaf)
+	identity, err := deviceauth.NodeIDFromCert(leaf)
 	if err != nil {
 		return nil, fmt.Errorf("certmgr: device certificate has no CN/SAN identity: %w", err)
 	}

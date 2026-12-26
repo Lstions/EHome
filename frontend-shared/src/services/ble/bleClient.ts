@@ -399,12 +399,14 @@ export class BleClient {
     return decodeSetLinkConfig(reader)
   }
 
+  /** 读取证书槽状态（仅旧证书固件；纯 PSK 固件返回 unsupported）。 */
   async certStatus(): Promise<CertStatus> {
     return decodeCertStatus(await this.request(BLE_OPCODES.CERT_STATUS))
   }
 
   /**
    * 推送证书包（little-endian 长度前缀字节流，见 commands.encodeCertBundle）。
+   * 仅旧证书固件支持；纯 PSK 固件不处理 CERT_* 并返回 unsupported。
    * 设备先回 CERT_BEGIN，再逐片 CERT_DATA，最后 CERT_COMMIT（校验 + 试连 + 激活）。
    */
   async pushCertificate(
@@ -580,7 +582,7 @@ export class BleClient {
     await this.request(BLE_OPCODES.REBOOT)
   }
 
-  /** 恢复出厂（设备侧二次确认字段必须为 1；默认保留证书槽与 BLE 鉴权密钥）。 */
+  /** 恢复出厂（设备侧二次确认字段必须为 1；保留 BLE 鉴权密钥，旧证书固件还保留证书槽）。 */
   async factoryReset(): Promise<void> {
     await this.requestEncoded(BLE_OPCODES.FACTORY_RESET, (requestId) => encodeFactoryReset(requestId))
   }
@@ -1078,7 +1080,7 @@ function authError(code: string | undefined, status: number): BleError {
     case 'no_key':
       return new BleError(
         'auth-failed',
-        '设备尚未写入 BLE 鉴权密钥（证书未下发或产线流程未完成）',
+        '设备未配置 BLE 鉴权密钥（需使用构建期注入密钥的固件，并与后端记录一致）',
         { detail: code },
       )
     case 'auth_timeout':

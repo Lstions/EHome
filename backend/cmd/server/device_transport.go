@@ -2,15 +2,16 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
-	"os"
 	"time"
 
 	"ehome/backend/internal/config"
+	"ehome/backend/internal/deviceauth"
+	"ehome/backend/internal/deviceauth/psktls"
+	"ehome/backend/internal/nodemgr"
 	"ehome/backend/internal/transport"
 	"ehome/backend/pkg/logger"
+	"ehome/backend/pkg/protoframe"
 )
 
 // device_transport.go -- brings up the 3.0 device-facing listener.
@@ -40,27 +41,74 @@ type deviceTransport struct {
 	stopFunc context.CancelFunc
 }
 
-// startDeviceTransport loads certificates, starts the listener and returns a
-// bridge that prefers it. Returns (nil, nil) when the feature is disabled.
+// startDeviceTransport loads the configured authentication material, starts
+// the listener and returns a bridge that prefers it. Returns (nil, nil) when
+// the feature is disabled.
 func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, reg *transport.Registry) (*deviceTransport, error) {
 	if !cfg.Device.Enabled {
 		return nil, nil
 	}
 
-	cert, err := tls.LoadX509KeyPair(cfg.Device.CertFile, cfg.Device.KeyFile)
+	mode, err := deviceauth.ResolveMode(cfg.Device.AuthMode)
 	if err != nil {
-		return nil, fmt.Errorf("device transport: load server keypair: %w", err)
+		return nil, fmt.Errorf("device transport: %w", err)
 	}
-	pool, err := loadClientCAPool(cfg.Device.EffectiveClientCAFiles())
-	if err != nil {
-		return nil, err
+	if err := (deviceauth.Config{
+		Mode:          mode,
+		CertFile:      cfg.Device.CertFile,
+		KeyFile:       cfg.Device.KeyFile,
+		ClientCAFiles: cfg.Device.EffectiveClientCAFiles(),
+		PSKFile:       cfg.Device.PSKFile,
+	}).Validate(); err != nil {
+		return nil, fmt.Errorf("device transport: %w", err)
+	}
+
+	var auth deviceauth.Authenticator
+	var identify func(protoframe.Header, []byte) (string, error)
+	caFiles := cfg.Device.EffectiveClientCAFiles()
+
+	switch mode {
+	case deviceauth.ModePSK:
+		if len(caFiles) > 0 || cfg.Device.CertFile != "" || cfg.Device.KeyFile != "" {
+			logger.Warnf("Device transport: auth_mode=psk ignores configured certificate material " +
+				"(cert_file/key_file/client_ca_file/client_ca_files); PSK authenticates devices without TLS certificates")
+		}
+		a, err := psktls.NewAuthenticator(cfg.Device.PSKFile)
+		if err != nil {
+			return nil, fmt.Errorf("device transport: load PSK key file: %w", err)
+		}
+		auth = a
+		logger.Infof("Device transport auth: auth_mode=psk psk_entries=%d", a.KeyCount())
+
+	case deviceauth.ModeTLS, deviceauth.ModeMTLS:
+		if mode == deviceauth.ModeTLS && len(caFiles) > 0 {
+			logger.Warnf("Device transport: auth_mode=tls ignores configured client CA files " +
+				"(client certificates are not requested or verified in tls mode)")
+		}
+		a, err := deviceauth.NewTLSAuthenticator(deviceauth.TLSAuthConfig{
+			Mode:          mode,
+			CertFile:      cfg.Device.CertFile,
+			KeyFile:       cfg.Device.KeyFile,
+			ClientCAFiles: caFiles,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("device transport: %w", err)
+		}
+		auth = a
+		if mode == deviceauth.ModeTLS {
+			identify = nodemgr.IdentifyFirstFrame
+		}
+		logger.Infof("Device transport auth: auth_mode=%s", mode)
+
+	default:
+		return nil, fmt.Errorf("device transport: unsupported auth_mode %q", mode)
 	}
 
 	srv, err := transport.New(transport.Config{
 		Addr:             cfg.Device.Addr,
 		Registry:         reg,
-		Cert:             cert,
-		ClientCAs:        pool,
+		Authenticator:    auth,
+		Identify:         identify,
 		ReadTimeout:      secondsOrDefault(cfg.Device.ReadTimeoutSec, 0),
 		WriteTimeout:     secondsOrDefault(cfg.Device.WriteTimeoutSec, 10*time.Second),
 		HandshakeTimeout: 10 * time.Second,
@@ -81,39 +129,17 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 		}
 	}()
 
-	logger.Infof("Device transport (3.0 TCP+TLS, mTLS) listening on %s", srv.Addr())
+	logger.Infof("Device transport listening addr=%s auth_mode=%s", srv.Addr(), mode)
+	if mode == deviceauth.ModeTLS {
+		logger.Warnf("Device transport auth_mode=tls is UNAUTHENTICATED: any client that completes TLS " +
+			"may self-report any node_id in its first frame. Use only on an isolated/trusted network; " +
+			"prefer auth_mode=psk.")
+	}
 
 	return &deviceTransport{
 		server:   srv,
 		stopFunc: cancel,
 	}, nil
-}
-
-// loadClientCAPool builds the mTLS client-verification pool from every
-// configured CA file (device.client_ca_file + device.client_ca_files).
-//
-// Dual-CA rotation (证书轮换方案 §2.4) depends on this: the listener MUST
-// trust both the old and the new CA while devices move one by one. Reading
-// only ClientCAFile would silently ignore client_ca_files and make every
-// device signed by the new CA fail the handshake.
-func loadClientCAPool(files []string) (*x509.CertPool, error) {
-	if len(files) == 0 {
-		return nil, fmt.Errorf("device transport: no client CA files configured")
-	}
-	pool := x509.NewCertPool()
-	for _, file := range files {
-		caPEM, err := os.ReadFile(file)
-		if err != nil {
-			return nil, fmt.Errorf("device transport: read client CA %q: %w", file, err)
-		}
-		if !pool.AppendCertsFromPEM(caPEM) {
-			// An empty pool would make every device certificate fail verification,
-			// i.e. the listener would accept nobody -- a silent total outage that
-			// looks like a certificate problem on the device side.
-			return nil, fmt.Errorf("device transport: client CA file %q contains no usable certificates", file)
-		}
-	}
-	return pool, nil
 }
 
 // stop shuts the listener down and cancels Serve.

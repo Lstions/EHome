@@ -24,6 +24,7 @@ DOCKER_CONFIG=$PWD/.docker-config docker compose --env-file .env -f docker-compo
 
 ## 真机链路
 
+- 模板 `deploy/local/config.yaml` 显式 `auth_mode: mtls`（兼容旧证书设备）；默认后端为 PSK，连 PSK 设备需按 [TLS-PSK 运维说明](../../docs/操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md) 改配置并挂载 0600 PSK 文件。
 - 设备 mTLS 监听：`0.0.0.0:18443` → 容器 `18443`
 - 服务端证书：`.secrets/pki/server-203.crt`（SAN 含 192.168.20.3 / 192.168.20.6 / 127.0.0.1）
 - 客户端 CA：`.secrets/pki/ca.pem`

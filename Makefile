@@ -69,7 +69,7 @@ RELEASE_BASE_URL ?= http://127.0.0.1:$(API_PORT)
 
 # 仅当确实需要跑「本机 Go 后端」（例如调试后端改动）时才用到。
 # 刻意避开 API_PORT：8080 归容器所有，本地再绑会抢端口。
-# ⚠️ 3.0 起设备经 mTLS 直连后端；本地后端与容器**不能同时**绑定同一设备端口，
+# ⚠️ 3.0 起设备经 TLS 直连后端（默认 TLS 1.3 PSK，兼容 tls/mtls）；本地后端与容器**不能同时**绑定同一设备端口，
 # 否则后者启动失败（端口占用）。调试后端时请先停掉容器。
 BACKEND_PORT    ?= 8090
 FRONTEND_PORT   ?= 5174
@@ -174,7 +174,7 @@ up: infra auth-bootstrap ## 确保基础设施运行 + 启动本机前后端
 		echo "    Frontend: http://localhost:$(FRONTEND_PORT) ✓ (API 代理 → :$(API_PORT))"; \
 	else echo "    Frontend: FAILED — check $(LOG_DIR)/frontend.log"; fi
 	@echo "    Postgres: 127.0.0.1:5432 (统一基础设施)"
-	@echo "    (MQTT/EMQX 已于 2026-10-08 移除；设备经 mTLS 直连)"
+	@echo "    (MQTT/EMQX 已于 2026-10-08 移除；设备经 TLS 直连，默认 PSK)"
 
 # ---- 首次运行认证引导 ----
 auth-bootstrap: ## 初始化统一数据库并生成一次性管理员设置凭据
