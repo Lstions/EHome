@@ -23,6 +23,7 @@
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
+#include "esp_private/gpio.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -607,6 +608,21 @@ static void uart_rx_pullup_clear_outside(uint64_t target_mask)
     }
 }
 
+/* ESP-IDF 6.1.1 把 UART RX 经 GPIO 矩阵接入时没有清掉引脚原来的 IO_MUX 功能
+ * （IDFGH-17675 / espressif/esp-idf#18627）。ESP32-C6 的 GPIO21 上电默认是
+ * SDIO_DATA1，冷启动后旧功能可能继续占用 pad，导致矩阵 RX 收不到数据。
+ * 这里先把功能切回 GPIO；若 uart_set_pin() 最终选择 IO_MUX 直连，它会再
+ * 写入该 UART 对应的功能号，因此对直连路径没有副作用。 */
+static void uart_rx_pin_clear_iomux(int rx_pin)
+{
+    if (rx_pin < 0) return;
+    esp_err_t err = gpio_func_sel((gpio_num_t)rx_pin, PIN_FUNC_GPIO);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "UART RX pin %d: clearing IO_MUX function failed: %s",
+                 rx_pin, esp_err_to_name(err));
+    }
+}
+
 /* Apply pin/baud changes to an already-installed driver.
  *
  * On failure the entry's OLD pin/baud are written back so the caller's
@@ -630,6 +646,7 @@ static esp_err_t uart_reconfigure(uart_port_entry_t *entry, int tx_pin, int rx_p
     uart_config_t uart_cfg = uart_make_config(port, baud);
     esp_err_t r = uart_param_config(port, &uart_cfg);
     if (r == ESP_OK && !uart_has_fixed_pins(port)) {
+        uart_rx_pin_clear_iomux(rx_pin);
         r = uart_set_pin(port, tx_pin, rx_pin, -1, -1);
     }
     if (r == ESP_OK) {
@@ -640,6 +657,7 @@ static esp_err_t uart_reconfigure(uart_port_entry_t *entry, int tx_pin, int rx_p
         ESP_LOGE(TAG, "UART%d reconfigure failed: %s (tx=%d rx=%d baud=%lu); restoring",
                  (int)port, esp_err_to_name(r), tx_pin, rx_pin, (unsigned long)baud);
         if (!uart_has_fixed_pins(port)) {
+            uart_rx_pin_clear_iomux(old_rx);
             (void)uart_set_pin(port, old_tx, old_rx, -1, -1);
         }
         (void)uart_set_baudrate(port, old_baud);
@@ -680,6 +698,7 @@ static esp_err_t uart_install_new(bus_dma_ctx_t *ctx, int tx_pin, int rx_pin,
     }
 
     if (!uart_has_fixed_pins(port)) {
+        uart_rx_pin_clear_iomux(rx_pin);
         r = uart_set_pin(port, tx_pin, rx_pin, -1, -1);
         if (r != ESP_OK) {
             ESP_LOGE(TAG, "uart_set_pin failed: %s", esp_err_to_name(r));
