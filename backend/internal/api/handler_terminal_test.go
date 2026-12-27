@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/nodemgr"
@@ -145,5 +146,42 @@ func TestTerminalWebSocketRejectsLegacyPeripheralAndAllowsUART(t *testing.T) {
 	}
 	if response["type"] != "ack" || sent != 1 {
 		t.Fatalf("UART: expected ack and one send, got response=%#v sends=%d", response, sent)
+	}
+}
+
+func TestTerminalHistoryExposesRawFrameContext(t *testing.T) {
+	r, mgr, createChannel := setupTerminalRouteTest(t)
+	createChannel(models.Channel{ID: 1, NodeID: "NODE001", HardwareType: "UART", BusType: "UART", Enabled: true})
+	ts := time.Date(2026, 12, 27, 9, 0, 0, 123000000, time.UTC)
+	mgr.TerminalMgr().RecordRXWithMeta("NODE001", 1, []byte{0x49, 0xA2}, terminal.EntryMeta{
+		EventID:      "evt-api-1",
+		ErrorCode:    7,
+		RequestID:    9,
+		EdgeDeviceID: 5,
+		DecodeStatus: terminal.DecodeStatusDecodeFailed,
+		Timestamp:    ts,
+	})
+
+	w := terminalHistoryRequest(t, r, 1, "?count=10")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		ChannelID int              `json:"channel_id"`
+		Count     int              `json:"count"`
+		Entries   []terminal.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.ChannelID != 1 || body.Count != 1 || len(body.Entries) != 1 {
+		t.Fatalf("response envelope mismatch: %+v", body)
+	}
+	e := body.Entries[0]
+	if e.DataHex != "49a2" || e.EventID != "evt-api-1" || e.ErrorCode != 7 || e.RequestID != 9 || e.EdgeDeviceID != 5 {
+		t.Errorf("history entry context mismatch: %+v", e)
+	}
+	if e.DecodeStatus != terminal.DecodeStatusDecodeFailed {
+		t.Errorf("decode_status = %q, want %q", e.DecodeStatus, terminal.DecodeStatusDecodeFailed)
 	}
 }

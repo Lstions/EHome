@@ -307,6 +307,7 @@ func (mgr *Manager) buildParserConsumers() {
 	}
 	for i := 0; i < parserShards; i++ {
 		parser := databus.NewSensorParserConsumerWithRegistry(db, wsHub, reassemblers[i], driverRegistry, deviceActivity)
+		parser.SetTerminalManager(mgr.termMgr)
 		mgr.parserConsumers = append(mgr.parserConsumers, parser)
 		// 数据层时序化 (v3.4 §3.2.4): 最新值缓存回调注入。
 		// 注意: 通过函数变量间接引用 api.SetLatestValue, 避免 nodemgr→api 编译期

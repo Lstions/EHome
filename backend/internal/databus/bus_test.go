@@ -530,16 +530,25 @@ func TestDataEventBus_StopIsIdempotentAndPublishSafe(t *testing.T) {
 
 func TestDataEventBus_IsPassiveAndRoutesWebPush(t *testing.T) {
 	passive := DataEvent{RequestID: 0, EdgeDeviceID: 0}
-	scheduled := DataEvent{RequestID: 0, EdgeDeviceID: 42}
-	command := DataEvent{RequestID: 7}
+	// Events that the parser cannot handle (error_code != 0 or empty raw) must
+	// still reach the raw terminal push path, otherwise a device error frame is
+	// invisible in the live terminal.
+	scheduledError := DataEvent{RequestID: 0, EdgeDeviceID: 42, ErrorCode: 3, RawData: []byte{0x01}}
+	scheduledEmpty := DataEvent{RequestID: 0, EdgeDeviceID: 42}
+	commandError := DataEvent{RequestID: 7, ErrorCode: 2, RawData: []byte{0x01}}
+	commandEmpty := DataEvent{RequestID: 7}
+	// Parseable scheduled/command samples belong exclusively to SensorParserConsumer,
+	// which broadcasts both success and decode failure once.
+	scheduledSuccess := DataEvent{RequestID: 0, EdgeDeviceID: 42, RawData: []byte{0x01}}
+	commandSuccess := DataEvent{RequestID: 7, RawData: []byte{0x01}}
 
 	wsPush := NewWSPushConsumer(nil)
-	for _, evt := range []DataEvent{passive} {
+	for _, evt := range []DataEvent{passive, scheduledError, scheduledEmpty, commandError, commandEmpty} {
 		if !wsPush.ShouldHandle(evt) {
-			t.Fatalf("passive event %+v must reach ws push", evt)
+			t.Fatalf("event not handled by parser %+v must reach ws push", evt)
 		}
 	}
-	for _, evt := range []DataEvent{scheduled, command} {
+	for _, evt := range []DataEvent{scheduledSuccess, commandSuccess} {
 		if wsPush.ShouldHandle(evt) {
 			t.Fatalf("non-passive event %+v must not duplicate ws push", evt)
 		}

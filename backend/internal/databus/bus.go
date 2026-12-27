@@ -2,6 +2,7 @@ package databus
 
 import (
 	"log/slog"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,10 @@ import (
 
 // DataEvent represents a single data report from an ESP32 collector.
 type DataEvent struct {
+	// EventID is assigned by DataEventBus.Publish when empty. All consumers of
+	// one publish observe the same value; terminal history and channel_data use
+	// it to match live frames with history entries.
+	EventID           string
 	DeviceID          string
 	ChannelID         uint64
 	Timestamp         uint64
@@ -22,6 +27,18 @@ type DataEvent struct {
 	CommandIndex      uint64 // per-edge-device command array index
 	CommandTemplateID uint64 // ConfigTemplate.ID carried by firmware field 9
 	ReceivedAt        time.Time
+}
+
+// eventIDBoot distinguishes event IDs across process restarts: a restarted
+// server starts its sequence from 1 again, and browser-side dedupe sets may
+// still hold IDs from the previous process.
+var (
+	eventIDBoot = strconv.FormatInt(time.Now().UnixNano(), 36)
+	eventIDSeq  atomic.Uint64
+)
+
+func nextDataEventID() string {
+	return eventIDBoot + "-" + strconv.FormatUint(eventIDSeq.Add(1), 36)
 }
 
 // IsPassive identifies uncorrelated terminal data. Scheduler samples use
@@ -94,6 +111,11 @@ func NewDataEventBus() *DataEventBus {
 // Publish is non-blocking and safe after Stop. Under ingress pressure it drops
 // an oldest event to retain the latest state.
 func (bus *DataEventBus) Publish(evt DataEvent) {
+	// Assign here, once, so every consumer receives the same ID. Callers may
+	// supply their own ID (tests/replays); an existing value is never overwritten.
+	if evt.EventID == "" {
+		evt.EventID = nextDataEventID()
+	}
 	if bus.stopped.Load() {
 		return
 	}

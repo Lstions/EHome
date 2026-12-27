@@ -115,9 +115,11 @@
               <span class="entry-dot" :class="entry.source === 'interactive' ? 'dot-interactive' : 'dot-rx'"></span>
               <span class="entry-time">{{ entry.time }}</span>
               <span class="entry-length">[{{ getByteCount(entry.data) }}B]</span>
-              <span class="entry-data">{{ formatData(entry.data, 'rx', index) }}</span>
+              <span v-if="entry.data" class="entry-data">{{ formatData(entry.data, 'rx', index) }}</span>
+              <span v-else class="entry-data entry-empty">{{ entry.note || '空数据' }}</span>
               <span v-if="getByteCount(entry.data) > 32 && !isExpanded('rx', index)" class="entry-ellipsis">...[点击展开]</span>
               <span v-if="entry.source === 'interactive'" class="entry-meta interactive">[交互]</span>
+              <span v-if="entry.decodeStatus === 'decode_failed'" class="entry-meta decode-failed">[解析失败]</span>
               <span v-if="entry.errorCode" class="entry-meta error">[ERR:{{ entry.errorCode }}]</span>
             </div>
           </template>
@@ -172,14 +174,19 @@ const rxLogContainer = ref<HTMLDivElement>()
 const displayMode = ref<'hex' | 'ascii'>('hex')
 const {
   logEntries, txEntries, rxEntries, isPaused, togglePause, clearLog, addLog,
-  isExpanded, toggleExpand, exportLog: exportLogEntries,
+  isExpanded, toggleExpand, exportLog: exportLogEntries, prependHistoryLogs, logEpoch,
 } = useChannelTerminalLogs({ txLogContainer, rxLogContainer })
 
 const {
   selectedChannelId, selectedChannel, currentBaud, channelGroups, showReadSize,
   inputData, inputDataAscii, inputMode, readSize, sending,
   getChannelLabel, onChannelChange, sendData, handleKeydown,
-} = useChannelTerminalSession(props, { addLog, clearLog })
+} = useChannelTerminalSession(props, {
+  addLog,
+  clearLog,
+  prependHistoryLogs,
+  getLogEpoch: () => logEpoch.value,
+})
 
 /** 模板用：日志条目文本（展开态 + 展示档在本组件组合，纯格式化在 terminalCodec） */
 const formatData = (data: string | any, panel: string, index: number) =>
@@ -222,9 +229,11 @@ const exportLog = () => exportLogEntries(selectedChannelId.value)
 .entry-time { color: var(--el-text-color-secondary); font-size: 11px; flex-shrink: 0; }
 .entry-length { color: var(--el-text-color-secondary); font-size: 10px; font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace; flex-shrink: 0; opacity: 0.7; }
 .entry-data { min-width: 0; white-space: pre-wrap; word-break: break-all; }
+.entry-empty { color: var(--el-text-color-secondary); }
 .entry-ellipsis { color: var(--el-color-primary); font-size: 10px; cursor: pointer; flex-shrink: 0; }
 .entry-meta { font-size: 10px; opacity: 0.8; flex-shrink: 0; }
 .entry-meta.interactive { color: var(--el-color-warning); }
+.entry-meta.decode-failed { color: var(--el-color-warning); }
 .entry-meta.error { color: var(--el-color-danger); }
 /* 发送卡（模式切换 / 两个输入框 / RX 字节数 / 发送按钮）的 scoped 规则随模板片段
    搬到 ChannelCommandInput.vue：scoped 样式不跨组件边界生效，跟着片段走才不会出现孤儿选择器。 */

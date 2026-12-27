@@ -213,6 +213,32 @@ describe('channelApi', () => {
     })
   })
 
+  it('terminalHistory requests count and returns entries array', async () => {
+    const entries = [
+      {
+        timestamp: '2026-12-27T09:00:00Z',
+        direction: 'rx',
+        data_hex: '49a2ea13',
+        event_id: 'evt-1',
+        error_code: 0,
+        request_id: 0,
+        edge_device_id: 5,
+        decode_status: 'decode_failed',
+      },
+    ]
+    mockClient.get.mockResolvedValue({ channel_id: 1, count: 1, entries })
+    const res = await channelApi.terminalHistory(1)
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/channels/1/terminal', {
+      params: { count: 256 },
+    })
+    expect(res).toEqual(entries)
+  })
+
+  it('terminalHistory rejects malformed responses instead of returning empty history', async () => {
+    mockClient.get.mockResolvedValue({ channel_id: 1, count: 0 })
+    await expect(channelApi.terminalHistory(1, 50)).rejects.toThrow('获取终端历史失败：响应格式无效')
+  })
+
   it('scan posts with defaults', async () => {
     const scanRes = { channel_id: 1, devices: ['0x48'] }
     mockClient.post.mockResolvedValue({ data: scanRes })

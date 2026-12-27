@@ -1,13 +1,15 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { feedback, extractErrorMessage } from '@/utils/feedback'
-import { channelApi, type Channel } from '@/api/channel'
+import { channelApi, type Channel, type TerminalHistoryEntry } from '@/api/channel'
 import { useWebSocketStore, type WebSocketMessage } from '@/stores/websocket'
 import { WS_EVENT } from '@/events/events'
 import { logger } from '@/utils/logger'
 import { getHardwareLabel } from '@/utils/hardwareTag'
 import { asciiToHex, formatHexInput, isValidHex } from '../terminalCodec'
 import type { LogEntry } from './useChannelTerminalLogs'
+
+const TERMINAL_HISTORY_COUNT = 256
 
 /**
  * 通道终端「会话」组合式：通道清单 / 选中 / 代际隔离 / 发送 / 命令历史 / WebSocket 订阅。
@@ -37,10 +39,12 @@ export interface ChannelTerminalProps {
 export interface TerminalSessionOptions {
   addLog: (entry: LogEntry) => void
   clearLog: () => void
+  prependHistoryLogs: (entries: LogEntry[], expectedEpoch: number) => boolean | void
+  getLogEpoch: () => number
 }
 
 export function useChannelTerminalSession(props: ChannelTerminalProps, options: TerminalSessionOptions) {
-  const { addLog, clearLog } = options
+  const { addLog, clearLog, prependHistoryLogs, getLogEpoch } = options
 
   // --- State ---
   const selectedChannelId = ref<number | undefined>()
@@ -61,6 +65,7 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
 
   const localChannels = ref<Channel[]>([])
   let channelRequestGeneration = 0
+  let historyRequestGeneration = 0
 
   // Command history
   const commandHistory = ref<string[]>([])
@@ -116,9 +121,113 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
     return `${hwId} (ID:${ch.id})`
   }
 
-  const now = () => {
-    const d = new Date()
+  const formatClock = (d: Date) => {
     return `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}:${d.getSeconds().toString().padStart(2, '0')}.${d.getMilliseconds().toString().padStart(3, '0')}`
+  }
+  const now = () => formatClock(new Date())
+
+  const formatHistoryTime = (value: unknown): string => {
+    const parsed = new Date(String(value ?? ''))
+    return Number.isNaN(parsed.getTime()) ? now() : formatClock(parsed)
+  }
+
+  const toNumber = (value: unknown): number => {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+
+  const eventIdOf = (value: unknown): string | undefined => {
+    if (typeof value === 'string' && value.length > 0) return value
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+    return undefined
+  }
+
+  const sourceOf = (requestId: number, edgeDeviceId: number): LogEntry['source'] => {
+    if (requestId > 0) return 'interactive'
+    if (edgeDeviceId > 0) return 'scheduled'
+    return 'passive'
+  }
+
+  const emptyNote = (source: LogEntry['source'], errorCode: number): string => {
+    if (source === 'interactive') return errorCode ? '无响应' : '✓ 确认'
+    return '空数据'
+  }
+
+  const buildLiveLog = (payload: any): LogEntry | null => {
+    const rawHex = typeof payload.raw_hex === 'string' ? payload.raw_hex : ''
+    const errorCode = toNumber(payload.error_code)
+    const requestId = toNumber(payload.request_id)
+    const edgeDeviceId = toNumber(payload.edge_device_id)
+    const source = sourceOf(requestId, edgeDeviceId)
+    const eventId = eventIdOf(payload.event_id)
+    const decodeStatus = typeof payload.decode_status === 'string' ? payload.decode_status : undefined
+
+    if (!rawHex) {
+      // A passive frame with no raw bytes and no error has nothing to show.
+      if (source === 'passive' && errorCode === 0) return null
+      return {
+        type: errorCode ? 'error' : 'recv',
+        direction: 'RX',
+        time: now(),
+        data: '',
+        note: emptyNote(source, errorCode),
+        source,
+        channelId: payload.channel_id,
+        errorCode: errorCode || undefined,
+        eventId,
+        decodeStatus,
+      }
+    }
+    return {
+      type: 'recv',
+      direction: 'RX',
+      time: now(),
+      data: rawHex,
+      source,
+      channelId: payload.channel_id,
+      errorCode: errorCode || undefined,
+      eventId,
+      decodeStatus,
+    }
+  }
+
+  const buildHistoryLog = (entry: TerminalHistoryEntry, channelId: number): LogEntry | null => {
+    const rawHex = typeof entry.data_hex === 'string' ? entry.data_hex : ''
+    const errorCode = toNumber(entry.error_code)
+    const requestId = toNumber(entry.request_id)
+    const edgeDeviceId = toNumber(entry.edge_device_id)
+    const isTX = entry.direction === 'tx'
+    const source: LogEntry['source'] = isTX ? 'manual' : sourceOf(requestId, edgeDeviceId)
+    const eventId = eventIdOf(entry.event_id)
+    const decodeStatus = typeof entry.decode_status === 'string' && entry.decode_status ? entry.decode_status : undefined
+    const time = formatHistoryTime(entry.timestamp)
+
+    if (!rawHex) {
+      if (!isTX && source === 'passive' && errorCode === 0) return null
+      return {
+        type: isTX ? 'send' : (errorCode ? 'error' : 'recv'),
+        direction: isTX ? 'TX' : 'RX',
+        time,
+        data: '',
+        note: isTX ? '空数据' : emptyNote(source, errorCode),
+        source,
+        channelId,
+        errorCode: errorCode || undefined,
+        eventId,
+        decodeStatus,
+      }
+    }
+    return {
+      type: isTX ? 'send' : 'recv',
+      direction: isTX ? 'TX' : 'RX',
+      time,
+      data: rawHex,
+      source,
+      channelId,
+      errorCode: errorCode || undefined,
+      eventId,
+      decodeStatus,
+    }
   }
 
   // --- Send ---
@@ -218,7 +327,6 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
   }
 
   const onChannelChange = () => {
-    clearLog()
     inputData.value = ''
     inputDataAscii.value = ''
     readSize.value = 0
@@ -264,6 +372,26 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
     }
   }
 
+  // --- History loading ---
+  const loadHistory = async (channelId: number, generation: number) => {
+    const epoch = getLogEpoch()
+    try {
+      const entries = await channelApi.terminalHistory(channelId, TERMINAL_HISTORY_COUNT)
+      if (generation !== historyRequestGeneration || selectedChannelId.value !== channelId) return
+      if (epoch !== getLogEpoch()) return
+      const mapped: LogEntry[] = []
+      for (const entry of entries) {
+        const log = buildHistoryLog(entry, channelId)
+        if (log) mapped.push(log)
+      }
+      if (mapped.length > 0) prependHistoryLogs(mapped, epoch)
+    } catch (error: any) {
+      if (generation !== historyRequestGeneration || selectedChannelId.value !== channelId) return
+      if (epoch !== getLogEpoch()) return
+      logger.warn('加载终端历史失败，已降级为实时终端', { channelId, error: String(error) })
+    }
+  }
+
   // --- WebSocket ---
   const setupWebSocket = () => {
     if (!wsStore.connected) wsStore.connect()
@@ -284,14 +412,8 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
         }
       }
 
-      const source: 'interactive' | 'scheduled' = payload.request_id ? 'interactive' : 'scheduled'
-
-      if (data) {
-        addLog({ type: 'recv', direction: 'RX', time: now(), data, source, channelId: payload.channel_id, errorCode: payload.error_code })
-      } else if (payload.request_id) {
-        const errInfo = payload.error_code ? ` [ERR:${payload.error_code}]` : ''
-        addLog({ type: payload.error_code ? 'error' : 'recv', direction: 'RX', time: now(), data: payload.error_code ? `无响应${errInfo}` : '✓ 确认', source: 'interactive', channelId: payload.channel_id, errorCode: payload.error_code })
-      }
+      const entry = buildLiveLog(payload)
+      if (entry) addLog(entry)
     })
 
     const unsubWriteError = wsStore.subscribe(WS_EVENT.CHANNEL_WRITE_ERROR, (message: WebSocketMessage) => {
@@ -309,11 +431,13 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
   onMounted(() => { loadChannels(); setupWebSocket(); applyInitialChannel() })
   onUnmounted(() => {
     channelRequestGeneration++
+    historyRequestGeneration++
     sending.value = false
     if (unsubscribeChannelData) { unsubscribeChannelData(); unsubscribeChannelData = null }
   })
   watch(() => [props.collectorId, props.nodeDeviceId] as const, () => {
     channelRequestGeneration++
+    historyRequestGeneration++
     selectedChannelId.value = undefined
     inputData.value = ''
     inputDataAscii.value = ''
@@ -323,6 +447,15 @@ export function useChannelTerminalSession(props: ChannelTerminalProps, options: 
     lastOptimisticTx.value = null
     sending.value = false
     void loadChannels()
+  })
+  // Any channel selection change (initial preset, user switch, prop update or
+  // deselect) invalidates the previous history response, clears the old panel,
+  // and loads the newly selected channel's retained raw history.
+  watch(selectedChannelId, (channelId) => {
+    historyRequestGeneration++
+    clearLog()
+    if (channelId === undefined) return
+    void loadHistory(channelId, historyRequestGeneration)
   })
   watch(() => props.initialChannelId, () => {
     applyInitialChannelChange()

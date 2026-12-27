@@ -11,6 +11,7 @@ import (
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/pendingwrite"
 	"ehome/backend/internal/telemetry"
+	"ehome/backend/internal/terminal"
 	"ehome/backend/internal/websocket"
 	"ehome/backend/pkg/logger"
 	"ehome/backend/pkg/parser"
@@ -100,6 +101,10 @@ type SensorParserConsumer struct {
 	// 类型用 telemetry.Sink (= func(uint, time.Time, int64, []Reading)) 而不是
 	// []parser.Field: 该包不能 import pkg/parser (依赖方向), 转换在本文件做一次。
 	telemetrySink telemetry.Sink
+	// termMgr receives decode outcomes so terminal history and live
+	// channel_data report the same decode_status for a frame. Optional: nil in
+	// tests that only assert parser outputs.
+	termMgr *terminal.Manager
 }
 
 func NewSensorParserConsumer(db *gorm.DB, wsHub *websocket.Hub, reassembler Reassembler, deviceActivity ...func(uint)) *SensorParserConsumer {
@@ -189,6 +194,12 @@ func (c *SensorParserConsumer) SetTelemetryRollupSink(sink func(edgeDeviceID uin
 // 无条件构造双写器并注入, 数据面不为它付任何每帧开销。
 func (c *SensorParserConsumer) SetTelemetrySink(sink telemetry.Sink) {
 	c.telemetrySink = sink
+}
+
+// SetTerminalManager wires the terminal history manager for decode outcome
+// updates. Called once during startup before the consumer starts processing.
+func (c *SensorParserConsumer) SetTerminalManager(termMgr *terminal.Manager) {
+	c.termMgr = termMgr
 }
 
 // SetIngestResolver 注入 L1 接入层解析器 (数据流架构 v1 §3.2, main.go 接线)。
@@ -329,12 +340,15 @@ func (c *SensorParserConsumer) Handle(evt DataEvent) {
 			logger.Warn("databus: decode failed (data defect)", fields...)
 		}
 		c.reassembler.Consume(evt.DeviceID, uint32(evt.RequestID))
+		c.markDecodeStatus(evt, terminal.DecodeStatusDecodeFailed)
+		c.broadcastChannelData(evt, device, nil, terminal.DecodeStatusDecodeFailed)
 		return
 	}
 	sensorData := toParserFields(outcome.Sample.Fields)
 	parseMethod := outcome.Sample.Method
 	// Parse succeeded — consume reassembly buffer
 	c.reassembler.Consume(evt.DeviceID, uint32(evt.RequestID))
+	c.markDecodeStatus(evt, terminal.DecodeStatusParsed)
 
 	// 写入口径（2026-10-23 逻辑设备层移除后）：
 	//
@@ -534,27 +548,14 @@ func (c *SensorParserConsumer) Handle(evt DataEvent) {
 	// WS broadcast and DB persistence below are unaffected.
 
 	// Broadcast the legacy-compatible parsed channel_data payload. Terminal clients
-	// still receive raw uncorrelated RX reports through WSPushConsumer.
+	// receive non-parsed raw/rejected frames through WSPushConsumer; this success
+	// broadcast carries the parsed data map and is the only channel_data for the
+	// event.
 	dataMap := make(map[string]interface{}, len(sensorData))
 	for _, sd := range sensorData {
 		dataMap[sd.Name] = sd.Value
 	}
-	if c.wsHub != nil {
-		channelEvent := map[string]interface{}{
-			"device_id":        evt.DeviceID,
-			"node_id":          evt.DeviceID,
-			"channel_id":       evt.ChannelID,
-			"raw_hex":          fmt.Sprintf("%x", evt.RawData),
-			"timestamp":        now.Unix(),
-			"error_code":       evt.ErrorCode,
-			"request_id":       evt.RequestID,
-			"edge_device_id":   device.ID,
-			"edge_device_name": device.Name,
-			"command_index":    evt.CommandIndex,
-			"data":             dataMap,
-		}
-		c.wsHub.BroadcastEvent(events.ChannelData, channelEvent)
-	}
+	c.broadcastChannelData(evt, device, dataMap, terminal.DecodeStatusParsed)
 
 	// Broadcast data_update with canonical terminology: node = node_id/node_name,
 	// edge device = edge_device_id/edge_device_name. The legacy collector_* names
@@ -584,6 +585,40 @@ func (c *SensorParserConsumer) Handle(evt DataEvent) {
 	}
 
 	logger.Debugf("[%s] Parsed %d sensors using %s", evt.DeviceID, len(sensorData), parseMethod)
+}
+
+// broadcastChannelData emits the terminal-compatible channel_data payload.
+// Raw bytes are the single RX frame (evt.RawData), matching what TerminalConsumer
+// stores; reassembled bytes remain confined to logs/sinks. data is omitted for
+// non-parsed frames so consumers such as useRealtimeData ignore them cleanly.
+func (c *SensorParserConsumer) broadcastChannelData(evt DataEvent, device models.EdgeDevice, data map[string]interface{}, decodeStatus string) {
+	if c.wsHub == nil {
+		return
+	}
+	payload := map[string]interface{}{
+		"event_id":         evt.EventID,
+		"device_id":        evt.DeviceID,
+		"node_id":          evt.DeviceID,
+		"channel_id":       evt.ChannelID,
+		"raw_hex":          fmt.Sprintf("%x", evt.RawData),
+		"timestamp":        time.Now().Unix(),
+		"error_code":       evt.ErrorCode,
+		"request_id":       evt.RequestID,
+		"edge_device_id":   device.ID,
+		"edge_device_name": device.Name,
+		"command_index":    evt.CommandIndex,
+		"decode_status":    decodeStatus,
+	}
+	if data != nil {
+		payload["data"] = data
+	}
+	c.wsHub.BroadcastEvent(events.ChannelData, payload)
+}
+
+func (c *SensorParserConsumer) markDecodeStatus(evt DataEvent, status string) {
+	if c.termMgr != nil {
+		c.termMgr.SetDecodeStatus(uint(evt.ChannelID), evt.EventID, status)
+	}
 }
 
 // nodeIngestDropReason 为摄入边界 fail-closed 门给出可排查的丢弃原因。

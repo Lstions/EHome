@@ -24,15 +24,41 @@ func NewTerminalConsumer(termMgr *terminal.Manager) *TerminalConsumer {
 func (c *TerminalConsumer) Name() string                    { return "terminal" }
 func (c *TerminalConsumer) ShouldHandle(evt DataEvent) bool { return true }
 func (c *TerminalConsumer) Handle(evt DataEvent) {
-	if c.termMgr != nil {
-		c.termMgr.RecordRX(evt.DeviceID, uint(evt.ChannelID), evt.RawData)
+	if c.termMgr == nil {
+		return
 	}
+	c.termMgr.RecordRXWithMeta(evt.DeviceID, uint(evt.ChannelID), evt.RawData, terminal.EntryMeta{
+		EventID:      evt.EventID,
+		ErrorCode:    evt.ErrorCode,
+		RequestID:    evt.RequestID,
+		EdgeDeviceID: evt.EdgeDeviceID,
+		DecodeStatus: initialDecodeStatus(evt),
+		Timestamp:    evt.ReceivedAt,
+	})
 }
 
-// WSPushConsumer broadcasts channel_data WebSocket events for uncorrelated
-// terminal/RX reports. Parsed scheduled samples publish their richer compatible
-// channel_data payload from SensorParserConsumer instead.
-// This is the fast path for passive/terminal data.
+// initialDecodeStatus is what the terminal path can know before the parser sees
+// the event: parseable events wait for the parser's outcome; device errors and
+// empty raw frames are rejected before parsing; ordinary passive raw traffic is
+// recorded as raw.
+func initialDecodeStatus(evt DataEvent) string {
+	if evt.ShouldParse() {
+		return terminal.DecodeStatusPending
+	}
+	if evt.ErrorCode != 0 || len(evt.RawData) == 0 {
+		return terminal.DecodeStatusRejected
+	}
+	if evt.IsPassive() {
+		return terminal.DecodeStatusRaw
+	}
+	return terminal.DecodeStatusRejected
+}
+
+// WSPushConsumer broadcasts channel_data WebSocket events for events that never
+// enter the parser: passive terminal/RX traffic plus rejected scheduled/command
+// events (error_code != 0 or empty raw). Parseable events — including successful
+// scheduled/command samples and decode failures — are broadcast once by
+// SensorParserConsumer, so WSPush stays off them to avoid duplicate pushes.
 type WSPushConsumer struct {
 	wsHub *websocket.Hub
 }
@@ -88,13 +114,15 @@ func NewWSPushConsumer(wsHub *websocket.Hub) *WSPushConsumer {
 
 func (c *WSPushConsumer) Name() string { return "ws_push" }
 func (c *WSPushConsumer) ShouldHandle(evt DataEvent) bool {
-	return evt.IsPassive()
+	return !evt.ShouldParse()
 }
 func (c *WSPushConsumer) Handle(evt DataEvent) {
 	if c.wsHub == nil {
 		return
 	}
+	status := initialDecodeStatus(evt)
 	event := map[string]interface{}{
+		"event_id":       evt.EventID,
 		"device_id":      evt.DeviceID,
 		"node_id":        evt.DeviceID,
 		"channel_id":     evt.ChannelID,
@@ -104,6 +132,7 @@ func (c *WSPushConsumer) Handle(evt DataEvent) {
 		"request_id":     evt.RequestID,
 		"edge_device_id": evt.EdgeDeviceID,
 		"command_index":  evt.CommandIndex,
+		"decode_status":  status,
 	}
 	c.wsHub.BroadcastEvent(events.ChannelData, event)
 }

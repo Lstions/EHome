@@ -15,7 +15,7 @@ import type { Channel } from '@/api/channel'
 const source = componentSource + '\n' + sessionSource
 
 vi.mock('@/api/channel', () => ({
-  channelApi: { getList: vi.fn().mockResolvedValue([]), terminalWrite: vi.fn() },
+  channelApi: { getList: vi.fn().mockResolvedValue([]), terminalWrite: vi.fn(), terminalHistory: vi.fn().mockResolvedValue([]) },
 }))
 
 vi.mock('@/stores/websocket', () => ({

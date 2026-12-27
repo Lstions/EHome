@@ -21,9 +21,13 @@ export interface LogEntry {
   direction: 'TX' | 'RX'
   time: string
   data: string
-  source: 'scheduled' | 'interactive' | 'manual'
+  source: 'scheduled' | 'interactive' | 'manual' | 'passive'
   channelId?: number
   errorCode?: number
+  eventId?: string
+  decodeStatus?: string
+  /** Non-hex placeholder text for empty raw frames (kept out of data so HEX/ASCII formatting stays valid). */
+  note?: string
 }
 
 export interface TerminalLogContainers {
@@ -37,25 +41,71 @@ export function useChannelTerminalLogs(containers: TerminalLogContainers) {
   const logEntries = ref<LogEntry[]>([])
   const isPaused = ref(false)
   const expandedEntries = ref(new Set<string>())
+  // Incremented on every clear; in-flight history requests compare their captured
+  // epoch and are dropped if the user cleared or switched channels meanwhile.
+  const logEpoch = ref(0)
+  const seenEventIds = new Set<string>()
 
   const txEntries = computed(() => logEntries.value.filter(e => e.direction === 'TX'))
   const rxEntries = computed(() => logEntries.value.filter(e => e.direction === 'RX'))
 
-  let entryCounter = 0
-  const addLog = (entry: LogEntry) => {
-    if (isPaused.value) return
-    entryCounter++
-    logEntries.value.push(entry)
-    if (logEntries.value.length > 1000) logEntries.value = logEntries.value.slice(-800)
+  const rebuildSeenEventIds = () => {
+    seenEventIds.clear()
+    for (const entry of logEntries.value) {
+      if (entry.eventId) seenEventIds.add(entry.eventId)
+    }
+  }
+
+  const scrollLogToBottom = (direction: 'TX' | 'RX') => {
     nextTick(() => {
-      if (entry.direction === 'TX' && txLogContainer.value) txLogContainer.value.scrollTop = txLogContainer.value.scrollHeight
-      if (entry.direction === 'RX' && rxLogContainer.value) rxLogContainer.value.scrollTop = rxLogContainer.value.scrollHeight
+      const container = direction === 'TX' ? txLogContainer.value : rxLogContainer.value
+      if (container) container.scrollTop = container.scrollHeight
     })
   }
 
+  let entryCounter = 0
+  const addLog = (entry: LogEntry) => {
+    if (isPaused.value) return
+    if (entry.eventId && seenEventIds.has(entry.eventId)) return
+    entryCounter++
+    logEntries.value.push(entry)
+    if (entry.eventId) seenEventIds.add(entry.eventId)
+    if (logEntries.value.length > 1000) {
+      logEntries.value = logEntries.value.slice(-800)
+      rebuildSeenEventIds()
+    }
+    scrollLogToBottom(entry.direction)
+  }
+
+  /**
+   * Prepend an older history snapshot (oldest → newest) ahead of already-received
+   * live entries. Matching is by server event_id only; legacy data without an id
+   * is never heuristically deduplicated.
+   */
+  const prependHistoryLogs = (entries: LogEntry[], expectedEpoch: number): boolean => {
+    if (expectedEpoch !== logEpoch.value) return false
+    const incoming: LogEntry[] = []
+    for (const entry of entries) {
+      if (entry.eventId && seenEventIds.has(entry.eventId)) continue
+      if (entry.eventId) seenEventIds.add(entry.eventId)
+      incoming.push(entry)
+    }
+    if (incoming.length === 0) return false
+    logEntries.value = [...incoming, ...logEntries.value]
+    if (logEntries.value.length > 1000) {
+      logEntries.value = logEntries.value.slice(-800)
+      rebuildSeenEventIds()
+    }
+    if (incoming.some(entry => entry.direction === 'RX')) scrollLogToBottom('RX')
+    if (incoming.some(entry => entry.direction === 'TX')) scrollLogToBottom('TX')
+    return true
+  }
+
   const clearLog = () => {
+    logEpoch.value++
     logEntries.value = []
     expandedEntries.value.clear()
+    seenEventIds.clear()
   }
 
   const togglePause = () => { isPaused.value = !isPaused.value }
@@ -74,8 +124,9 @@ export function useChannelTerminalLogs(containers: TerminalLogContainers) {
       const dir = e.direction === 'TX' ? 'TX▼' : 'RX▲'
       const src = e.source === 'interactive' ? '[交互]' : e.source === 'manual' ? '[手动]' : ''
       const err = e.errorCode ? `[ERR:${e.errorCode}]` : ''
-      const hex = e.data.replace(/(.{2})/g, '$1 ').trim()
-      return `[${e.time}] ${dir} [${getByteCount(e.data)}B] ${hex} ${src}${err}`
+      const decode = e.decodeStatus === 'decode_failed' ? '[解析失败]' : ''
+      const body = e.data ? e.data.replace(/(.{2})/g, '$1 ').trim() : (e.note || '空数据')
+      return `[${e.time}] ${dir} [${getByteCount(e.data)}B] ${body} ${src}${err}${decode}`
     })
     const content = lines.join('\n')
     const blob = new Blob([content], { type: 'text/plain' })
@@ -88,5 +139,8 @@ export function useChannelTerminalLogs(containers: TerminalLogContainers) {
     URL.revokeObjectURL(url)
   }
 
-  return { logEntries, txEntries, rxEntries, isPaused, addLog, clearLog, togglePause, isExpanded, toggleExpand, exportLog }
+  return {
+    logEntries, txEntries, rxEntries, isPaused, addLog, prependHistoryLogs, logEpoch,
+    clearLog, togglePause, isExpanded, toggleExpand, exportLog,
+  }
 }

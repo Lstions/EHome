@@ -11,7 +11,7 @@ import ChannelTerminal from '../ChannelTerminal.vue'
 import type { Channel } from '@/api/channel'
 
 vi.mock('@/api/channel', () => ({
-  channelApi: { getList: vi.fn().mockResolvedValue([]), terminalWrite: vi.fn() },
+  channelApi: { getList: vi.fn().mockResolvedValue([]), terminalWrite: vi.fn(), terminalHistory: vi.fn().mockResolvedValue([]) },
 }))
 
 vi.mock('@/stores/websocket', () => ({

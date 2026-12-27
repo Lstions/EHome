@@ -1,7 +1,9 @@
 package terminal
 
 import (
+	"fmt"
 	"testing"
+	"time"
 )
 
 func TestNewChannelTerminal(t *testing.T) {
@@ -153,5 +155,117 @@ func TestDirectionString(t *testing.T) {
 	}
 	if directionString(DirectionRX) != "rx" {
 		t.Error("DirectionRX should be 'rx'")
+	}
+}
+
+func TestRecordRXWithMetaKeepsEventContext(t *testing.T) {
+	mgr := NewManager()
+	ts := time.Date(2026, 12, 27, 9, 0, 1, 123000000, time.UTC)
+	mgr.RecordRXWithMeta("node-1", 7, []byte{0x49, 0xA2, 0xEA, 0x13}, EntryMeta{
+		EventID:      "boot-1",
+		ErrorCode:    0,
+		RequestID:    12,
+		EdgeDeviceID: 34,
+		DecodeStatus: DecodeStatusDecodeFailed,
+		Timestamp:    ts,
+	})
+
+	entries := mgr.GetHistory(7, 10)
+	if len(entries) != 1 {
+		t.Fatalf("history entries = %d, want 1", len(entries))
+	}
+	e := entries[0]
+	if e.DataHex != "49a2ea13" || e.Length != 4 {
+		t.Fatalf("raw payload = %q len=%d, want 49a2ea13/4", e.DataHex, e.Length)
+	}
+	if e.EventID != "boot-1" || e.ErrorCode != 0 || e.RequestID != 12 || e.EdgeDeviceID != 34 {
+		t.Fatalf("event context = %+v, want event_id/request_id/edge_device_id preserved", e)
+	}
+	if e.DecodeStatus != DecodeStatusDecodeFailed {
+		t.Fatalf("decode_status = %q, want %q", e.DecodeStatus, DecodeStatusDecodeFailed)
+	}
+	if !e.Timestamp.Equal(ts) {
+		t.Fatalf("timestamp = %v, want %v", e.Timestamp, ts)
+	}
+}
+
+func TestSetDecodeStatusUpdatesEntryAndPendingOutcome(t *testing.T) {
+	mgr := NewManager()
+
+	// Parser outcome may arrive before TerminalConsumer records the raw entry.
+	mgr.SetDecodeStatus(1, "evt-pending", DecodeStatusDecodeFailed)
+	mgr.RecordRXWithMeta("node-1", 1, []byte{0xDE, 0xAD}, EntryMeta{
+		EventID:      "evt-pending",
+		DecodeStatus: DecodeStatusPending,
+	})
+	entries := mgr.GetHistory(1, 10)
+	if len(entries) != 1 || entries[0].DecodeStatus != DecodeStatusDecodeFailed {
+		t.Fatalf("pending decode status was not applied to raw entry: %+v", entries)
+	}
+
+	// Outcomes for already-recorded entries update in place without touching raw data.
+	mgr.SetDecodeStatus(1, "evt-pending", DecodeStatusParsed)
+	entries = mgr.GetHistory(1, 10)
+	if len(entries) != 1 || entries[0].DecodeStatus != DecodeStatusParsed || entries[0].DataHex != "dead" {
+		t.Fatalf("in-place decode status update failed: %+v", entries)
+	}
+
+	// Unknown event ids must not touch unrelated entries.
+	mgr.RecordRXWithMeta("node-1", 1, []byte{0x01}, EntryMeta{EventID: "other", DecodeStatus: DecodeStatusParsed})
+	mgr.SetDecodeStatus(1, "missing-id", DecodeStatusDecodeFailed)
+	entries = mgr.GetHistory(1, 10)
+	if entries[1].DecodeStatus != DecodeStatusParsed {
+		t.Fatalf("unrelated entry status changed: %+v", entries[1])
+	}
+}
+
+func TestPendingStatusTableIsBoundedAndDoesNotCrossRingEntries(t *testing.T) {
+	mgr := NewManager()
+	for i := 0; i < maxPendingStatuses+10; i++ {
+		mgr.SetDecodeStatus(2, fmt.Sprintf("pending-%d", i), DecodeStatusDecodeFailed)
+	}
+	// The oldest pending outcome was evicted; its raw entry must keep its initial status.
+	mgr.RecordRXWithMeta("node-1", 2, []byte{0x01}, EntryMeta{EventID: "pending-0", DecodeStatus: DecodeStatusPending})
+	// The newest pending outcome is still remembered and applies on arrival.
+	mgr.RecordRXWithMeta("node-1", 2, []byte{0x02}, EntryMeta{EventID: fmt.Sprintf("pending-%d", maxPendingStatuses+9), DecodeStatus: DecodeStatusPending})
+	entries := mgr.GetHistory(2, 10)
+	if entries[0].DecodeStatus != DecodeStatusPending {
+		t.Fatalf("evicted pending status leaked onto pending-0: %+v", entries[0])
+	}
+	if entries[1].DecodeStatus != DecodeStatusDecodeFailed {
+		t.Fatalf("recent pending status was lost: %+v", entries[1])
+	}
+
+	// Fill another channel's ring exactly once, then update an evicted event.
+	// The overwritten ring slot must not inherit the late status of the evicted id.
+	for i := 0; i < ringBufferSize; i++ {
+		mgr.RecordRXWithMeta("node-1", 3, []byte{byte(i)}, EntryMeta{
+			EventID:      fmt.Sprintf("ring-%d", i),
+			DecodeStatus: DecodeStatusParsed,
+		})
+	}
+	mgr.SetDecodeStatus(3, "ring-0", DecodeStatusDecodeFailed)
+	mgr.RecordRXWithMeta("node-1", 3, []byte{0xFF}, EntryMeta{
+		EventID:      fmt.Sprintf("ring-%d", ringBufferSize),
+		DecodeStatus: DecodeStatusPending,
+	})
+	ring := mgr.GetHistory(3, ringBufferSize)
+	if len(ring) != ringBufferSize {
+		t.Fatalf("ring length = %d, want %d", len(ring), ringBufferSize)
+	}
+	if ring[0].EventID != "ring-1" || ring[0].DecodeStatus != DecodeStatusParsed {
+		t.Fatalf("ring head after overwrite = %+v, want ring-1/parsed", ring[0])
+	}
+	last := ring[len(ring)-1]
+	if last.EventID != fmt.Sprintf("ring-%d", ringBufferSize) || last.DecodeStatus != DecodeStatusPending {
+		t.Fatalf("new ring entry inherited stale status: %+v", last)
+	}
+	for _, e := range ring {
+		if e.EventID == "ring-0" {
+			t.Fatalf("evicted ring-0 reappeared: %+v", e)
+		}
+		if e.DecodeStatus == DecodeStatusDecodeFailed {
+			t.Fatalf("late status leaked onto another ring entry: %+v", e)
+		}
 	}
 }

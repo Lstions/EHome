@@ -28,6 +28,26 @@ export interface Channel {
   created_at?: string
 }
 
+/** One raw RX/TX record from GET /api/v1/channels/:id/terminal. */
+export interface TerminalHistoryEntry {
+  timestamp: string
+  direction: 'tx' | 'rx'
+  data_hex: string
+  data_ascii?: string
+  length?: number
+  event_id?: string
+  error_code?: number
+  request_id?: number
+  edge_device_id?: number
+  decode_status?: string
+}
+
+export interface TerminalHistoryResponse {
+  channel_id: number
+  count: number
+  entries: TerminalHistoryEntry[]
+}
+
 /**
  * /channels 服务端分页的页长上界（与后端 pageSize > 200 → clamp 回 20 的约定一致）。
  * "要全量"的调用方必须显式传它 —— 不传时服务端只给默认的 20 条。
@@ -190,6 +210,17 @@ export const channelApi = {
     }
     const response = await client.post<unknown, { data: ChannelWriteResponse }>(`/api/v1/channels/${id}/terminal/write`, body)
     return response.data
+  },
+
+  /** Load the retained terminal ring buffer for one channel (backend cap: 256). */
+  async terminalHistory(id: number, count: number = 256): Promise<TerminalHistoryEntry[]> {
+    const response = await client.get<unknown, TerminalHistoryResponse>(`/api/v1/channels/${id}/terminal`, {
+      params: { count },
+    })
+    if (!response || !Array.isArray(response.entries)) {
+      throw new Error('获取终端历史失败：响应格式无效')
+    }
+    return response.entries
   },
 
   // 扫描通道所在总线
