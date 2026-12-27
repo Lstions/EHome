@@ -212,15 +212,21 @@ func TestTechfineSettingPlanCompile(t *testing.T) {
 	if _, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"BAD"}`)); err == nil {
 		t.Fatal("invalid enum must be rejected")
 	}
-	profile, err := d.CompileControlActionPlan("set_battery_voltage_profile", json.RawMessage(`{"low_voltage":44.0,"charge_voltage":56.4,"float_voltage":54.0}`))
-	if err != nil {
-		t.Fatal(err)
+	// set_battery_voltage_profile is now a coordinated_sequence action: the old
+	// fixed three-write plan/verifier path must be unreachable. Its safe order is
+	// compiled by the driver coordinator against a fresh HEEP1 baseline.
+	profileParams := json.RawMessage(`{"low_voltage":44.0,"charge_voltage":56.4,"float_voltage":54.0}`)
+	if _, err := d.CompileControlActionPlan("set_battery_voltage_profile", profileParams); err == nil {
+		t.Fatal("coordinated battery profile must not compile the old fixed three-write plan")
 	}
-	if len(profile.Steps) != 4 {
-		t.Fatalf("battery profile steps=%d, want 4", len(profile.Steps))
+	if _, err := d.VerifyControlAction("set_battery_voltage_profile", profileParams, encodeBatchSteps([]byte("(ACK0000\r"), []byte("HAVE\r"))); err == nil {
+		t.Fatal("coordinated battery profile must not use the old physical verifier")
 	}
-	if _, err := d.CompileControlActionPlan("set_battery_voltage_profile", json.RawMessage(`{"low_voltage":44.0,"charge_voltage":54.0,"float_voltage":54.0}`)); err == nil {
-		t.Fatal("charge_voltage <= float_voltage must be rejected")
+	if err := d.ValidateControlActionCoordinated("set_battery_voltage_profile", profileParams); err != nil {
+		t.Fatalf("valid coordinated profile params rejected: %v", err)
+	}
+	if err := d.ValidateControlActionCoordinated("set_battery_voltage_profile", json.RawMessage(`{"low_voltage":44.0,"charge_voltage":54.0,"float_voltage":54.0}`)); err == nil {
+		t.Fatal("charge_voltage <= float_voltage must be rejected by static validation")
 	}
 }
 

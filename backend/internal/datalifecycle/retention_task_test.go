@@ -156,7 +156,7 @@ func TestRetentionTask_NegativeWindowIgnored(t *testing.T) {
 // 这一组用例钉住三件事，缺一不可:
 //   1. days=0 时**数据一行都不删**（分区 DROP + 行级 DELETE 都跳过）；
 //   2. days=0 时**旁路清理器照跑** —— 它们没有独立 goroutine，唯一调用点就是 RunOnce，
-//      整体 return 会让通知/审计/命令域等 8 张表无限增长；
+//      整体 return 会让通知/审计/命令域等 9 张表无限增长；
 //   3. 结果里 Permanent=true，让调用方能区分「永久」与「保留 N 天」。
 
 // seedPermanentRetentionRows 造两件事：一条远古 unified_data 行 + 一条过期的已读通知。
@@ -230,7 +230,7 @@ func TestRetentionTask_PermanentRetentionStillRunsBypassCleaners(t *testing.T) {
 
 	// 过期已读通知必须被删掉 —— 证明旁路清理器真的跑了（没有被永久保留连带跳过）。
 	if got := countNotifications(t, db); got != 0 {
-		t.Errorf("notifications 剩余 = %d, want 0（旁路清理器必须照跑；跳过会让 8 张表无限增长）", got)
+		t.Errorf("notifications 剩余 = %d, want 0（旁路清理器必须照跑；跳过会让 9 张表无限增长）", got)
 	}
 	// 同时数据行仍在（上一条用例已单独断言，这里再确认两条路径互不干扰）。
 	var rows int64

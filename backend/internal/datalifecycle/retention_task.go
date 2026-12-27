@@ -67,30 +67,35 @@ type RetentionTask struct {
 	// 它的清理带【分层窗口 + pending_confirm 显式排除 + 白名单 fail-closed】三重约束,
 	// 详见 automation_event_cleanup.go 文件头。
 	events *AutomationEventCleaner
-	// 命令域三表清理 (运行期无界增长表设计 §2.4/§2.5/§2.6): 三个清理器【各自独立】,
-	// 因为三张表的保留策略各不相同 (execution 730d 终态 / attempt 730d 全部 /
-	// outbox 30d 终态)。"三张表一套参数"正是设计 §3 专项要防的错误。
+	// 命令域清理 (运行期无界增长表设计 §2.4/§2.5/§2.6 + 编排事务表): 四个清理器
+	// 【各自独立】, 因为保留策略各不相同 (execution 730d 终态 / attempt 730d 全部 /
+	// outbox 30d 终态 / command_transactions 730d 终态未锁)。"一套参数删全部"正是
+	// 设计 §3 专项要防的错误。
 	// 同样挂在本任务上 (同一 RunOnce 调用点), 不新增 goroutine、不改 main.go;
 	// 失败只 slog.Warn + 指标, 不影响逐设备 retention 主流程。
 	commandExecutions *CommandExecutionCleaner
 	commandAttempts   *CommandAttemptCleaner
 	commandOutboxes   *CommandOutboxCleaner
+	// commandTransactions 清理编排父命令的持久状态机 (2026-12-27 新增, 设计 §7.3.2):
+	// 与 execution 同寿命 (730d), 只删终态/未持锁/父执行不在途/已到期的事务行,
+	// 避免父执行被删后留下永远无人清理的孤儿; 失败只 slog.Warn + 指标。
+	commandTransactions *CommandTransactionCleaner
 	// audit 清理 security_audit_events (运行期无界增长表设计 §2.3 的裁决: 统一保留
-	// 730 天, 按 created_at 删)。它是本批八张表里最后一个此前没有清理器的表 ——
+	// 730 天, 按 created_at 删)。它是本批元数据表里最后一个此前没有清理器的表 ——
 	// 在此之前表只增不减 (实测 3797 行 / 1.9 MB)。
-	// 与上面六个清理器同一 RunOnce 调用点 (第 7 个), 不新增 goroutine、不改 main.go;
+	// 与上面七个清理器同一 RunOnce 调用点 (第 8 个), 不新增 goroutine、不改 main.go;
 	// 失败只 slog.Warn + 指标, 不影响逐设备 retention 主流程。
 	audit *SecurityAuditCleaner
 	// nodeEvents 清理 node_events (运行期无界增长表设计 §2.2 的裁决: 统一保留
 	// 400 天, 按 created_at 删, 【不设分层档位】)。
 	//
-	// ⚠️ 口径纠正: audit 上面的注释曾把 security_audit_events 称作"本批八张表里
+	// ⚠️ 口径纠正: audit 上面的注释曾把 security_audit_events 称作"本批元数据表里
 	// 最后一个此前没有清理器的表"—— 那句对 §2.3 成立, 对本表【不成立】。实测本表
 	// (node_events) 才是真正被漏掉的那一张: §2.2 的裁决 2026-09-13 就已落下, 但全仓
 	// 零 Delete NodeEvent / 零 DELETE FROM node_events, 表只增不减 (实测 6098 行 /
 	// 2026-08-11 → 09-12)。详见 node_event_cleanup.go 文件头。
 	//
-	// 与上面七个清理器同一 RunOnce 调用点 (第 8 个), 不新增 goroutine、不改 main.go;
+	// 与上面八个清理器同一 RunOnce 调用点 (第 9 个), 不新增 goroutine、不改 main.go;
 	// 失败只 slog.Warn + 指标, 不影响逐设备 retention 主流程。
 	nodeEvents *NodeEventCleaner
 	// now is injectable for tests.
@@ -113,11 +118,12 @@ func NewRetentionTask(db *gorm.DB) *RetentionTask {
 		deliveries:   NewNotificationDeliveryCleaner(db),
 		events:       NewAutomationEventCleaner(db),
 
-		commandExecutions: NewCommandExecutionCleaner(db),
-		commandAttempts:   NewCommandAttemptCleaner(db),
-		commandOutboxes:   NewCommandOutboxCleaner(db),
-		audit:             NewSecurityAuditCleaner(db),
-		nodeEvents:        NewNodeEventCleaner(db),
+		commandExecutions:   NewCommandExecutionCleaner(db),
+		commandAttempts:     NewCommandAttemptCleaner(db),
+		commandOutboxes:     NewCommandOutboxCleaner(db),
+		commandTransactions: NewCommandTransactionCleaner(db),
+		audit:               NewSecurityAuditCleaner(db),
+		nodeEvents:          NewNodeEventCleaner(db),
 
 		now:    time.Now,
 		stopCh: make(chan struct{}),
@@ -208,12 +214,12 @@ func (r *RetentionTask) runOnceLogged() {
 //   - 保留期只有一个系统级窗口 EHOME_DATA_RETENTION_DAYS（默认 90 天）；
 //   - 先按月 DROP 分区（整月分区的每一天都已过期才删，见 dropExpiredPartitionsOnce），
 //     再对剩余边界分区按 timestamp 做精确分批 DELETE；
-//   - **保留期为 0 表示永久保留**：上面两步整段跳过，但下面 8 个旁路清理器照跑
+//   - **保留期为 0 表示永久保留**：上面两步整段跳过，但下面 9 个旁路清理器照跑
 //     （它们的窗口来自各自的常量，与数据保留期无关）；
 //   - 不再有「按身份跳过」「pending 合并顺延」这类守卫 —— 它们存在的唯一理由是
 //     「不同身份有不同的到期日」，而系统级窗口下这个前提不存在。
 //
-// 旁路清理器（notifications / deliveries / automation_events / 命令域三表 /
+// 旁路清理器（notifications / deliveries / automation_events / 命令域表 /
 // 审计 / node_events）与本任务同频、同一调用点，顺序与理由见下方逐条注释；
 // 任何一项失败都只告警，绝不影响数据保留期主流程。
 //
@@ -221,7 +227,7 @@ func (r *RetentionTask) runOnceLogged() {
 // 用户说的「所有数据要长期保留」指的是**遥测数据**（unified_data / device_data /
 // telemetry_frame）。旁路清理器删的是通知、投递审计、自动化事件、命令记录、安全审计、
 // 节点事件 —— 这些是**元数据**，且它们**没有独立 goroutine**，唯一调用点就是本函数。
-// 整体 return 会让这 8 张表无限增长，把「保留数据」变成「全库膨胀」的事故。
+// 整体 return 会让这 9 张表无限增长，把「保留数据」变成「全库膨胀」的事故。
 func (r *RetentionTask) RunOnce(ctx context.Context) ([]RetentionResult, error) {
 	days := SystemRetentionDays()
 	// ==================== 0 = 永久保留（2026-11-07）====================
@@ -230,10 +236,10 @@ func (r *RetentionTask) RunOnce(ctx context.Context) ([]RetentionResult, error) 
 	// （那是个反向 bug：设 0 想永久保留，反而删得更狠）。改成:
 	//
 	//	days <= 0 ⇒ 跳过【数据】删除（分区 DROP + 行级 DELETE），
-	//	           但**旁路清理器全部照跑** —— 通知/投递/自动化事件/命令域三表/
+	//	           但**旁路清理器全部照跑** —— 通知/投递/自动化事件/命令域表/
 	//	           审计/node_events 各有自己的保留期常量，与数据保留期无关。
 	//
-	// 为什么不能「整体 return」：那会让这 8 张表**无限增长**（它们的清理器没有
+	// 为什么不能「整体 return」：那会让这 9 张表**无限增长**（它们的清理器没有
 	// 独立 goroutine，唯一调用点就是本函数），把一个「保留数据」的需求变成
 	// 「所有表都永久膨胀」的事故。而它们清理的是**运维/审计元数据**，不是用户
 	// 的遥测数据 —— 用户说的「所有数据」不包含这些。
@@ -278,16 +284,21 @@ func (r *RetentionTask) RunOnce(ctx context.Context) ([]RetentionResult, error) 
 		r.events.runOnceLogged(ctx)
 	}
 
-	// 命令域三表清理 (设计 §2.4/§2.5/§2.6)。顺序不是任意的:
+	// 命令域表清理 (设计 §2.4/§2.5/§2.6 + 编排事务表)。顺序不是任意的:
 	//  1. executions 先删 —— outbox 的删除条件之一是"对应 execution 不处于非终态",
 	//     先删掉到期终态 execution 会让更多到期 outbox 在同一轮里满足条件;
-	//  2. outboxes 再删 (30 天窗, 唯一可短留的表);
-	//  3. attempts 最后删 (730 天窗, 与 executions 同寿命 —— 防伪锚点不得短留)。
-	// 三者都是独立的单表 DELETE (零级联), 换个顺序也不会错, 但这样同一轮能一次清完。
+	//  2. command_transactions 紧随其后 —— 父执行刚被删 (或已终态且到期) 的事务行
+	//     同一轮就满足"终态 + 未锁 + 父执行不在途 + 到期"条件, 不留孤儿;
+	//  3. outboxes 再删 (30 天窗, 唯一可短留的表);
+	//  4. attempts 最后删 (730 天窗, 与 executions 同寿命 —— 防伪锚点不得短留)。
+	// 四者都是独立的单表 DELETE (零级联), 换个顺序也不会错, 但这样同一轮能一次清完。
 	//
-	// 三个清理器各自独立失败: 旁路操作, 失败仅告警, 绝不影响下面的逐设备保留期删除。
+	// 四个清理器各自独立失败: 旁路操作, 失败仅告警, 绝不影响下面的逐设备保留期删除。
 	if ctx.Err() == nil {
 		r.commandExecutions.runOnceLogged(ctx)
+	}
+	if ctx.Err() == nil {
+		r.commandTransactions.runOnceLogged(ctx)
 	}
 	if ctx.Err() == nil {
 		r.commandOutboxes.runOnceLogged(ctx)
@@ -298,7 +309,7 @@ func (r *RetentionTask) RunOnce(ctx context.Context) ([]RetentionResult, error) 
 
 	// 运行期无界增长表 §2.3 (本批最后一个缺口): security_audit_events 单一时间窗
 	// 清理 (730 天, 按 created_at)。它是 append-only 审计证据, 无状态档位, 因此与
-	// 上面六个清理器不同 —— 没有白名单, 整表按时间删 (与 notification_cleanup 同型)。
+	// 上面七个清理器不同 —— 没有白名单, 整表按时间删 (与 notification_cleanup 同型)。
 	// 放在命令域之后不是任意的: 本表 request_id 指向 command_executions.command_id
 	// (INV-6), 同一轮里先清命令域再清审计, 审计行【最后】消失。
 	if ctx.Err() == nil {
@@ -307,9 +318,9 @@ func (r *RetentionTask) RunOnce(ctx context.Context) ([]RetentionResult, error) 
 
 	// 运行期无界增长表 §2.2: node_events 单一时间窗清理 (400 天, 按 created_at)。
 	// 本表【不分层】—— 99.6% 是 offline, 而 offline 恰恰是运维时间线的主内容, 按
-	// event_type 分档等于删掉时间线本身 (§2.2 理由 1); 它是本批八张表里唯一保存
+	// event_type 分档等于删掉时间线本身 (§2.2 理由 1); 它是本批元数据表里唯一保存
 	// "已不存在的节点"历史的表, 因此单表 DELETE、零级联, 绝不碰 nodes (INV-3)。
-	// 放在最后 (第 8 个) 不是任意的: 本表与命令域/审计没有跨表引用, 排在其后是为了
+	// 放在最后 (第 9 个) 不是任意的: 本表与命令域/审计没有跨表引用, 排在其后是为了
 	// 让"无引用关系的最慢增长表"不插在命令域与审计之间 (那两者有 INV-6 的先后约定)。
 	if ctx.Err() == nil {
 		r.nodeEvents.runOnceLogged(ctx)

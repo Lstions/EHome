@@ -26,7 +26,9 @@ func validateTransition(from, to string) error {
 		return fmt.Errorf("terminal execution cannot transition from %s", from)
 	}
 	allowed := map[string]map[string]bool{
-		StatusQueued:         {StatusDispatched: true, StatusCancelled: true, StatusUnknown: true, StatusFailed: true},
+		// Coordinated parent commands leave QUEUED for VERIFYING when the
+		// coordinator acquires the channel lock and enqueues the baseline read.
+		StatusQueued:         {StatusDispatched: true, StatusVerifying: true, StatusCancelled: true, StatusUnknown: true, StatusFailed: true},
 		StatusDispatched:     {StatusDeviceAccepted: true, StatusVerifying: true, StatusSucceeded: true, StatusFailed: true, StatusUnknown: true},
 		StatusDeviceAccepted: {StatusVerifying: true, StatusSucceeded: true, StatusFailed: true, StatusUnknown: true},
 		StatusVerifying:      {StatusSucceeded: true, StatusFailed: true, StatusUnknown: true},

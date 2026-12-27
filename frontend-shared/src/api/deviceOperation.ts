@@ -29,13 +29,41 @@ export interface SettingSpec {
 export type RiskLevel = 'normal' | 'elevated'
 export type ActionExposure = 'automation' | 'diagnostic' | 'configuration'
 export interface ActionPreset { id: string; label: string; description?: string; params: Record<string, unknown> }
-export interface ActionDefinition { id: string; version: number; name: string; description: string; device_type: string; semantics: string; risk_reason?: string; risk_level?: RiskLevel; requires_confirmation?: boolean; exposure?: ActionExposure; presets?: ActionPreset[]; setting?: SettingSpec; execution_shape?: 'single' | 'bounded_sequence'; verification?: 'none' | 'ack' | 'readback' | 'observation'; at_most_once?: boolean; max_steps?: number; availability_code?: string; availability_reason?: string; transport: 'channel_cmd_v2'; input_schema?: ActionParameterSchema }
+export interface ActionDefinition { id: string; version: number; name: string; description: string; device_type: string; semantics: string; risk_reason?: string; risk_level?: RiskLevel; requires_confirmation?: boolean; exposure?: ActionExposure; presets?: ActionPreset[]; setting?: SettingSpec; execution_shape?: 'single' | 'bounded_sequence' | 'coordinated_sequence'; verification?: 'none' | 'ack' | 'readback' | 'observation'; at_most_once?: boolean; max_steps?: number; availability_code?: string; availability_reason?: string; transport: 'channel_cmd_v2'; input_schema?: ActionParameterSchema }
 export interface EffectiveAction { definition: ActionDefinition; available: boolean; reason?: string; reason_code?: string; configurable?: boolean; runtime_reason?: string; runtime_reason_code?: string }
 export interface VerifiedSensorValue { name: string; value: number; unit?: string; string_value?: string }
 export interface ConfirmationGrant { token: string; expires_at: string }
 export type ManualResolutionOutcome = 'CONFIRMED_SUCCEEDED' | 'CONFIRMED_FAILED' | 'ACKNOWLEDGED_UNKNOWN'
 export interface ManualResolution { outcome: ManualResolutionOutcome; reason: string; resolved_by: number; resolved_at: string }
-export interface DeviceOperation { command_id: string; edge_device_id: number; node_id: string; action_id: string; action_version: number; status: OperationStatus; final_reason?: string; failure_detail?: string; verified_result?: VerifiedSensorValue[]; manual_resolution?: ManualResolution; created_at: string; updated_at: string; completed_at?: string }
+/** 编排动作的整体结果；字段级结果与安全回读（不含原始帧）。 */
+export type OperationOutcome = 'succeeded' | 'rolled_back' | 'partial' | 'failed' | 'unknown'
+export type OperationFieldOutcome = 'applied' | 'unchanged' | 'rejected' | 'not_applied' | 'rolled_back' | 'rollback_failed' | 'external_changed' | 'unknown'
+export type OperationRollbackStatus = 'none' | 'complete' | 'incomplete'
+export interface OperationFieldResult { param: string; outcome: OperationFieldOutcome }
+export interface OperationResultDetail {
+  outcome?: OperationOutcome
+  message?: string
+  fields?: OperationFieldResult[]
+  rollback?: OperationRollbackStatus
+  readback?: VerifiedSensorValue[]
+}
+export interface DeviceOperation {
+  command_id: string
+  edge_device_id: number
+  node_id: string
+  action_id: string
+  action_version: number
+  status: OperationStatus
+  final_reason?: string
+  failure_detail?: string
+  verified_result?: VerifiedSensorValue[]
+  /** 旧后端不返回或返回 {}，展示层必须按可选处理 */
+  result_detail?: OperationResultDetail
+  manual_resolution?: ManualResolution
+  created_at: string
+  updated_at: string
+  completed_at?: string
+}
 const unwrap = <T>(response: ApiEnvelope<T>): T => response.data
 export function newIdempotencyKey(): string {
   const cryptoApi = globalThis.crypto as (Crypto & { randomUUID?: () => string }) | undefined

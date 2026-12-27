@@ -15,14 +15,27 @@ import (
 
 // CommandExecutionCleanupReport summarizes one command_executions cleanup pass.
 //
-// DeletedByStatus 是【每档实际删除的行数】, 不是"按白名单尝试的次数" ——
-// 报告与基线累加必须逐字段一致 (B-INV-3: 累加行数与删除行数不许分叉)。
+// 2026-12-27 编排内部子命令上线后, 删除范围分成两类且口径不同:
+//   - 用户可见行 (parent_command_id IS NULL): 父命令与普通命令, 删除行累加进
+//     command_metrics_baselines (Control 指标读它);
+//   - 隐藏子命令 (parent_command_id IS NOT NULL): 与用户行同窗清理 (含无人工
+//     处置入口的 UNKNOWN 子命令), 但【不得】累加进基线 —— 按方案 §7.2.6, Control
+//     指标只统计 parent_command_id IS NULL 的行 (api/handler_metrics.go), 累加了会
+//     让面板永久虚高。
+//
+// 因此本报告把删除总数拆成 DeletedVisibleTotal / DeletedHiddenChildren,
+// 且 DeletedTotal == DeletedVisibleTotal + DeletedHiddenChildren。
+// DeletedByStatus 是【每档实际删除的全部行数】 (可见 + 隐藏), 与 DeletedTotal 对齐;
+// BaselineApplied 只与 DeletedVisibleTotal 逐字段相等 (B-INV-3: 累加行数与
+// 用户可见删除行数不许分叉)。
 type CommandExecutionCleanupReport struct {
-	DeletedTotal    int64            `json:"deleted_total"`
-	DeletedByStatus map[string]int64 `json:"deleted_by_status,omitempty"`
-	// BaselineApplied 是本次【实际写进 command_metrics_baselines 的】增量。
-	// 正常情况下它与 DeletedTotal 逐字段相等; 分开记录是为了让"删了行但没累加
-	// 基线"这种损坏在报告里立刻可见 (而不是只能靠面板数字变小才发现)。
+	DeletedTotal          int64            `json:"deleted_total"`
+	DeletedVisibleTotal   int64            `json:"deleted_visible_total"`
+	DeletedHiddenChildren int64            `json:"deleted_hidden_children"`
+	DeletedByStatus       map[string]int64 `json:"deleted_by_status,omitempty"`
+	// BaselineApplied 是本次【实际写进 command_metrics_baselines 的】增量, 只包含
+	// 用户可见删除行。正常情况它与 DeletedVisibleTotal / 用户可见分档删除行逐字段
+	// 相等; 分开记录是为了让"删了行但没累加基线"或"把隐藏子命令算进基线"立刻可见。
 	BaselineApplied commandexec.MetricsBaselineDelta `json:"baseline_applied"`
 }
 
@@ -79,9 +92,11 @@ func (c *CommandExecutionCleaner) retentionWindowDays() int {
 	return DefaultCommandExecutionRetentionDays
 }
 
-// RunOnce deletes terminal executions older than the retention window,
-// accumulating the deleted counts into the metrics baseline in the SAME
-// transaction as each delete (INV-2: 面板计数不得被清理改写)。
+// RunOnce deletes terminal executions older than the retention window.
+//
+// 用户可见行 (parent_command_id IS NULL): 每批删除与基线累加在同一事务内完成
+// (INV-2: 面板计数不得被清理改写)。隐藏子命令 (parent_command_id IS NOT NULL):
+// 用同一条 PrunableExecutionsQuery + 同一批处理循环清理, 但不写基线。
 //
 // Idempotent: a second pass finds nothing past the cutoff and deletes 0 rows.
 // Returns the error of the failing pass; the caller logs it and moves on —
@@ -93,48 +108,80 @@ func (c *CommandExecutionCleaner) RunOnce(ctx context.Context) (CommandExecution
 	}
 	cutoff := c.now().Add(-time.Duration(c.retentionWindowDays()) * 24 * time.Hour)
 	batchSize := commandDomainBatchSize(c.db, c.batchSize)
+	// visibleByStatus 用于自检: 用户可见删除行按状态分桶 == BaselineApplied 逐字段。
+	visibleByStatus := map[string]int64{}
 
 	for _, status := range terminalExecutionStatuses() {
-		deleted, delta, err := c.deleteStatusBatches(ctx, status, cutoff, batchSize)
+		visibleDeleted, visibleDelta, err := c.deleteStatusBatches(ctx, status, cutoff, batchSize, true)
 		if err != nil {
 			metrics.LifecycleTaskFailures.WithLabelValues("command_execution_cleanup").Inc()
 			return report, err
 		}
-		report.DeletedTotal += deleted
-		if deleted > 0 {
-			report.DeletedByStatus[status] = deleted
+		hiddenDeleted, _, err := c.deleteStatusBatches(ctx, status, cutoff, batchSize, false)
+		if err != nil {
+			metrics.LifecycleTaskFailures.WithLabelValues("command_execution_cleanup").Inc()
+			return report, err
 		}
-		report.BaselineApplied.Total += delta.Total
-		report.BaselineApplied.Succeeded += delta.Succeeded
-		report.BaselineApplied.Failed += delta.Failed
-		report.BaselineApplied.Unknown += delta.Unknown
-		report.BaselineApplied.Cancelled += delta.Cancelled
+		report.DeletedVisibleTotal += visibleDeleted
+		report.DeletedHiddenChildren += hiddenDeleted
+		report.DeletedTotal += visibleDeleted + hiddenDeleted
+		if statusDeleted := visibleDeleted + hiddenDeleted; statusDeleted > 0 {
+			report.DeletedByStatus[status] = statusDeleted
+		}
+		visibleByStatus[status] += visibleDeleted
+		report.BaselineApplied.Total += visibleDelta.Total
+		report.BaselineApplied.Succeeded += visibleDelta.Succeeded
+		report.BaselineApplied.Failed += visibleDelta.Failed
+		report.BaselineApplied.Unknown += visibleDelta.Unknown
+		report.BaselineApplied.Cancelled += visibleDelta.Cancelled
 	}
 
 	if report.DeletedTotal > 0 {
 		metrics.LifecyclePurgedRows.WithLabelValues("command_execution_cleanup").Add(float64(report.DeletedTotal))
 	}
-	// 报告自检: 删除行数与基线累加必须逐字段一致。不一致说明有人把累加与删除拆开了
-	// (或改了其中一侧的过滤条件) —— 那是 INV-2 的直接违反, 必须在日志里炸出来。
-	if report.BaselineApplied.Total != report.DeletedTotal {
+	// 报告自检 1: 删除总数必须等于两类删除之和。
+	if report.DeletedTotal != report.DeletedVisibleTotal+report.DeletedHiddenChildren {
+		slog.Error("datalifecycle: command execution cleanup deleted total mismatch",
+			"deleted_total", report.DeletedTotal,
+			"deleted_visible_total", report.DeletedVisibleTotal,
+			"deleted_hidden_children", report.DeletedHiddenChildren)
+	}
+	// 报告自检 2: 基线累加只允许等于用户可见删除行 (逐字段)。不一致说明有人把累加与
+	// 删除拆开了, 或把隐藏子命令按到了基线 —— 都是 INV-2 / B-INV-3 的直接违反。
+	expectedBaseline := expectedVisibleBaselineDelta(visibleByStatus)
+	if report.BaselineApplied != expectedBaseline {
 		slog.Error("datalifecycle: command execution cleanup baseline mismatch",
-			"deleted_total", report.DeletedTotal, "baseline_total", report.BaselineApplied.Total)
+			"deleted_visible_total", report.DeletedVisibleTotal,
+			"baseline_applied", report.BaselineApplied,
+			"expected_baseline", expectedBaseline)
 	}
 	return report, nil
 }
 
 // deleteStatusBatches 删除【单一终态】中到期且可清理的执行行, 每批一个独立事务。
 //
-// 每批事务内固定三步 (顺序不可换):
+// visible=true: 只处理用户可见行 (parent_command_id IS NULL), 每批事务内固定三步
+// (顺序不可换):
 //  1. 用 PrunableExecutionsQuery 选出本批的 command_id (LIMIT batchSize);
 //  2. 按主键删除【同一批 id】(不是按时间重新筛一遍 —— 批间可能有人写入新行);
 //  3. 用【实际删掉的行数】累加基线 (AccumulateMetricsBaseline, 同一事务)。
 //
 // 第 3 步与第 2 步同事务是本函数的全部意义: 分开做会留下"行删了但基线没加"的窗口,
 // 面板数字凭空变小 —— 正是 INV-2 要防的损坏。
-func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, status string, cutoff time.Time, batchSize int) (int64, commandexec.MetricsBaselineDelta, error) {
+//
+// visible=false: 处理隐藏编排子命令 (parent_command_id IS NOT NULL), 复用同一条
+// PrunableExecutionsQuery 与同一批处理循环, 但【不写基线】 —— 它们的终态 UNKNOWN
+// 没有人工处置入口, 由 PrunableExecutionsQuery 的 parent_command_id 分支同窗清理;
+// Control 指标过滤隐藏子命令, 若把它们的删除行算进基线, 面板数字会永久虚高。
+func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, status string, cutoff time.Time, batchSize int, visible bool) (int64, commandexec.MetricsBaselineDelta, error) {
 	var total int64
 	var delta commandexec.MetricsBaselineDelta
+	visibility := "hidden child"
+	visibilityPredicate := "parent_command_id IS NOT NULL"
+	if visible {
+		visibility = "user-visible"
+		visibilityPredicate = "parent_command_id IS NULL"
+	}
 	for batch := 0; batch < maxPurgeBatches; batch++ {
 		var batchDelta commandexec.MetricsBaselineDelta
 		var affected int64
@@ -142,10 +189,11 @@ func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, statu
 			var ids []string
 			if err := commandexec.PrunableExecutionsQuery(tx, cutoff).
 				Where("status = ?", status).
+				Where(visibilityPredicate).
 				Order("command_id").
 				Limit(batchSize).
 				Pluck("command_id", &ids).Error; err != nil {
-				return fmt.Errorf("select prunable command executions (status=%s): %w", status, err)
+				return fmt.Errorf("select prunable command executions (status=%s, %s): %w", status, visibility, err)
 			}
 			if len(ids) == 0 {
 				return nil
@@ -155,15 +203,19 @@ func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, statu
 				args = append(args, id)
 			}
 			res := tx.Exec(
-				"DELETE FROM command_executions WHERE command_id IN ("+placeholders(len(ids))+")",
+				"DELETE FROM command_executions WHERE command_id IN ("+placeholders(len(ids))+") AND "+visibilityPredicate,
 				args...,
 			)
 			if res.Error != nil {
-				return fmt.Errorf("delete command executions (status=%s): %w", status, res.Error)
+				return fmt.Errorf("delete command executions (status=%s, %s): %w", status, visibility, res.Error)
 			}
 			affected = res.RowsAffected
+			if !visible {
+				// 隐藏子命令不累加 command_metrics_baselines (Control 指标只统计用户可见行)。
+				return nil
+			}
 
-			// 基线按【实际删除的行数】累加, 且只累加本档对应的桶。
+			// 基线按【实际删除的用户可见行数】累加, 且只累加本档对应的桶。
 			batchDelta.Total = affected
 			switch status {
 			case commandexec.StatusSucceeded:
@@ -172,9 +224,8 @@ func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, statu
 				batchDelta.Failed = affected
 			case commandexec.StatusUnknown:
 				// 【只有已被人工处置的 UNKNOWN 会走到这里】——
-				// PrunableExecutionsQuery 的第二分支要求 EXISTS(command_manual_resolutions)。
-				// 未处置的 UNKNOWN 根本不在候选集里, 因此"悬案被清理器代替人结案"
-				// 不可能发生 (硬约束 1)。
+				// PrunableExecutionsQuery 的第二分支要求 EXISTS(command_manual_resolutions)
+				// (用户可见行); 隐藏子命令的 UNKNOWN 走 visible=false 另一段, 不在此处。
 				batchDelta.Unknown = affected
 			case commandexec.StatusCancelled:
 				batchDelta.Cancelled = affected
@@ -182,7 +233,7 @@ func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, statu
 			return commandexec.AccumulateMetricsBaseline(tx, batchDelta)
 		})
 		if err != nil {
-			return total, delta, fmt.Errorf("datalifecycle: command execution cleanup batch (status=%s): %w", status, err)
+			return total, delta, fmt.Errorf("datalifecycle: command execution cleanup batch (status=%s, %s): %w", status, visibility, err)
 		}
 		total += affected
 		delta.Total += batchDelta.Total
@@ -201,6 +252,30 @@ func (c *CommandExecutionCleaner) deleteStatusBatches(ctx context.Context, statu
 	return total, delta, nil
 }
 
+// expectedVisibleBaselineDelta 把用户可见删除行按状态映射成基线增量期望值,
+// 用于 RunOnce 自检: BaselineApplied 必须与它逐字段相等 (隐藏子命令永远不计入)。
+func expectedVisibleBaselineDelta(visibleByStatus map[string]int64) commandexec.MetricsBaselineDelta {
+	var delta commandexec.MetricsBaselineDelta
+	for _, status := range terminalExecutionStatuses() {
+		affected := visibleByStatus[status]
+		if affected == 0 {
+			continue
+		}
+		delta.Total += affected
+		switch status {
+		case commandexec.StatusSucceeded:
+			delta.Succeeded += affected
+		case commandexec.StatusFailed:
+			delta.Failed += affected
+		case commandexec.StatusUnknown:
+			delta.Unknown += affected
+		case commandexec.StatusCancelled:
+			delta.Cancelled += affected
+		}
+	}
+	return delta
+}
+
 // runOnceLogged is the best-effort wrapper used by the daily retention task:
 // 失败只记日志与指标, 不向调用方传播 (旁路清理不得影响主业务)。
 func (c *CommandExecutionCleaner) runOnceLogged(ctx context.Context) {
@@ -213,6 +288,8 @@ func (c *CommandExecutionCleaner) runOnceLogged(ctx context.Context) {
 	if report.DeletedTotal > 0 {
 		slog.Info("datalifecycle: command executions cleaned",
 			"deleted_total", report.DeletedTotal,
+			"deleted_visible_total", report.DeletedVisibleTotal,
+			"deleted_hidden_children", report.DeletedHiddenChildren,
 			"deleted_by_status", report.DeletedByStatus,
 			"baseline_unknown", report.BaselineApplied.Unknown)
 	}
@@ -228,7 +305,9 @@ func (c *CommandExecutionCleaner) runOnceLogged(ctx context.Context) {
 // ExecutionStatusPrunable 报告某终态是否参与时间窗删除【在不考虑人工处置的前提下】。
 //
 // UNKNOWN 恒为 false: 它只有在被 command_manual_resolutions 处置后才可删, 那条路径
-// 由 PrunableExecutionsQuery 的 EXISTS 分支实现, 【不】由这里返回 true。
+// 由 PrunableExecutionsQuery 的 EXISTS 分支实现, 【不】由这里返回 true。隐藏编排
+// 子命令的 UNKNOWN 是另一条例外: 它没有人工处置入口, 由 PrunableExecutionsQuery
+// 的 parent_command_id 分支同窗清理 (基线另由 visible=false 路径隔离)。
 func ExecutionStatusPrunable(status string) bool {
 	for _, s := range commandexec.PrunableStatuses() {
 		if s == status {
@@ -239,7 +318,7 @@ func ExecutionStatusPrunable(status string) bool {
 }
 
 // CommandExecutionCleanupScope 是给测试/文档看的删除范围快照:
-// 白名单状态 + 时间字段 + 窗口, 三者一起构成"这条规则删什么"。
+// 白名单状态 + 时间字段 + 窗口 + UNKNOWN 前提, 一起构成"这条规则删什么"。
 type CommandExecutionCleanupScope struct {
 	Statuses        []string
 	TimeExpression  string
@@ -256,7 +335,7 @@ func ExecutionCleanupScope() CommandExecutionCleanupScope {
 		Statuses:        terminalExecutionStatuses(),
 		TimeExpression:  "COALESCE(completed_at, created_at)",
 		RetentionDays:   DefaultCommandExecutionRetentionDays,
-		UnknownRequires: "EXISTS(command_manual_resolutions.command_id = command_executions.command_id)",
+		UnknownRequires: "EXISTS(command_manual_resolutions.command_id = command_executions.command_id) OR parent_command_id IS NOT NULL (隐藏子命令)",
 	}
 }
 

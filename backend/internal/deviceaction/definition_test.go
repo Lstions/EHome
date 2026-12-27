@@ -194,6 +194,15 @@ func TestTechfineReadActionsExcludeUnverifiedWrites(t *testing.T) {
 				}
 				continue
 			}
+			if definition.ExecutionShape == ExecutionShapeCoordinated {
+				// The battery voltage profile is a server-orchestrated parent: its
+				// execution chain is the trusted coordinator, not a single physical
+				// verifier or plan compiler (the old three-write plan is closed).
+				if definition.AvailabilityCode != "" || !definition.Enabled || definition.coordinator == nil || definition.verifier != nil || definition.planCompiler != nil || definition.compiler != nil || !CurrentEngineAllows(definition) {
+					t.Fatalf("coordinated Techfine write has invalid execution chain: %+v", definition)
+				}
+				continue
+			}
 			if definition.AvailabilityCode != "" || !definition.Enabled || definition.verifier == nil || !CurrentEngineAllows(definition) {
 				t.Fatalf("Techfine write must be registered with a verifier and enabled: %+v", definition)
 			}
@@ -395,5 +404,253 @@ func TestBuiltInSN3001SettersEnabledByDefault(t *testing.T) {
 		if def.ExecutionShape != "single" || def.Verification != "readback" {
 			t.Fatalf("%s must be single-step readback-verified, got %+v", actionID, def)
 		}
+	}
+}
+
+type testCoordinatedCompiler struct{}
+
+func (testCoordinatedCompiler) ValidateControlActionCoordinated(string, json.RawMessage) error {
+	return nil
+}
+func (testCoordinatedCompiler) CompileControlActionCoordinated(string, json.RawMessage, []drivers.SensorData) (drivers.CoordinatedPlan, error) {
+	return drivers.CoordinatedPlan{}, nil
+}
+func (testCoordinatedCompiler) RollbackControlActionCoordinated(string, json.RawMessage, drivers.CoordinatedPlan, []string, []drivers.SensorData) ([]drivers.CoordinatedWriteStep, error) {
+	return nil, nil
+}
+func (testCoordinatedCompiler) EvaluateControlActionCoordinated(string, json.RawMessage, []drivers.SensorData, []drivers.SensorData, drivers.CoordinatedPlan, drivers.CoordinatedExecutionState) (drivers.CoordinatedVerdict, error) {
+	return drivers.CoordinatedVerdict{Outcome: drivers.CoordinatedOutcomeSucceeded, Rollback: drivers.CoordinatedRollbackNone}, nil
+}
+
+func testInternalPlanDefinition() Definition {
+	return Definition{
+		ID: "internal_test", Version: 1, DeviceType: "test", Semantics: "set", Risk: "high",
+		ExecutionShape: "bounded_sequence", Verification: "readback", AtMostOnce: true, MaxSteps: 4,
+		Transport: ChannelCmdV2Adapter, Internal: true,
+		verifier: func(json.RawMessage, []byte) ([]drivers.SensorData, error) { return nil, nil },
+	}
+}
+
+func testPlanStep(kind string) PlanStep {
+	return PlanStep{ID: "step_" + kind, Kind: kind, SingleStep: SingleStep{TXData: []byte{1}, RXTimeoutMS: 1}}
+}
+
+func TestTechfineCoordinatedAndInternalDefinitions(t *testing.T) {
+	registry := NewBuiltInRegistry(nil)
+	profile, ok := registry.Get("techfine_inverter", drivers.BatteryVoltageProfileActionID)
+	if !ok {
+		t.Fatal("coordinated battery profile missing from catalog")
+	}
+	if profile.Version != 2 || profile.ExecutionShape != ExecutionShapeCoordinated || profile.Internal || !profile.AtMostOnce || profile.Verification != "readback" {
+		t.Fatalf("unexpected profile metadata: %+v", profile)
+	}
+	if !profile.Enabled || !CurrentEngineAllows(profile) || profile.coordinator == nil || profile.verifier != nil || profile.compiler != nil || profile.planCompiler != nil || profile.planAddrCompiler != nil {
+		t.Fatalf("profile execution chain is not coordinator-only: %+v", profile)
+	}
+	if profile.Setting == nil || len(profile.Setting.Fields) != 3 {
+		t.Fatalf("profile Setting metadata lost: %+v", profile.Setting)
+	}
+	for name, call := range map[string]func() error{
+		"Compile":     func() error { _, err := profile.Compile(nil); return err },
+		"CompilePlan": func() error { _, err := profile.CompilePlan(nil); return err },
+		"Verify":      func() error { _, err := profile.Verify(nil, []byte("(ACK\r")); return err },
+	} {
+		if err := call(); err == nil {
+			t.Errorf("coordinated profile must not support old %s path", name)
+		}
+	}
+	validParams := json.RawMessage(`{"low_voltage":44.0,"charge_voltage":56.0,"float_voltage":54.0}`)
+	invalidParams := json.RawMessage(`{"low_voltage":44.0,"charge_voltage":54.0,"float_voltage":54.0}`)
+	if err := profile.ValidateCoordinatedParams(validParams); err != nil {
+		t.Fatalf("valid coordinated params rejected: %v", err)
+	}
+	if err := profile.ValidateCoordinatedParams(invalidParams); err == nil {
+		t.Fatal("invalid coordinated params (charge <= float) accepted")
+	}
+	baseline := []drivers.SensorData{
+		{Name: "eeprom_charge_voltage", Value: 58.4},
+		{Name: "eeprom_float_voltage", Value: 58.0},
+		{Name: "eeprom_low_voltage", Value: 44.0},
+	}
+	plan, err := profile.CompileCoordinatedPlan(validParams, baseline)
+	if err != nil {
+		t.Fatalf("CompileCoordinatedPlan: %v", err)
+	}
+	if len(plan.Forward) != 2 || plan.Forward[0].Param != "float_voltage" || plan.Forward[1].Param != "charge_voltage" {
+		t.Fatalf("unexpected profile forward order: %+v", plan)
+	}
+	if len(plan.Rollback) != 2 || plan.Rollback[0].Param != "charge_voltage" || plan.Rollback[1].Param != "float_voltage" {
+		t.Fatalf("unexpected profile rollback order: %+v", plan)
+	}
+	observedAfterFloat := []drivers.SensorData{
+		{Name: "eeprom_charge_voltage", Value: 58.4},
+		{Name: "eeprom_float_voltage", Value: 54.0},
+		{Name: "eeprom_low_voltage", Value: 44.0},
+	}
+	rollback, err := profile.RollbackCoordinatedPlan(validParams, plan, []string{"float_voltage"}, observedAfterFloat)
+	if err != nil {
+		t.Fatalf("RollbackCoordinatedPlan: %v", err)
+	}
+	if len(rollback) != 1 || rollback[0].Param != "float_voltage" || rollback[0].Value != 58.0 {
+		t.Fatalf("unexpected scoped rollback: %+v", rollback)
+	}
+	targetObserved := []drivers.SensorData{
+		{Name: "eeprom_charge_voltage", Value: 56.0},
+		{Name: "eeprom_float_voltage", Value: 54.0},
+		{Name: "eeprom_low_voltage", Value: 44.0},
+	}
+	verdict, err := profile.EvaluateCoordinatedResult(validParams, baseline, targetObserved, plan, drivers.CoordinatedExecutionState{
+		ForwardAttempted: []string{"float_voltage", "charge_voltage"},
+		ForwardSucceeded: []string{"float_voltage", "charge_voltage"},
+	})
+	if err != nil || verdict.Outcome != drivers.CoordinatedOutcomeSucceeded || verdict.Rollback != drivers.CoordinatedRollbackNone {
+		t.Fatalf("unexpected profile evaluation: %+v err=%v", verdict, err)
+	}
+
+	internal, ok := registry.Get("techfine_inverter", drivers.InternalSetBatteryVoltageFieldActionID)
+	if !ok {
+		t.Fatal("hidden internal single-field action missing from registry")
+	}
+	if !internal.Internal || internal.ExecutionShape != "bounded_sequence" || internal.Version != 1 || internal.Risk != "high" || !internal.AtMostOnce || !internal.Enabled || internal.AvailabilityCode != "" {
+		t.Fatalf("unexpected internal definition: %+v", internal)
+	}
+	if internal.verifier == nil || internal.planCompiler == nil || internal.coordinator != nil || !CurrentEngineAllows(internal) {
+		t.Fatalf("internal definition execution chain invalid: %+v", internal)
+	}
+	internalPlan, err := internal.CompilePlan(json.RawMessage(`{"field":"charge_voltage","voltage":56.0}`))
+	if err != nil {
+		t.Fatalf("internal CompilePlan: %v", err)
+	}
+	if len(internalPlan.Steps) != 2 || internalPlan.Steps[0].Kind != "write" || internalPlan.Steps[1].Kind != "readback" {
+		t.Fatalf("internal plan shape wrong: %+v", internalPlan)
+	}
+	if _, err := internal.Compile(json.RawMessage(`{"field":"charge_voltage","voltage":56.0}`)); err == nil {
+		t.Fatal("internal action must not compile as a single physical step")
+	}
+	seenInternal := false
+	for _, def := range registry.List("techfine_inverter") {
+		if def.ID == drivers.InternalSetBatteryVoltageFieldActionID && def.Internal {
+			seenInternal = true
+		}
+	}
+	if !seenInternal {
+		t.Fatal("Definition.Internal was not propagated to the registry entry")
+	}
+}
+
+func TestInternalActionPlanShapeEnforced(t *testing.T) {
+	// Valid internal dynamic compiler: exactly one write + one readback.
+	valid := testInternalPlanDefinition()
+	valid.planCompiler = func(json.RawMessage) (BoundedPlan, error) {
+		return BoundedPlan{AtMostOnce: true, Steps: []PlanStep{testPlanStep("write"), testPlanStep("readback")}}, nil
+	}
+	if plan, err := valid.CompilePlan(nil); err != nil || len(plan.Steps) != 2 {
+		t.Fatalf("valid internal plan rejected: plan=%+v err=%v", plan, err)
+	}
+
+	// Two writes + readback: passes generic bounded validation (MaxSteps=4) but
+	// must be rejected by the internal shape guard.
+	badShape := testInternalPlanDefinition()
+	badShape.planCompiler = func(json.RawMessage) (BoundedPlan, error) {
+		return BoundedPlan{AtMostOnce: true, Steps: []PlanStep{testPlanStep("write"), testPlanStep("write"), testPlanStep("readback")}}, nil
+	}
+	if _, err := badShape.CompilePlan(nil); err == nil {
+		t.Fatal("internal action with two writes was accepted")
+	}
+
+	// Addressed dynamic compiler must enforce the same shape.
+	badAddr := testInternalPlanDefinition()
+	badAddr.planAddrCompiler = func(json.RawMessage, uint8) (BoundedPlan, error) {
+		return BoundedPlan{AtMostOnce: true, Steps: []PlanStep{testPlanStep("write"), testPlanStep("write"), testPlanStep("readback")}}, nil
+	}
+	if _, err := badAddr.CompilePlanForAddress(nil, "1"); err == nil {
+		t.Fatal("addressed internal action with two writes was accepted")
+	}
+
+	// Static internal plan is checked at Register.
+	badStatic := testInternalPlanDefinition()
+	badStatic.MaxSteps = 4
+	badStatic.Plan = BoundedPlan{AtMostOnce: true, Steps: []PlanStep{testPlanStep("write"), testPlanStep("write"), testPlanStep("readback")}}
+	if err := NewRegistry().Register(badStatic); err == nil {
+		t.Fatal("static internal plan with two writes was registered")
+	}
+
+	// Internal action must be a bounded set/reset action with verifier + plan source.
+	badInternal := []Definition{
+		func() Definition { d := testInternalPlanDefinition(); d.ExecutionShape = "single"; return d }(),
+		func() Definition { d := testInternalPlanDefinition(); d.Semantics = "read"; return d }(),
+		func() Definition { d := testInternalPlanDefinition(); d.verifier = nil; return d }(),
+		func() Definition { d := testInternalPlanDefinition(); return d }(), // no plan source
+	}
+	for i, def := range badInternal {
+		if err := NewRegistry().Register(def); err == nil {
+			t.Errorf("invalid internal definition #%d was registered: %+v", i, def)
+		}
+	}
+	validStatic := testInternalPlanDefinition()
+	validStatic.Plan = BoundedPlan{AtMostOnce: true, Steps: []PlanStep{testPlanStep("write"), testPlanStep("readback")}}
+	if err := NewRegistry().Register(validStatic); err != nil {
+		t.Fatalf("valid static internal definition rejected: %v", err)
+	}
+}
+
+func TestCoordinatedDefinitionValidationAndEngineGate(t *testing.T) {
+	base := Definition{
+		ID: "coord", Version: 2, DeviceType: "test", Semantics: "set", Risk: "high",
+		ExecutionShape: ExecutionShapeCoordinated, Verification: "readback", AtMostOnce: true,
+		MaxSteps: 4, Transport: ChannelCmdV2Adapter, coordinator: testCoordinatedCompiler{},
+	}
+	if err := NewRegistry().Register(base); err != nil {
+		t.Fatalf("valid coordinated definition rejected: %v", err)
+	}
+	if !CurrentEngineAllows(base) {
+		t.Fatal("coordinated set action with trusted coordinator must be allowed by engine gate")
+	}
+	mutants := []struct {
+		name string
+		mut  func(Definition) Definition
+	}{
+		{"no coordinator", func(d Definition) Definition { d.coordinator = nil; return d }},
+		{"plan compiler bound", func(d Definition) Definition {
+			d.planCompiler = func(json.RawMessage) (BoundedPlan, error) { return BoundedPlan{}, nil }
+			return d
+		}},
+		{"single compiler bound", func(d Definition) Definition {
+			d.compiler = func(json.RawMessage) (SingleStep, error) { return SingleStep{}, nil }
+			return d
+		}},
+		{"not at most once", func(d Definition) Definition { d.AtMostOnce = false; return d }},
+		{"not readback", func(d Definition) Definition { d.Verification = "ack"; return d }},
+		{"read semantics", func(d Definition) Definition { d.Semantics = "read"; return d }},
+		{"internal coordinated", func(d Definition) Definition { d.Internal = true; return d }},
+	}
+	for _, tc := range mutants {
+		def := tc.mut(base)
+		if err := NewRegistry().Register(def); err == nil {
+			t.Errorf("%s: invalid coordinated definition was registered", tc.name)
+		}
+	}
+	if CurrentEngineAllows(mutants[0].mut(base)) || CurrentEngineAllows(mutants[3].mut(base)) || CurrentEngineAllows(mutants[4].mut(base)) {
+		t.Fatal("engine gate accepted a coordinated definition missing coordinator/at-most-once/readback")
+	}
+	// Validation methods must fail closed when no coordinator is bound.
+	var unbound Definition
+	if unbound.ValidateCoordinatedParams(nil) == nil {
+		t.Fatal("unbound definition accepted coordinated params")
+	}
+	if _, err := unbound.CompileCoordinatedPlan(nil, nil); err == nil {
+		t.Fatal("unbound definition compiled a coordinated plan")
+	}
+	if _, err := unbound.RollbackCoordinatedPlan(nil, drivers.CoordinatedPlan{}, nil, nil); err == nil {
+		t.Fatal("unbound definition rolled back")
+	}
+	if _, err := unbound.EvaluateCoordinatedResult(nil, nil, nil, drivers.CoordinatedPlan{}, drivers.CoordinatedExecutionState{}); err == nil {
+		t.Fatal("unbound definition evaluated a coordinated result")
+	}
+	// Non-coordinated definitions must not accept coordinated methods.
+	plain := base
+	plain.ExecutionShape = "bounded_sequence"
+	if plain.ValidateCoordinatedParams(nil) == nil {
+		t.Fatal("bounded_sequence definition accepted coordinated params")
 	}
 }

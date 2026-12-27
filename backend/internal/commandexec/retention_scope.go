@@ -48,8 +48,14 @@ func PrunableStatuses() []string {
 // 先按它统计将被删的行与状态分布, 再删除, 再累加基线 —— 否则会留下
 // "行删了但基线没加"的窗口, 面板数字凭空变小 (正是前置条件 B 要防的损坏)。
 func PrunableExecutionsQuery(db *gorm.DB, cutoff time.Time) *gorm.DB {
+	// Hidden coordinator children (parent_command_id IS NOT NULL) have no manual
+	// resolution entry point (CommandExec.Service.ResolveUnknown rejects them), so
+	// an UNKNOWN child can never become resolvable; it is pruned by the same
+	// retention window as other terminal rows instead of staying forever as an
+	// un-actionable "unresolved" row. User-visible UNKNOWN rows keep the strict
+	// manual-resolution gate above.
 	return db.Model(&models.CommandExecution{}).
 		Where("COALESCE(completed_at, created_at) < ?", cutoff).
-		Where("(status IN ?) OR (status = ? AND EXISTS (SELECT 1 FROM command_manual_resolutions cmr WHERE cmr.command_id = command_executions.command_id))",
+		Where("(status IN ?) OR (status = ? AND (EXISTS (SELECT 1 FROM command_manual_resolutions cmr WHERE cmr.command_id = command_executions.command_id) OR parent_command_id IS NOT NULL))",
 			PrunableStatuses(), StatusUnknown)
 }

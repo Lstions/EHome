@@ -868,6 +868,14 @@ func main() {
 	// Hello 会作废节点能力快照，只有 ResourceReport 回来才恢复；没有这条接线时
 	// 用户在设备页点任何 bounded 动作都只会得到 action unavailable。
 	commandService.SetCapabilityRefresher(nodeMgr)
+	// 父命令状态更新观察者：commandexec 在父命令 QUEUED→VERIFYING 与终态提交后回调一次。
+	// 隐藏子命令不会经过该观察者，这里再按 IsInternalChild 兜底过滤，只广播用户可见操作。
+	commandService.SetOperationObserver(func(execution models.CommandExecution) {
+		if wsHub == nil || execution.IsInternalChild() {
+			return
+		}
+		wsHub.BroadcastAuthenticatedEvent(events.DeviceOperationUpdate, execution)
+	})
 	// F4 条件复核接线: 注入最新值缓存查询, 触发到执行间条件失效则落 condition_changed 不执行。
 	// 用函数注入避免 automation→api 编译期反向依赖 (与 databus latestSink 同模式)。
 	automationPlanner.SetLatestValueFn(api.LatestValue)
@@ -960,7 +968,11 @@ func main() {
 			commandexec.NewPeriphTransport(db, publisher, actionRegistry))
 		dispatcher := commandexec.NewDispatcher(db, transport, dispatcherOwner)
 		go runCommandDispatcher(outboxContext, dispatcher, commandService, wsHub)
+		// 编排 worker 与 dispatcher 共用同一取消上下文，graceful shutdown 时一起停止。
+		coordinator := commandexec.NewCoordinator(db, commandService, actionRegistry)
+		go coordinator.Run(outboxContext)
 		logger.Infof("ChannelCmdV2 dispatcher enabled owner=%s", dispatcherOwner)
+		logger.Infof("Coordinated command worker enabled")
 	}
 
 	// Server-startup config push.
@@ -1522,6 +1534,10 @@ func runCommandDispatcher(ctx context.Context, dispatcher *commandexec.Dispatche
 				logger.Errorf("ChannelCmdV2 recovery failed: %v", err)
 			} else if wsHub != nil {
 				for _, execution := range expired {
+					// 双保险：RecoverExpired 已过滤子命令，这里仍只广播父/普通命令。
+					if execution.IsInternalChild() {
+						continue
+					}
 					wsHub.BroadcastAuthenticatedEvent(events.DeviceOperationUpdate, execution)
 				}
 			}

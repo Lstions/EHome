@@ -29,7 +29,8 @@ func TestValidateTransition(t *testing.T) {
 		{StatusQueued, StatusFailed, false},
 		{StatusQueued, StatusSucceeded, true},
 		{StatusQueued, StatusDeviceAccepted, true},
-		{StatusQueued, StatusVerifying, true},
+		// Coordinated parents enter VERIFYING when the coordinator acquires the channel lock.
+		{StatusQueued, StatusVerifying, false},
 		{StatusQueued, StatusQueued, true},
 		// DISPATCHED transitions
 		{StatusDispatched, StatusDeviceAccepted, false},

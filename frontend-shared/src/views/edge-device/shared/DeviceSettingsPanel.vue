@@ -7,6 +7,7 @@
       :source-label="sourceLabel"
       :mode-label="currentMode"
       :factory-mode-exited="factoryModeExited"
+      :missing-readback="snapshotMissingReadback"
       :change-count="changes.length"
       :reload-disabled="busy"
       @reload="requestReload"
@@ -20,7 +21,8 @@
             <span>正在读取设备当前设置，读取完成后才能修改。</span>
           </div>
           <div v-else-if="readError && !snapshotAt" class="dp-info-banner warn group-banner">
-            <span>读取设备当前设置失败，字段暂不可修改；请先处理上方原因并重新读取。</span>
+            <span v-if="snapshotMissingReadback">写入结果缺少设备回读，旧快照已作废，字段暂不可修改；请重新读取设备设置。</span>
+            <span v-else>读取设备当前设置失败，字段暂不可修改；请先处理上方原因并重新读取。</span>
           </div>
 
           <template v-if="currentGroup">
@@ -170,7 +172,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import type { EffectiveAction } from '@/api/deviceOperation'
 import { useDeviceOperationStore } from '@/stores/deviceOperation'
 import { feedback } from '@/utils/feedback'
-import { useDeviceSettings, type ApplyStep } from './settings/useDeviceSettings'
+import { applyProgressCopy, useDeviceSettings, type ApplyStep } from './settings/useDeviceSettings'
 import SettingsSnapshotBar from './settings/SettingsSnapshotBar.vue'
 import SettingsGroupTabs from './settings/SettingsGroupTabs.vue'
 import SettingFieldRow from './settings/SettingFieldRow.vue'
@@ -202,8 +204,12 @@ const {
   phase,
   readError,
   snapshotAt,
+  snapshotMissingReadback,
+  hasDraft,
   applySteps,
   lastActionError,
+  lastActionStatus,
+  lastActionMessage,
   groups,
   changes,
   errors,
@@ -376,27 +382,25 @@ const progressSteps = computed<ApplyStep[]>(() => progress.mode === 'maintenance
   ? (maintenanceStep.value ? [maintenanceStep.value] : [])
   : applySteps.value)
 
+const applyCopy = computed(() => applyProgressCopy(applySteps.value, progress.finished, progress.allOk))
+const maintenanceProcessing = computed(() => progress.mode === 'maintenance'
+  && progress.finished
+  && progressSteps.value.some((item) => item.status === 'processing'))
+
 const progressTitle = computed(() => {
-  if (progress.mode === 'apply') {
-    if (!progress.finished) return '正在应用修改'
-    return progress.allOk ? '修改已生效' : '应用未完全成功'
-  }
+  if (progress.mode === 'apply') return applyCopy.value.title
   if (!progress.finished) return `正在执行：${progress.maintenanceName}`
+  if (maintenanceProcessing.value) return '操作仍在处理中'
   return progress.allOk ? '操作已完成' : '操作未成功'
 })
 const progressSubtitle = computed(() => {
-  if (progress.mode === 'apply') {
-    if (!progress.finished) return '逐项写入并回读校验设备设置'
-    if (progress.allOk) return `设备已回读确认，共 ${applySteps.value.length} 项全部成功`
-    const okCount = applySteps.value.filter((item) => item.status === 'success').length
-    const badCount = applySteps.value.filter((item) => item.status === 'failed' || item.status === 'skipped').length
-    return `成功 ${okCount} 项，失败/未执行 ${badCount} 项；未成功项保留草稿，请核对后重试`
-  }
+  if (progress.mode === 'apply') return applyCopy.value.subtitle
   if (!progress.finished) return '等待设备响应'
+  if (maintenanceProcessing.value) return '操作已提交，仍在处理中，请稍后查看操作记录'
   return progress.allOk ? '操作结果已写入操作记录' : '失败原因已记录，请核对设备状态'
 })
 const progressWarning = computed(() => progress.mode === 'apply'
-  ? '写入过程中请保持设备在线。每一项都会独立写入并回读；已成功的项不会因后续失败而回滚。'
+  ? applyCopy.value.warning
   : '')
 
 const RISKY_CONFIRM_ACTIONS = new Set(['set_work_mode', 'set_battery_type', 'set_battery_voltage_profile'])
@@ -422,7 +426,7 @@ function requestApply() {
   confirm.mode = 'apply'
   confirm.title = '确认应用修改'
   confirm.subtitle = `将修改以下 ${confirm.items.length} 项设置，并通过回读确认设备已生效`
-  confirm.warning = '设备会逐项写入设置并回读校验；已写入成功的项不会因后续项失败而回滚。确认前请核对新旧值。'
+  confirm.warning = '设备会逐项写入设置并回读校验；编排动作失败时后端会自动回滚其已写入字段，已成功的其它动作不会因后续失败而回滚。确认前请核对新旧值。'
   confirm.confirmText = '确认应用'
   pendingMaintenance.value = null
   confirm.visible = true
@@ -446,7 +450,8 @@ function requestMaintenance(action: EffectiveAction) {
 
 function requestReload() {
   if (busy.value) return
-  if (changes.value.length === 0) {
+  // 快照失效时字段被禁用，changes 可能为空但草稿仍在；必须按草稿存在弹确认，不能静默丢弃。
+  if (changes.value.length === 0 && !hasDraft.value) {
     discard()
     void load()
     return
@@ -497,8 +502,13 @@ async function handleConfirm() {
     progress.visible = true
     const ok = await runAction(action.definition.id, false)
     if (maintenanceStep.value) {
-      maintenanceStep.value.status = ok ? 'success' : 'failed'
-      maintenanceStep.value.message = ok ? '已完成' : (lastActionError.value || '执行失败')
+      if (lastActionStatus.value === 'processing') {
+        maintenanceStep.value.status = 'processing'
+        maintenanceStep.value.message = lastActionMessage.value || '仍在处理中，请稍后查看操作记录'
+      } else {
+        maintenanceStep.value.status = ok ? 'success' : 'failed'
+        maintenanceStep.value.message = ok ? '已完成' : (lastActionError.value || '执行失败')
+      }
     }
     progress.finished = true
     progress.allOk = ok

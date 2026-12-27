@@ -26,7 +26,7 @@ import (
 //   - 不碰别的表 (INV-3: command_executions / automation_events / notifications /
 //     notification_deliveries / node_events 行数不变);
 //   - INV-6: 本表窗口 == command_executions 窗口 (不得更长, 否则产生孤证审计行);
-//   - 挂载点: 第 7 个清理器必须真的在每日 RetentionTask.RunOnce 里被调用。
+//   - 挂载点: 第 8 个清理器必须真的在每日 RetentionTask.RunOnce 里被调用。
 
 // auditNow 与命令域用例共用同一注入时钟 (cmdNow), 但单独起名以免两处将来漂移时
 // 相互掩盖; 两者当前必须相等。
@@ -382,7 +382,7 @@ func TestSecurityAuditCleaner_TouchesNothingElseInRetentionRun(t *testing.T) {
 		t.Fatalf("retention RunOnce: %v", err)
 	}
 	if got := auditCount(t, db); got != 0 {
-		t.Errorf("到期审计行存活数 = %d, want 0 (第 7 个调用点没跑)", got)
+		t.Errorf("到期审计行存活数 = %d, want 0 (第 8 个调用点没跑)", got)
 	}
 	// 其余表都还在自己的窗内 ⇒ 完整 RunOnce 之后必须一行不少。
 	for _, tt := range otherTables {
@@ -420,7 +420,7 @@ func TestSecurityAuditCleaner_RequiresDB(t *testing.T) {
 	}
 }
 
-// TestRetentionTask_RunOnceInvokesSecurityAuditCleaner 是第 7 个挂载点的接线测试:
+// TestRetentionTask_RunOnceInvokesSecurityAuditCleaner 是第 8 个挂载点的接线测试:
 // 有人把 r.audit.runOnceLogged(ctx) 从 RunOnce 里删掉, 本用例立刻变红
 // (清理器写得再好, 没人调用等于没上线 —— 本表此前正是这个状态)。
 //

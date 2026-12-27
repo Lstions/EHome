@@ -140,6 +140,12 @@ func (t *ChannelCmdV2Transport) dispatch(ctx context.Context, db *gorm.DB, execu
 	if !deviceaction.CurrentEngineAllows(definition) {
 		return DispatchResult{}, fmt.Errorf("action requires the future high-risk command engine")
 	}
+	// Defense in depth: a coordinated parent has no physical plan and must only
+	// be driven by the coordinator state machine (hidden child commands still use
+	// the normal bounded_sequence path below).
+	if definition.ExecutionShape == deviceaction.ExecutionShapeCoordinated {
+		return DispatchResult{}, fmt.Errorf("coordinated action %q has no physical plan", definition.ID)
+	}
 	bootID, capabilities, err := currentCapabilities(edge.Node, t.now)
 	if err != nil {
 		return DispatchResult{}, err

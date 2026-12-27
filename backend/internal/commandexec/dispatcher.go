@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -78,15 +79,16 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	var claimed models.CommandOutbox
+	now := d.now()
+	// Recover expired publication leases in their own autocommitted statement so
+	// no command_* row lock is held while the channels row is acquired below
+	// (locked order is always channels -> command_*).
+	if err := d.db.WithContext(ctx).Model(&models.CommandOutbox{}).
+		Where("state = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)", "LEASED", now).
+		Updates(map[string]interface{}{"state": "PENDING", "lease_owner": "", "lease_expires_at": nil}).Error; err != nil {
+		return false, err
+	}
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		now := d.now()
-		// Recover publication leases before selecting by outbox order. Otherwise a
-		// later command could overtake the expired command on the same Channel.
-		if err := tx.Model(&models.CommandOutbox{}).
-			Where("state = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)", "LEASED", now).
-			Updates(map[string]interface{}{"state": "PENDING", "lease_owner": "", "lease_expires_at": nil}).Error; err != nil {
-			return err
-		}
 		var candidate models.CommandOutbox
 		find := tx.Table("command_outboxes AS candidate_outbox").
 			Select("candidate_outbox.*").
@@ -100,6 +102,39 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) (bool, error) {
 				  AND active_execution.node_id = candidate_execution.node_id
 				  AND active_execution.channel_id = candidate_execution.channel_id
 			)`, "LEASED").
+			// Coordinated fairness gates: a channel-locked transaction only allows its
+			// own child commands; otherwise the oldest WAITING_CHANNEL transaction
+			// drains commands inside its recorded queue boundary first and defers new
+			// commands (id > boundary) until it acquires the lock or terminates.
+			Where(`NOT EXISTS (
+				SELECT 1 FROM command_transactions AS locked_tx
+				WHERE locked_tx.node_id = candidate_execution.node_id
+				  AND locked_tx.channel_id = candidate_execution.channel_id
+				  AND locked_tx.channel_locked = ?
+				  AND locked_tx.state NOT IN ?
+				  AND COALESCE(candidate_execution.parent_command_id, '') <> locked_tx.command_id
+			)`, true, terminalTransactionStates()).
+			Where(`(
+				EXISTS (SELECT 1 FROM command_transactions AS locked_any
+				        WHERE locked_any.node_id = candidate_execution.node_id
+				          AND locked_any.channel_id = candidate_execution.channel_id
+				          AND locked_any.channel_locked = ?
+				          AND locked_any.state NOT IN ?)
+				OR NOT EXISTS (
+				    SELECT 1 FROM command_transactions AS wait_tx
+				    WHERE wait_tx.node_id = candidate_execution.node_id
+				      AND wait_tx.channel_id = candidate_execution.channel_id
+				      AND wait_tx.state = ?
+				      AND wait_tx.command_id = (
+				          SELECT oldest_wait.command_id FROM command_transactions AS oldest_wait
+				          WHERE oldest_wait.node_id = candidate_execution.node_id
+				            AND oldest_wait.channel_id = candidate_execution.channel_id
+				            AND oldest_wait.state = ?
+				          ORDER BY oldest_wait.created_at ASC, oldest_wait.command_id ASC LIMIT 1
+				      )
+				      AND candidate_outbox.id > wait_tx.queue_boundary_outbox_id
+				)
+			)`, true, terminalTransactionStates(), models.CommandTransactionStateWaitingChannel, models.CommandTransactionStateWaitingChannel).
 			Order("candidate_outbox.id").Limit(1).Scan(&candidate)
 		if find.Error != nil {
 			return find.Error
@@ -108,7 +143,7 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) (bool, error) {
 			return nil
 		}
 		var execution models.CommandExecution
-		if err := tx.Select("node_id", "channel_id", "action_id").First(&execution, "command_id = ?", candidate.CommandID).Error; err != nil {
+		if err := tx.Select("node_id", "channel_id", "action_id", "parent_command_id").First(&execution, "command_id = ?", candidate.CommandID).Error; err != nil {
 			return err
 		}
 		// Channel 锁仅对 ChannelCmdV2 有意义 (物理 UART 互斥); periph_cmd (GPIO/PWM)
@@ -123,6 +158,15 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) (bool, error) {
 				Where("id = ? AND node_id = ?", execution.ChannelID, execution.NodeID).
 				First(&channel).Error; err != nil {
 				return fmt.Errorf("lock command channel: %w", err)
+			}
+		}
+		if !deviceaction.IsPeriphAction(execution.ActionID) {
+			blocked, err := dispatchBlockedByCoordinatedState(tx, execution, candidate.ID)
+			if err != nil {
+				return err
+			}
+			if blocked {
+				return nil
 			}
 		}
 		var activeLeases int64
@@ -278,6 +322,49 @@ func clampRunes(value string, limit int) string {
 	return string(runes[:limit-1]) + "…"
 }
 
+// dispatchBlockedByCoordinatedState re-evaluates the coordinator gates after
+// the channels row was locked. It mirrors the candidate SQL: a locked
+// transaction admits only its own child commands; an unlocked channel drains
+// the oldest WAITING_CHANNEL transaction's queue boundary first.
+func dispatchBlockedByCoordinatedState(tx *gorm.DB, execution models.CommandExecution, outboxID uint64) (bool, error) {
+	parentID := ""
+	if execution.ParentCommandID != nil {
+		parentID = *execution.ParentCommandID
+	}
+	var lockedOther int64
+	if err := tx.Model(&models.CommandTransaction{}).
+		Where("node_id = ? AND channel_id = ? AND channel_locked = ? AND state NOT IN ?", execution.NodeID, execution.ChannelID, true, terminalTransactionStates()).
+		Where("command_id <> ?", parentID).
+		Count(&lockedOther).Error; err != nil {
+		return false, err
+	}
+	if lockedOther > 0 {
+		return true, nil
+	}
+	var lockedAny int64
+	if err := tx.Model(&models.CommandTransaction{}).
+		Where("node_id = ? AND channel_id = ? AND channel_locked = ? AND state NOT IN ?", execution.NodeID, execution.ChannelID, true, terminalTransactionStates()).
+		Count(&lockedAny).Error; err != nil {
+		return false, err
+	}
+	if lockedAny > 0 {
+		return false, nil
+	}
+	var oldest models.CommandTransaction
+	err := tx.Select("command_id", "queue_boundary_outbox_id").
+		Where("node_id = ? AND channel_id = ? AND state = ?", execution.NodeID, execution.ChannelID, models.CommandTransactionStateWaitingChannel).
+		Order("created_at ASC, command_id ASC").Take(&oldest).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if outboxID > oldest.QueueBoundaryOutboxID {
+		return true, nil
+	}
+	return false, nil
+}
 func (d *Dispatcher) dispatch(ctx context.Context, outbox models.CommandOutbox) (bool, time.Duration, error) {
 	published := false
 	var queueDuration time.Duration

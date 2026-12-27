@@ -8,18 +8,32 @@ import (
 	"strings"
 )
 
+// Action and parameter identifiers exported for the backend orchestrator.
+const (
+	BatteryVoltageProfileActionID          = "set_battery_voltage_profile"
+	InternalSetBatteryVoltageFieldActionID = "internal_set_battery_voltage_field"
+	BatteryVoltageFieldLow                 = "low_voltage"
+	BatteryVoltageFieldCharge              = "charge_voltage"
+	BatteryVoltageFieldFloat               = "float_voltage"
+	techfineExecutionShapeCoordinated      = "coordinated_sequence"
+)
+
 // techfineSetting 描述一条 GB3024 设置/开关动作。动作目录、写帧、回读比对都由这张表派生。
 type techfineSetting struct {
-	ActionID    string
-	Name        string
-	Description string
-	Group       string
-	Risk        string
-	RiskReason  string
-	MaxSteps    uint8
-	Params      []ControlParameter
-	Fields      []SettingField
-	// Encode 返回待发送的 ASCII 负载（不含 CRC 与结尾 CR）；电池电压动作返回三条。
+	ActionID       string
+	Version        int
+	ExecutionShape string
+	Internal       bool
+	Name           string
+	Description    string
+	Group          string
+	Risk           string
+	RiskReason     string
+	MaxSteps       uint8
+	Params         []ControlParameter
+	Fields         []SettingField
+	// Encode 返回待发送的 ASCII 负载（不含 CRC 与结尾 CR）。
+	// coordinated_sequence 动作没有固定物理计划，Encode 必须为 nil。
 	Encode func(vals map[string]json.RawMessage) ([]string, error)
 }
 
@@ -168,7 +182,8 @@ var techfineSettings = []techfineSetting{
 		},
 	},
 	{
-		ActionID: "set_battery_voltage_profile", Name: "设置电池电压参数", Description: "整组写入低电锁机、恒压充电与浮充电压，恒压必须高于浮充",
+		ActionID: BatteryVoltageProfileActionID, Version: 2, ExecutionShape: techfineExecutionShapeCoordinated,
+		Name: "设置电池电压参数", Description: "整组写入低电锁机、恒压充电与浮充电压，恒压必须高于浮充",
 		Group: "battery", Risk: "high", RiskReason: "会改变电池充放电电压保护点", MaxSteps: 4,
 		Params: []ControlParameter{
 			{Name: "low_voltage", Type: "number", Required: true, Minimum: floatPtr(10.5), Maximum: floatPtr(50.0)},
@@ -179,28 +194,6 @@ var techfineSettings = []techfineSetting{
 			{Param: "low_voltage", Label: "低电锁机电压", ReadbackSensor: "eeprom_low_voltage", Unit: "V", Precision: 1, Hint: "电池电压降至该值时逆变器关机", EnabledWhen: &SettingCondition{ReadbackSensor: "eeprom_battery_type", Equals: "USER"}},
 			{Param: "charge_voltage", Label: "恒压充电电压", ReadbackSensor: "eeprom_charge_voltage", Unit: "V", Precision: 1, Hint: "必须高于浮充充电电压", EnabledWhen: &SettingCondition{ReadbackSensor: "eeprom_battery_type", Equals: "USER"}},
 			{Param: "float_voltage", Label: "浮充充电电压", ReadbackSensor: "eeprom_float_voltage", Unit: "V", Precision: 1, Hint: "必须低于恒压充电电压", EnabledWhen: &SettingCondition{ReadbackSensor: "eeprom_battery_type", Equals: "USER"}},
-		},
-		Encode: func(vals map[string]json.RawMessage) ([]string, error) {
-			low, err := tfParamDecimal(vals, "low_voltage", 10.5, 50.0, 1)
-			if err != nil {
-				return nil, err
-			}
-			charge, err := tfParamDecimal(vals, "charge_voltage", 12.0, 62.0, 1)
-			if err != nil {
-				return nil, err
-			}
-			floatVoltage, err := tfParamDecimal(vals, "float_voltage", 12.0, 62.0, 1)
-			if err != nil {
-				return nil, err
-			}
-			if charge <= floatVoltage {
-				return nil, fmt.Errorf("techfine: charge_voltage must be greater than float_voltage")
-			}
-			return []string{
-				fmt.Sprintf("PSDV%.1f", low),
-				fmt.Sprintf("PCVV%.1f", charge),
-				fmt.Sprintf("PBFT%.1f", floatVoltage),
-			}, nil
 		},
 	},
 	{
@@ -224,6 +217,30 @@ var techfineSettings = []techfineSetting{
 	tfSwitchSetting("set_switch_overload_restart", "设置过载后自动重启", "u", "eeprom_overload_restart", "输出过载保护后自动尝试重新启动"),
 	tfSwitchSetting("set_switch_overtemp_restart", "设置过温后自动重启", "v", "eeprom_overtemp_restart", "设备过温保护后自动尝试重新启动"),
 	tfSwitchSetting("set_switch_backlight", "设置 LCD 背光", "x", "eeprom_lcd_backlight", "设备 LCD 屏幕背光"),
+	{
+		ActionID: InternalSetBatteryVoltageFieldActionID, Version: 1, ExecutionShape: "bounded_sequence", Internal: true,
+		Name: "设置单个电池电压字段（内部）", Description: "内部编排用单字段写入；不面向用户目录或外部 API",
+		Group: "battery", Risk: "high", RiskReason: "内部单字段写入会改变电池电压保护点", MaxSteps: 2,
+		Params: []ControlParameter{
+			{Name: "field", Type: "string", Required: true, Enum: []string{BatteryVoltageFieldLow, BatteryVoltageFieldCharge, BatteryVoltageFieldFloat}},
+			{Name: "voltage", Type: "number", Required: true, Minimum: floatPtr(10.5), Maximum: floatPtr(62.0)},
+		},
+		Encode: func(vals map[string]json.RawMessage) ([]string, error) {
+			field, err := tfParamString(vals, "field")
+			if err != nil {
+				return nil, err
+			}
+			voltage, err := tfBatteryVoltageInternalValue(field, vals)
+			if err != nil {
+				return nil, err
+			}
+			payload, err := tfBatteryVoltageWritePayload(field, voltage)
+			if err != nil {
+				return nil, err
+			}
+			return []string{payload}, nil
+		},
+	},
 }
 
 var techfineSettingByID map[string]*techfineSetting
@@ -232,8 +249,19 @@ func init() {
 	techfineSettingByID = make(map[string]*techfineSetting, len(techfineSettings))
 	for i := range techfineSettings {
 		s := &techfineSettings[i]
-		if s.ActionID == "" || s.Encode == nil || len(s.Params) == 0 || len(s.Fields) == 0 {
+		shape := s.ExecutionShape
+		if shape == "" {
+			shape = "bounded_sequence"
+		}
+		if s.ActionID == "" || len(s.Params) == 0 || (len(s.Fields) == 0 && !s.Internal) {
 			panic("techfine: incomplete setting registry entry at index " + fmt.Sprint(i))
+		}
+		if shape == techfineExecutionShapeCoordinated {
+			if s.Encode != nil || s.Internal {
+				panic("techfine: coordinated setting must not have a fixed Encode or Internal flag: " + s.ActionID)
+			}
+		} else if s.Encode == nil {
+			panic("techfine: bounded setting requires Encode: " + s.ActionID)
 		}
 		if _, dup := techfineSettingByID[s.ActionID]; dup {
 			panic("techfine: duplicate setting action ID " + s.ActionID)
@@ -247,10 +275,19 @@ func techfineSettingActions() []ControlAction {
 	out := make([]ControlAction, 0, len(techfineSettings))
 	for i := range techfineSettings {
 		s := &techfineSettings[i]
+		version := s.Version
+		if version == 0 {
+			version = 1
+		}
+		shape := s.ExecutionShape
+		if shape == "" {
+			shape = "bounded_sequence"
+		}
 		out = append(out, ControlAction{
-			ID: s.ActionID, Version: 1, Name: s.Name, Description: s.Description,
+			ID: s.ActionID, Version: version, Name: s.Name, Description: s.Description,
 			Semantics: "set", Exposure: "configuration", Risk: s.Risk, RiskReason: s.RiskReason,
-			ExecutionShape: "bounded_sequence", Verification: "readback", AtMostOnce: true, MaxSteps: s.MaxSteps,
+			ExecutionShape: shape, Verification: "readback", AtMostOnce: true, MaxSteps: s.MaxSteps,
+			Internal:   s.Internal,
 			Parameters: s.Params,
 			Setting:    &SettingSpec{Group: s.Group, ReadAction: "read_eeprom", Fields: s.Fields},
 		})
@@ -272,6 +309,12 @@ func (d *TechfineInverterDriver) CompileControlActionPlan(actionID string, param
 	if !ok {
 		return CompiledControlPlan{}, fmt.Errorf("techfine: unknown setting action %q", actionID)
 	}
+	if spec.ExecutionShape == techfineExecutionShapeCoordinated {
+		return CompiledControlPlan{}, fmt.Errorf("techfine %s: coordinated_sequence action has no fixed physical plan", actionID)
+	}
+	if spec.Encode == nil {
+		return CompiledControlPlan{}, fmt.Errorf("techfine %s: setting action has no physical plan source", actionID)
+	}
 	vals, err := decodeTechfineParams(params)
 	if err != nil {
 		return CompiledControlPlan{}, err
@@ -279,6 +322,9 @@ func (d *TechfineInverterDriver) CompileControlActionPlan(actionID string, param
 	payloads, err := spec.Encode(vals)
 	if err != nil {
 		return CompiledControlPlan{}, fmt.Errorf("techfine %s: %w", actionID, err)
+	}
+	if spec.Internal && len(payloads) != 1 {
+		return CompiledControlPlan{}, fmt.Errorf("techfine %s: internal action must compile to exactly one write payload, got %d", actionID, len(payloads))
 	}
 	steps := make([]CompiledControlPlanStep, 0, len(payloads)+1)
 	for i, payload := range payloads {
@@ -291,10 +337,21 @@ func (d *TechfineInverterDriver) CompileControlActionPlan(actionID string, param
 		ID: "readback_eeprom", Kind: "readback", TXData: []byte("HEEP1\r"),
 		ReadSize: 0, RXTimeoutMS: 1000, PostTXDelayMS: 100,
 	})
+	if spec.Internal {
+		if len(steps) != 2 || steps[0].Kind != "write" || steps[1].Kind != "readback" {
+			return CompiledControlPlan{}, fmt.Errorf("techfine %s: internal action plan must be exactly one write + one readback", actionID)
+		}
+	}
 	return CompiledControlPlan{Steps: steps, AtMostOnce: true}, nil
 }
 
 func (d *TechfineInverterDriver) verifyTechfineSetting(actionID string, params json.RawMessage, raw []byte) ([]SensorData, error) {
+	if actionID == BatteryVoltageProfileActionID {
+		return nil, fmt.Errorf("techfine %s: coordinated_sequence action has no single physical verifier", actionID)
+	}
+	if actionID == InternalSetBatteryVoltageFieldActionID {
+		return d.verifyTechfineInternalVoltageField(params, raw)
+	}
 	spec, ok := techfineSettingByID[actionID]
 	if !ok {
 		return nil, fmt.Errorf("techfine: unknown setting action %q", actionID)

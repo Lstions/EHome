@@ -7,6 +7,7 @@ import (
 	"ehome/backend/internal/models"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // loadActionChannel is deliberately independent of API helpers: the control
@@ -33,4 +34,21 @@ func loadActionChannel(db *gorm.DB, edge models.EdgeDevice) (models.Channel, err
 	default:
 		return channel, fmt.Errorf("action channel bus %q is not supported", channel.BusType)
 	}
+}
+
+// lockActionChannelTx acquires the portable per-channel mutex used by the
+// coordinator, dispatcher, Service.Create and EnqueueInternalChildTx. Every
+// path that inserts a command outbox or snapshots the queue boundary locks
+// this row first, so the lock order is always channels -> command_*.
+func lockActionChannelTx(tx *gorm.DB, nodeID string, channelID uint) (models.Channel, error) {
+	var channel models.Channel
+	if tx == nil || channelID == 0 || strings.TrimSpace(nodeID) == "" {
+		return channel, fmt.Errorf("command target has no transport channel")
+	}
+	if err := tx.Unscoped().Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND node_id = ?", channelID, nodeID).
+		First(&channel).Error; err != nil {
+		return channel, fmt.Errorf("lock command channel: %w", err)
+	}
+	return channel, nil
 }

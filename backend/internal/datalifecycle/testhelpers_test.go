@@ -3,7 +3,7 @@ package datalifecycle
 // testhelpers_test.go — 测试夹具（与生产代码无关）。
 //
 // 历史: seedDevice 原在 identity_test.go 里，随逻辑设备层一起被删。保留下来的
-// 原因很简单: 8 个清理器与分区迁移的测试都需要一台边缘设备作为数据主语，
+// 原因很简单: 9 个清理器与分区迁移的测试都需要一台边缘设备作为数据主语，
 // 而它与「身份」无关 —— 只是 node + channel + edge_device 三行。
 
 import (

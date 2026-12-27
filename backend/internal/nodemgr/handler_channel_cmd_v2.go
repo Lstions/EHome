@@ -83,7 +83,9 @@ func (m *Manager) handleChannelCmdV2Response(deviceID string, payload []byte) {
 	var configEvent ConfigChangeEvent
 	var configChanged bool
 	var finalizer commandexec.InboxFinalizer
-	if eventType == "final_succeeded" {
+	// 内部子命令是编排器的物理步骤，不触发 SN3001 配置副作用、不发布配置事件；
+	// 子命令证据仍由下方 VerifyFinal 与 RecordInbox 持久化。
+	if eventType == "final_succeeded" && !execution.IsInternalChild() {
 		finalizer = func(tx *gorm.DB) error {
 			var err error
 			configEvent, configChanged, err = m.applySN3001ControlSideEffectTx(tx, execution)
@@ -130,7 +132,7 @@ func (m *Manager) handleChannelCmdV2Response(deviceID string, payload []byte) {
 		logger.Errorf("[%s] ChannelCmdV2 inbox persist failed command=%s: %v", deviceID, commandID, err)
 		return
 	}
-	if applied && configChanged && m.eventBus != nil {
+	if applied && configChanged && !updated.IsInternalChild() && m.eventBus != nil {
 		if err := m.eventBus.Publish(configEvent); err != nil {
 			// S5 (2026-10-07): this branch was unreachable until Publish started
 			// returning ErrConfigEventBusFull on a full buffer.
@@ -145,7 +147,8 @@ func (m *Manager) handleChannelCmdV2Response(deviceID string, payload []byte) {
 			logger.Warnf("[%s] ChannelCmdV2 config sync event enqueue dropped (bus full), durable outbox will replay command=%s: %v", deviceID, commandID, err)
 		}
 	}
-	if applied && m.wsHub != nil {
+	// 只有父/普通命令是用户可见操作；内部子命令不广播，父命令终态由编排完成观察者广播一次。
+	if applied && !updated.IsInternalChild() && m.wsHub != nil {
 		m.wsHub.BroadcastAuthenticatedEvent(events.DeviceOperationUpdate, updated)
 	}
 }

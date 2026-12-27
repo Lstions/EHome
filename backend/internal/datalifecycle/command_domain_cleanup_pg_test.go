@@ -12,7 +12,7 @@ import (
 
 // PG-only 反向证明 (与 notification_cleanup_pg_test.go 同范式)。
 //
-// 命令域三表清理里有三处【PG 与 SQLite 最可能不同】的地方, 必须在真 PG 上跑:
+// 命令域表清理里有三处【PG 与 SQLite 最可能不同】的地方, 必须在真 PG 上跑:
 //
 //  1. `DELETE FROM t WHERE id IN (SELECT id ... LIMIT ?)` 的子查询 LIMIT 语义
 //     (分批循环是否会重复删同一批 / 提前终止);
@@ -27,7 +27,7 @@ import (
 // 未设 EHOME_TEST_DB=postgres 时 requirePostgres(t) 会显式 skip —— 不伪装成"跑过了"。
 
 // TestCommandDomainCleaner_Postgres_CountsExact 是 SQLite 用例在 PG 上的逐条重跑:
-// 三张表各自的窗口、档位、白名单与 fail-closed 边界, 断言【精确条数】。
+// executions/outboxes/attempts 各自的窗口、档位、白名单与 fail-closed 边界, 断言【精确条数】。
 func TestCommandDomainCleaner_Postgres_CountsExact(t *testing.T) {
 	requirePostgres(t)
 	db := testutil.OpenTestDB(t)
@@ -249,5 +249,72 @@ func TestCommandDomainCleaner_Postgres_BatchLoopTerminates(t *testing.T) {
 	// 基线恰好等于 7 (每批 1 行的累加不能丢更新 —— 这正是 ON CONFLICT 的意义)。
 	if b := cmdBaseline(t, db); b.OperationsTotal != expired || b.Cancelled != expired {
 		t.Errorf("PG baseline = %+v, want {OperationsTotal:%d Cancelled:%d}", b, expired, expired)
+	}
+}
+
+// TestCommandDomainCleaner_Postgres_HiddenChildrenAndTransactions 覆盖 2026-12-27
+// 新增的两条 PG 方言敏感路径:
+//   - 隐藏子命令删除的 parent_command_id IS NULL / IS NOT NULL 过滤与"不进基线";
+//   - command_transactions 清理的 NOT EXISTS(非终态父执行) / boolean channel_locked /
+//     COALESCE(updated_at, created_at) 与 LIMIT 批处理。
+func TestCommandDomainCleaner_Postgres_HiddenChildrenAndTransactions(t *testing.T) {
+	requirePostgres(t)
+	db := testutil.OpenTestDB(t)
+	if db.Dialector.Name() != "postgres" {
+		t.Fatalf("dialector = %q, want postgres", db.Dialector.Name())
+	}
+	now := cmdNow()
+	old, recent := cmdDaysAgo(now, 800), cmdDaysAgo(now, 100)
+
+	// executions: 用户可见 2 条 + 隐藏子命令 2 条同轮删除, 隐藏子命令不进基线。
+	seedCmdExecution(t, db, "pgv1", commandexec.StatusSucceeded, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "pgv2", commandexec.StatusFailed, "{}", old, cmdPtr(old))
+	seedCmdChildExecution(t, db, "pgh1", "pgp1", "write:1", commandexec.StatusSucceeded, old, cmdPtr(old))
+	seedCmdChildExecution(t, db, "pgh2", "pgp2", "read:baseline", commandexec.StatusUnknown, old, cmdPtr(old))
+	seedCmdChildExecution(t, db, "pgh3-recent", "pgp3", "write:1", commandexec.StatusSucceeded, recent, cmdPtr(recent))
+	seedCmdExecution(t, db, "pgv3-unresolved", commandexec.StatusUnknown, "{}", old, cmdPtr(old))
+
+	execCleaner := newCmdExecutionCleaner(db, now)
+	execCleaner.SetBatchSize(1)
+	execReport, err := execCleaner.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PG execution cleanup: %v", err)
+	}
+	if execReport.DeletedVisibleTotal != 2 || execReport.DeletedHiddenChildren != 2 || execReport.DeletedTotal != 4 {
+		t.Errorf("PG execution report = %+v, want visible 2 + hidden 2", execReport)
+	}
+	assertCmdStrings(t, "PG remaining executions", cmdExecutionIDs(t, db),
+		[]string{"pgh3-recent", "pgv3-unresolved"})
+	if b := cmdBaseline(t, db); b.OperationsTotal != 2 || b.Succeeded != 1 || b.Failed != 1 || b.Unknown != 0 {
+		t.Errorf("PG baseline = %+v, want user-visible only {OperationsTotal:2 Succeeded:1 Failed:1}", b)
+	}
+
+	// command_transactions: 到期终态父执行/孤儿可删; 活跃/持锁/窗内/父在途保留。
+	seedCmdExecution(t, db, "pgtx-done-parent", commandexec.StatusSucceeded, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "pgtx-active-parent", commandexec.StatusVerifying, "{}", old, nil)
+	seedCmdTransaction(t, db, "pgtx-done-parent", models.CommandTransactionStateDone, false, old, old)
+	seedCmdTransaction(t, db, "pgtx-orphan", models.CommandTransactionStateFailed, false, old, old)
+	seedCmdTransaction(t, db, "pgtx-locked", models.CommandTransactionStateDone, true, old, old)
+	seedCmdTransaction(t, db, "pgtx-active", models.CommandTransactionStateWriting, false, old, old)
+	seedCmdTransaction(t, db, "pgtx-recent", models.CommandTransactionStateDone, false, old, recent)
+	seedCmdTransaction(t, db, "pgtx-active-parent", models.CommandTransactionStateDone, false, old, old)
+
+	txCleaner := newCmdTransactionCleaner(db, now)
+	txCleaner.SetBatchSize(1)
+	txReport, err := txCleaner.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PG command transaction cleanup: %v", err)
+	}
+	if txReport.Deleted != 2 {
+		t.Errorf("PG transaction Deleted = %d, want 2 (pgtx-done-parent/pgtx-orphan)", txReport.Deleted)
+	}
+	assertCmdStrings(t, "PG remaining transactions", cmdTransactionIDs(t, db),
+		[]string{"pgtx-active", "pgtx-active-parent", "pgtx-locked", "pgtx-recent"})
+	second, err := txCleaner.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PG second transaction cleanup: %v", err)
+	}
+	if second.Deleted != 0 {
+		t.Errorf("PG second transaction cleanup deleted %d, want 0 (幂等)", second.Deleted)
 	}
 }

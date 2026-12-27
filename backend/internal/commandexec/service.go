@@ -70,6 +70,9 @@ type Service struct {
 	// nil = 未接线（单测/仿真默认）：回填照常写库，只是不推送。
 	// 见 SetAutomationEventObserver / automation_backfill.go 的包级说明。
 	automationObserver func(AutomationEventUpdate)
+	// operationObserver 在编排父命令状态迁移提交后收到更新投影（WS 广播）。
+	// 子命令不经过该观察者；见 SetOperationObserver。
+	operationObserver OperationObserver
 
 	// capabilityRefresher 让 capability_stale 这个**可自愈**失败能自动刷一次
 	// 资源快照（见 capability_refresh.go）。nil = 未接线（单测/仿真默认）：
@@ -271,18 +274,29 @@ func evaluateActionGates(s *Service, tx *gorm.DB, edge models.EdgeDevice, defini
 	fitsReason := ""
 	fitsPassed := false
 	if capabilitiesErr == nil {
-		// Reflect the original Catalog behavior: compilation runs against the
-		// canonicalized params, and a params set that cannot canonicalize
-		// (e.g. a required-parameter action with no values) skips the fits
-		// check entirely rather than failing it.
-		fitsParams, canonErr := deviceaction.CanonicalizeParams(definition.InputSchema, params)
-		if canonErr != nil {
-			fitsPassed = true
-		} else {
-			fitsErr := definitionFitsCapabilities(definition, fitsParams, capabilities)
+		if definition.ExecutionShape == deviceaction.ExecutionShapeCoordinated {
+			// Coordinated parents never compile a physical plan; their capability
+			// requirement is params-independent (ChannelCmdV2 + a 2-step bounded
+			// batch for the hidden child). Catalog and Create must agree.
+			fitsErr := definitionFitsCapabilities(definition, params, capabilities)
 			fitsPassed = fitsErr == nil
 			if fitsErr != nil {
 				fitsReason = fitsErr.Error()
+			}
+		} else {
+			// Reflect the original Catalog behavior: compilation runs against the
+			// canonicalized params, and a params set that cannot canonicalize
+			// (e.g. a required-parameter action with no values) skips the fits
+			// check entirely rather than failing it.
+			fitsParams, canonErr := deviceaction.CanonicalizeParams(definition.InputSchema, params)
+			if canonErr != nil {
+				fitsPassed = true
+			} else {
+				fitsErr := definitionFitsCapabilities(definition, fitsParams, capabilities)
+				fitsPassed = fitsErr == nil
+				if fitsErr != nil {
+					fitsReason = fitsErr.Error()
+				}
 			}
 		}
 	}
@@ -432,6 +446,11 @@ func (s *Service) CatalogFiltered(ctx context.Context, edgeDeviceID uint, purpos
 	capabilityStale := false
 	for _, definition := range s.actions.List(edge.Type) {
 		if purpose != "" && definition.Exposure != purpose {
+			continue
+		}
+		// Hidden backend-only actions (the coordinator's single-field write
+		// child) must never appear in the user action catalog.
+		if definition.Internal {
 			continue
 		}
 		item := CatalogItem{Definition: definition}
@@ -585,9 +604,22 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*models.CommandEx
 			if !ok {
 				return ErrActionUnavailable
 			}
+			// Internal actions are reserved for the coordinator's own child
+			// enqueue path; external callers can never create or replay them.
+			if def.Internal {
+				return ErrActionUnavailable
+			}
 			params, err := deviceaction.CanonicalizeParams(def.InputSchema, in.Params)
 			if err != nil {
 				return fmt.Errorf("%w: %v", ErrInvalidParams, err)
+			}
+			if def.ExecutionShape == deviceaction.ExecutionShapeCoordinated {
+				// Pure static validation (union range, precision, charge > float)
+				// must run before idempotency replay, availability gates,
+				// confirmation consumption and any row/lock/outbox creation.
+				if err := def.ValidateCoordinatedParams(params); err != nil {
+					return fmt.Errorf("%w: %v", ErrInvalidParams, err)
+				}
 			}
 			digest := sha256.Sum256(params)
 			hash := hex.EncodeToString(digest[:])
@@ -619,6 +651,14 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*models.CommandEx
 					return actionUnavailableError(gate)
 				}
 			}
+			// Serialize every outbox insert and queue-boundary snapshot on the
+			// target channels row before consuming confirmation or writing any
+			// command_* row. Lock order is always channels -> command_*.
+			if !deviceaction.IsPeriphAction(def.ID) {
+				if _, err := lockActionChannelTx(tx, edge.NodeID, edge.ChannelID); err != nil {
+					return err
+				}
+			}
 			// 确认制门禁: 判定源收敛为**唯一**的 RiskLevel.RequiresConfirmation()
 			// (方案 §3.3.3 落点 1 / §6.4)。此处不得再内联任何 risk 字面量比较 ——
 			// 那正是 R3/A-9 防漂移门禁要抓的第二份判定。
@@ -640,28 +680,38 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*models.CommandEx
 					return err
 				}
 			}
-			now := s.now()
-			commandID, err := newCommandID()
-			if err != nil {
-				return err
-			}
-			result = models.CommandExecution{
-				CommandID: commandID, EdgeDeviceID: edge.ID, NodeID: edge.NodeID,
-				DeviceType: edge.Type, DeviceConfigID: edge.DeviceConfigID, ChannelID: edge.ChannelID, ManifestID: edge.Node.ConfigVersion,
-				ActionID: def.ID, ActionVersion: def.Version, CommandEngineRevision: edge.Node.CommandEngineRevision, ActorUserID: in.ActorUserID,
-				IdempotencyScope: scope, IdempotencyKey: in.IdempotencyKey, RequestHash: hash,
-				ParamsJSON: string(params), Status: StatusQueued, DeadlineAt: now.Add(CommandDeadline()), CreatedAt: now,
-			}
-			if err := tx.Create(&result).Error; err != nil {
-				return err
-			}
-			outbox := models.CommandOutbox{CommandID: commandID, EventType: "command.dispatch", PayloadJSON: string(params), State: "PENDING", CreatedAt: now}
-			if err := tx.Create(&outbox).Error; err != nil {
-				return err
+			if def.ExecutionShape == deviceaction.ExecutionShapeCoordinated {
+				// Coordinated parent: only the parent execution + transaction row
+				// are created here; there is no physical outbox or attempt.
+				created, err := s.createCoordinatedTx(tx, in, edge, def, params, hash)
+				if err != nil {
+					return err
+				}
+				result = *created
+			} else {
+				now := s.now()
+				commandID, err := newCommandID()
+				if err != nil {
+					return err
+				}
+				result = models.CommandExecution{
+					CommandID: commandID, EdgeDeviceID: edge.ID, NodeID: edge.NodeID,
+					DeviceType: edge.Type, DeviceConfigID: edge.DeviceConfigID, ChannelID: edge.ChannelID, ManifestID: edge.Node.ConfigVersion,
+					ActionID: def.ID, ActionVersion: def.Version, CommandEngineRevision: edge.Node.CommandEngineRevision, ActorUserID: in.ActorUserID,
+					IdempotencyScope: scope, IdempotencyKey: in.IdempotencyKey, RequestHash: hash,
+					ParamsJSON: string(params), Status: StatusQueued, DeadlineAt: now.Add(CommandDeadline()), CreatedAt: now,
+				}
+				if err := tx.Create(&result).Error; err != nil {
+					return err
+				}
+				outbox := models.CommandOutbox{CommandID: commandID, EventType: "command.dispatch", PayloadJSON: string(params), State: "PENDING", CreatedAt: now}
+				if err := tx.Create(&outbox).Error; err != nil {
+					return err
+				}
 			}
 			return audit.NewWriter(tx).Write(audit.Event{
 				ActorType: actorTypeForAudit(in.ActorKind), ActorUserID: &in.ActorUserID, EventName: "device_action.created", Result: "queued",
-				RequestID: commandID, SourceIP: in.SourceIP, TargetType: "edge_device", TargetID: fmt.Sprint(edge.ID),
+				RequestID: result.CommandID, SourceIP: in.SourceIP, TargetType: "edge_device", TargetID: fmt.Sprint(edge.ID),
 				Metadata: map[string]interface{}{"action_id": def.ID, "action_version": def.Version, "request_hash": hash, "risk_level": string(def.RiskLevel)},
 			})
 		})
@@ -677,10 +727,53 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*models.CommandEx
 	return &result, replayed, err
 }
 
+// createCoordinatedTx persists a coordinated parent execution and its durable
+// transaction row inside the caller's transaction (the channels row is already
+// locked). queue_boundary_outbox_id snapshots the committed physical queue at
+// that instant so dispatcher fairness and worker lock condition 2 agree on the
+// same boundary.
+func (s *Service) createCoordinatedTx(tx *gorm.DB, in CreateInput, edge models.EdgeDevice, def deviceaction.Definition, params json.RawMessage, requestHash string) (*models.CommandExecution, error) {
+	var boundary uint64
+	if err := tx.Table("command_outboxes").Select("COALESCE(MAX(id), 0)").Scan(&boundary).Error; err != nil {
+		return nil, err
+	}
+	now := s.now()
+	commandID, err := newCommandID()
+	if err != nil {
+		return nil, err
+	}
+	scope := fmt.Sprintf("user:%d:edge:%d:action:%s:v:%d", in.ActorUserID, edge.ID, def.ID, def.Version)
+	result := models.CommandExecution{
+		CommandID: commandID, EdgeDeviceID: edge.ID, NodeID: edge.NodeID,
+		DeviceType: edge.Type, DeviceConfigID: edge.DeviceConfigID, ChannelID: edge.ChannelID, ManifestID: edge.Node.ConfigVersion,
+		ActionID: def.ID, ActionVersion: def.Version, CommandEngineRevision: edge.Node.CommandEngineRevision, ActorUserID: in.ActorUserID,
+		IdempotencyScope: scope, IdempotencyKey: in.IdempotencyKey, RequestHash: requestHash,
+		ParamsJSON: string(params), Status: StatusQueued, DeadlineAt: now.Add(CommandDeadline()), CreatedAt: now,
+	}
+	if err := tx.Create(&result).Error; err != nil {
+		return nil, err
+	}
+	transaction := models.CommandTransaction{
+		CommandID: commandID, NodeID: edge.NodeID, ChannelID: edge.ChannelID, EdgeDeviceID: edge.ID,
+		ActionID: def.ID, ActionVersion: def.Version,
+		State: models.CommandTransactionStateWaitingChannel, ChannelLocked: false,
+		BaselineJSON: "[]", PlanJSON: "{}", RollbackJSON: "[]",
+		QueueBoundaryOutboxID: boundary,
+		CreatedAt:             now, UpdatedAt: now,
+	}
+	if err := tx.Create(&transaction).Error; err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (s *Service) Get(ctx context.Context, commandID string) (*models.CommandExecution, error) {
 	var execution models.CommandExecution
 	if err := s.db.WithContext(ctx).Preload("ManualResolution").First(&execution, "command_id = ?", commandID).Error; err != nil {
 		return nil, err
+	}
+	if execution.IsInternalChild() {
+		return nil, gorm.ErrRecordNotFound
 	}
 	s.populateFailureDetails(ctx, []*models.CommandExecution{&execution})
 	return &execution, nil
@@ -715,7 +808,9 @@ func (s *Service) List(ctx context.Context, edgeDeviceID uint, limit int) ([]mod
 		limit = 50
 	}
 	var items []models.CommandExecution
-	if err := s.db.WithContext(ctx).Preload("ManualResolution").Where("edge_device_id = ?", edgeDeviceID).Order("created_at DESC").Limit(limit).Find(&items).Error; err != nil {
+	// Hidden coordinator children are internal evidence only; the user operation
+	// history lists parents and ordinary commands.
+	if err := s.db.WithContext(ctx).Preload("ManualResolution").Where("edge_device_id = ? AND parent_command_id IS NULL", edgeDeviceID).Order("created_at DESC").Limit(limit).Find(&items).Error; err != nil {
 		return nil, err
 	}
 	ptrs := make([]*models.CommandExecution, len(items))
@@ -736,7 +831,15 @@ func (s *Service) populateFailureDetails(ctx context.Context, items []*models.Co
 	ids := make([]string, 0, len(items))
 	byID := make(map[string][]*models.CommandExecution, len(items))
 	for _, item := range items {
-		if item == nil || item.Status != StatusFailed {
+		if item == nil {
+			continue
+		}
+		// Coordinated parents have no inbox final_failed evidence; their safe
+		// result_detail.message is the human-readable failure cause.
+		if item.Status == StatusFailed || item.Status == StatusUnknown {
+			item.EnsureFailureDetail()
+		}
+		if item.Status != StatusFailed {
 			continue
 		}
 		ids = append(ids, item.CommandID)
@@ -788,8 +891,24 @@ func (s *Service) ResolveUnknown(ctx context.Context, in ResolveUnknownInput) (*
 	var execution models.CommandExecution
 	replayed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock order: resolve the channel row first when the command is channel-bound.
+		var pre models.CommandExecution
+		if err := tx.Select("command_id", "node_id", "channel_id", "action_id", "parent_command_id").First(&pre, "command_id = ?", in.CommandID).Error; err != nil {
+			return err
+		}
+		if pre.IsInternalChild() {
+			return gorm.ErrRecordNotFound
+		}
+		if pre.ChannelID != 0 && !deviceaction.IsPeriphAction(pre.ActionID) {
+			if _, err := lockActionChannelTx(tx, pre.NodeID, pre.ChannelID); err != nil {
+				return err
+			}
+		}
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&execution, "command_id = ?", in.CommandID).Error; err != nil {
 			return err
+		}
+		if execution.IsInternalChild() {
+			return gorm.ErrRecordNotFound
 		}
 		if execution.Status != StatusUnknown {
 			return ErrNotResolvable
@@ -842,8 +961,24 @@ func (s *Service) Cancel(ctx context.Context, commandID string, actor uint) (*mo
 	// "执行失败 —— 命令已被取消（未下发到设备）"，与事实一致。
 	var automationUpdate AutomationEventUpdate
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock order: channels row before command_* rows.
+		var pre models.CommandExecution
+		if err := tx.Select("command_id", "node_id", "channel_id", "action_id", "parent_command_id").First(&pre, "command_id = ?", commandID).Error; err != nil {
+			return err
+		}
+		if pre.IsInternalChild() {
+			return gorm.ErrRecordNotFound
+		}
+		if pre.ChannelID != 0 && !deviceaction.IsPeriphAction(pre.ActionID) {
+			if _, err := lockActionChannelTx(tx, pre.NodeID, pre.ChannelID); err != nil {
+				return err
+			}
+		}
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&execution, "command_id = ?", commandID).Error; err != nil {
 			return err
+		}
+		if execution.IsInternalChild() {
+			return gorm.ErrRecordNotFound
 		}
 		if execution.ActorUserID != actor || execution.Status != StatusQueued {
 			return ErrNotCancellable
@@ -858,6 +993,27 @@ func (s *Service) Cancel(ctx context.Context, commandID string, actor uint) (*mo
 		}
 		if err := tx.Model(&models.CommandOutbox{}).Where("command_id = ? AND state = ?", commandID, "PENDING").Update("state", "CANCELLED").Error; err != nil {
 			return err
+		}
+		// A coordinated parent cancelled while QUEUED must leave
+		// WAITING_CHANNEL in the same transaction: the worker never starts it and
+		// the dispatcher fairness boundary is released immediately.
+		var txRow models.CommandTransaction
+		txErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&txRow, "command_id = ?", commandID).Error
+		if txErr == nil && !txRow.IsTerminal() {
+			if err := tx.Model(&models.CommandTransaction{}).
+				Where("command_id = ? AND state NOT IN ?", commandID, terminalTransactionStates()).
+				Updates(map[string]interface{}{
+					"state":                    models.CommandTransactionStateCancelled,
+					"channel_locked":           false,
+					"lease_owner":              "",
+					"lease_expires_at":         nil,
+					"current_child_command_id": nil,
+					"updated_at":               now,
+				}).Error; err != nil {
+				return err
+			}
+		} else if txErr != nil && !errors.Is(txErr, gorm.ErrRecordNotFound) {
+			return txErr
 		}
 		execution.Status, execution.CompletedAt, execution.FinalReason = StatusCancelled, &now, "cancelled by actor"
 		update, err := backfillAutomationEventTx(tx, AutomationTerminalEvent{
@@ -921,6 +1077,14 @@ func stepFitsCapabilities(step deviceaction.SingleStep, capabilities commandEngi
 }
 
 func definitionFitsCapabilities(def deviceaction.Definition, params json.RawMessage, capabilities commandEngineCapabilities) error {
+	if def.ExecutionShape == deviceaction.ExecutionShapeCoordinated {
+		// The coordinated parent has no physical plan of its own; its hidden
+		// single-field child needs a 2-step bounded batch on the node.
+		if !capabilities.SupportsBoundedBatch || capabilities.MaxBatchSteps < 2 {
+			return fmt.Errorf("bounded batch capability is unavailable")
+		}
+		return nil
+	}
 	if def.ExecutionShape == "bounded_sequence" {
 		if !capabilities.SupportsBoundedBatch || capabilities.MaxBatchSteps == 0 {
 			return fmt.Errorf("bounded batch capability is unavailable")

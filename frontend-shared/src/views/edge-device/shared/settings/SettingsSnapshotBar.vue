@@ -13,8 +13,8 @@
         <span v-if="factoryModeExited" class="dp-tag info">工厂模式已自动退出</span>
       </template>
       <template v-else>
-        <span class="snap-title">尚未读取设备设置</span>
-        <span v-if="errorText" class="snap-meta">读取失败，请查看下方原因后重试</span>
+        <span class="snap-title">{{ missingReadback ? '写入结果缺少设备回读' : '尚未读取设备设置' }}</span>
+        <span v-if="errorText" class="snap-meta">{{ missingReadback ? '请查看下方原因后重新读取设备设置' : '读取失败，请查看下方原因后重试' }}</span>
       </template>
     </div>
     <div class="snap-right">
@@ -37,6 +37,7 @@ const props = defineProps<{
   sourceLabel: string
   modeLabel?: string
   factoryModeExited?: boolean
+  missingReadback?: boolean
   changeCount: number
   reloadDisabled?: boolean
 }>()

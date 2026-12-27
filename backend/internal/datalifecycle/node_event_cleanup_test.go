@@ -28,7 +28,7 @@ import (
 //   - 不碰别的表 (INV-3: security_audit_events / automation_events /
 //     command_executions / notifications / notification_deliveries 行数不变),
 //     以及【绝不碰 nodes】(本表是"已不存在的节点"的唯一历史);
-//   - 挂载点: 第 8 个清理器必须真的在每日 RetentionTask.RunOnce 里被调用。
+//   - 挂载点: 第 9 个清理器必须真的在每日 RetentionTask.RunOnce 里被调用。
 
 // nodeEventNow 与命令域/审计用例共用同一注入时钟 (cmdNow), 但单独起名以免两处将来
 // 漂移时相互掩盖; 两者当前必须相等。
@@ -526,7 +526,7 @@ func TestNodeEventCleaner_TouchesNothingElseInRetentionRun(t *testing.T) {
 		t.Fatalf("retention RunOnce: %v", err)
 	}
 	if got := nodeEventCount(t, db); got != 0 {
-		t.Errorf("到期 node_events 存活数 = %d, want 0 (第 8 个调用点没跑)", got)
+		t.Errorf("到期 node_events 存活数 = %d, want 0 (第 9 个调用点没跑)", got)
 	}
 	// 其余表都还在自己的窗内 ⇒ 完整 RunOnce 之后必须一行不少。
 	for _, tt := range otherTables {
@@ -546,7 +546,7 @@ func TestNodeEventCleaner_RequiresDB(t *testing.T) {
 	}
 }
 
-// TestRetentionTask_RunOnceInvokesNodeEventCleaner 是第 8 个挂载点的接线测试:
+// TestRetentionTask_RunOnceInvokesNodeEventCleaner 是第 9 个挂载点的接线测试:
 // 有人把 r.nodeEvents.runOnceLogged(ctx) 从 RunOnce 里删掉, 本用例立刻变红
 // (清理器写得再好, 没人调用等于没上线 —— 本表此前正是这个状态)。
 //

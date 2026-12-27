@@ -122,6 +122,8 @@ func AutoMigrate() error {
 		// Phase 1: durable device-action control domain. These are additive
 		// tables; no legacy operation history is rewritten during migration.
 		&models.CommandExecution{},
+		// 电池电压设置等后端编排父命令的事务状态表（设计文档 §7.3.2）。
+		&models.CommandTransaction{},
 		&models.CommandAttempt{},
 		&models.CommandOutbox{},
 		&models.CommandInbox{},

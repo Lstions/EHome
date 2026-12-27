@@ -2,6 +2,7 @@ package datalifecycle
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 	"ehome/backend/testutil"
 )
 
-// ─ 命令域三表清理的测试 ───────────────────────────────────────────────
+// ─ 命令域表清理的测试 (含 command_transactions) ───────────────────────────
 //
 // 本文件把设计文档 §6 的不变式逐条落成【可执行的约束】, 每条的注释都写明
 // "什么样的改动会让它变红" —— 让它成为约束, 而不是当前取值的快照。
@@ -74,6 +75,33 @@ func seedCmdAttempt(t *testing.T, db *gorm.DB, id, commandID string, createdAt t
 	}
 }
 
+// seedCmdChildExecution 造一条编排内部子命令 (parent_command_id 非 NULL)。
+// parent_command_id + parent_step_key 有唯一索引, 调用方需保证每个子命令组合唯一。
+func seedCmdChildExecution(t *testing.T, db *gorm.DB, id, parentID, stepKey, status string, createdAt time.Time, completedAt *time.Time) {
+	t.Helper()
+	parent := parentID
+	exec := models.CommandExecution{
+		CommandID: id, EdgeDeviceID: 1, NodeID: "node-1", DeviceType: "valve",
+		DeviceConfigID: 1, ChannelID: 1, ManifestID: "manifest-1",
+		ActionID: "internal.test", ActionVersion: 1, CommandEngineRevision: 1,
+		ActorUserID:      1,
+		IdempotencyScope: "scope-" + id, IdempotencyKey: "key-" + id,
+		RequestHash:        "hash-" + id,
+		ParamsJSON:         "{}",
+		Status:             status,
+		DeadlineAt:         createdAt.Add(2 * time.Minute),
+		VerifiedResultJSON: "[]",
+		ParentCommandID:    &parent,
+		ParentStepKey:      stepKey,
+		ResultDetailJSON:   "{}",
+		CreatedAt:          createdAt,
+		CompletedAt:        completedAt,
+	}
+	if err := db.Create(&exec).Error; err != nil {
+		t.Fatalf("seed child execution %s: %v", id, err)
+	}
+}
+
 func seedCmdOutbox(t *testing.T, db *gorm.DB, id, commandID, state, payload string, createdAt time.Time, processedAt *time.Time) {
 	t.Helper()
 	outbox := models.CommandOutbox{
@@ -82,6 +110,21 @@ func seedCmdOutbox(t *testing.T, db *gorm.DB, id, commandID, state, payload stri
 	}
 	if err := db.Create(&outbox).Error; err != nil {
 		t.Fatalf("seed outbox %s: %v", id, err)
+	}
+}
+
+// seedCmdTransaction 造一行编排父命令事务 (command_transactions)。
+func seedCmdTransaction(t *testing.T, db *gorm.DB, commandID, state string, locked bool, createdAt, updatedAt time.Time) {
+	t.Helper()
+	tx := models.CommandTransaction{
+		CommandID: commandID, NodeID: "node-1", ChannelID: 1, EdgeDeviceID: 1,
+		ActionID: "valve.set_angle", ActionVersion: 1,
+		State: state, ChannelLocked: locked,
+		BaselineJSON: "[]", PlanJSON: "{}", RollbackJSON: "[]",
+		CreatedAt: createdAt, UpdatedAt: updatedAt,
+	}
+	if err := db.Create(&tx).Error; err != nil {
+		t.Fatalf("seed command transaction %s: %v", commandID, err)
 	}
 }
 
@@ -121,6 +164,15 @@ func cmdOutboxIDs(t *testing.T, db *gorm.DB) []string {
 	var ids []string
 	if err := db.Model(&models.CommandOutbox{}).Order("command_id").Pluck("command_id", &ids).Error; err != nil {
 		t.Fatalf("pluck outbox ids: %v", err)
+	}
+	return ids
+}
+
+func cmdTransactionIDs(t *testing.T, db *gorm.DB) []string {
+	t.Helper()
+	var ids []string
+	if err := db.Model(&models.CommandTransaction{}).Order("command_id").Pluck("command_id", &ids).Error; err != nil {
+		t.Fatalf("pluck command transaction ids: %v", err)
 	}
 	return ids
 }
@@ -167,6 +219,13 @@ func newCmdAttemptCleaner(db *gorm.DB, now time.Time) *CommandAttemptCleaner {
 
 func newCmdOutboxCleaner(db *gorm.DB, now time.Time) *CommandOutboxCleaner {
 	c := NewCommandOutboxCleaner(db)
+	c.SetBatchSleep(0)
+	c.now = func() time.Time { return now }
+	return c
+}
+
+func newCmdTransactionCleaner(db *gorm.DB, now time.Time) *CommandTransactionCleaner {
+	c := NewCommandTransactionCleaner(db)
 	c.SetBatchSleep(0)
 	c.now = func() time.Time { return now }
 	return c
@@ -318,7 +377,10 @@ func TestCommandExecutionCleaner_BaselineKeepsPanelCountsInvariant(t *testing.T)
 	if first.DeletedTotal != 4 {
 		t.Fatalf("DeletedTotal = %d, want 4", first.DeletedTotal)
 	}
-	// 基线逐字段 = 实际删除行数 (删除与累加不许分叉)。
+	// 基线逐字段 = 实际删除的用户可见行数 (删除与累加不许分叉; 本用例无隐藏子命令)。
+	if first.DeletedVisibleTotal != 4 || first.DeletedHiddenChildren != 0 || first.DeletedTotal != 4 {
+		t.Errorf("first report = %+v, want visible 4 / hidden 0", first)
+	}
 	if first.BaselineApplied.Total != 4 || first.BaselineApplied.Failed != 1 ||
 		first.BaselineApplied.Succeeded != 1 || first.BaselineApplied.Cancelled != 1 ||
 		first.BaselineApplied.Unknown != 1 {
@@ -363,7 +425,77 @@ func TestCommandExecutionCleaner_BaselineKeepsPanelCountsInvariant(t *testing.T)
 	}
 }
 
-// ── INV-4: 在途行永不删 (三表一起) ───────────────────────────────────
+// TestCommandExecutionCleaner_HiddenChildrenPrunedWithoutBaseline 钉住 2026-12-27
+// 编排子命令的两条新边界:
+//   - 隐藏子命令 (parent_command_id 非 NULL) 与用户命令同窗清理, 包括没有人工处置
+//     入口的 UNKNOWN 子命令;
+//   - 隐藏子命令绝不计入 command_metrics_baselines: 基线只累计用户可见
+//     (parent_command_id IS NULL) 删除行, 且与用户可见删除行逐字段相等。
+//
+// 变红条件:
+//   - 删除查询漏了 parent_command_id 过滤 ⇒ 子命令 UNKNOWN 永不删, 或子命令被算进基线;
+//   - 基线按 DeletedTotal 累加 ⇒ baseline 虚高/与可见删除行分叉;
+//   - 把父/普通命令也当隐藏子命令 ⇒ 面板计数被清理改写 (INV-2)。
+func TestCommandExecutionCleaner_HiddenChildrenPrunedWithoutBaseline(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	now := cmdNow()
+	old := cmdDaysAgo(now, 800)
+	childRecent := cmdDaysAgo(now, 100)
+
+	// 用户可见: 四类终态各一条, 应删并各进基线一桶。
+	seedCmdExecution(t, db, "v1-succeeded", commandexec.StatusSucceeded, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "v2-failed", commandexec.StatusFailed, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "v3-cancelled", commandexec.StatusCancelled, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "v4-unknown-resolved", commandexec.StatusUnknown, "{}", old, cmdPtr(old))
+	seedCmdResolution(t, db, "v4-unknown-resolved", old)
+	// 用户可见未处置 UNKNOWN: 硬约束 1, 再老也不删、不进基线。
+	seedCmdExecution(t, db, "v5-unknown-unresolved", commandexec.StatusUnknown, "{}", old, cmdPtr(old))
+
+	// 隐藏子命令: 四类终态 (含未处置 UNKNOWN) 都按同窗清理, 但不进基线。
+	seedCmdChildExecution(t, db, "h1-succeeded", "parent-a", "write:1", commandexec.StatusSucceeded, old, cmdPtr(old))
+	seedCmdChildExecution(t, db, "h2-failed", "parent-b", "write:1", commandexec.StatusFailed, old, cmdPtr(old))
+	seedCmdChildExecution(t, db, "h3-cancelled", "parent-c", "write:1", commandexec.StatusCancelled, old, cmdPtr(old))
+	seedCmdChildExecution(t, db, "h4-unknown-unresolved", "parent-d", "read:baseline", commandexec.StatusUnknown, old, cmdPtr(old))
+	// 隐藏子命令的在途/窗内行不删。
+	seedCmdChildExecution(t, db, "h5-queued", "parent-e", "write:1", commandexec.StatusQueued, old, nil)
+	seedCmdChildExecution(t, db, "h6-recent", "parent-f", "write:1", commandexec.StatusSucceeded, childRecent, cmdPtr(childRecent))
+	seedCmdChildExecution(t, db, "h7-completed-recent", "parent-g", "write:1", commandexec.StatusFailed, old, cmdPtr(childRecent))
+
+	c := newCmdExecutionCleaner(db, now)
+	c.SetBatchSize(2) // 强制分批: 可见/隐藏两段都要走 LIMIT 循环
+	report, err := c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("execution cleanup: %v", err)
+	}
+	if report.DeletedVisibleTotal != 4 || report.DeletedHiddenChildren != 4 || report.DeletedTotal != 8 {
+		t.Errorf("report = %+v, want visible 4 / hidden 4 / total 8", report)
+	}
+	if report.BaselineApplied.Total != 4 || report.BaselineApplied.Succeeded != 1 ||
+		report.BaselineApplied.Failed != 1 || report.BaselineApplied.Cancelled != 1 ||
+		report.BaselineApplied.Unknown != 1 {
+		t.Errorf("BaselineApplied = %+v, want Total:4 Succeeded:1 Failed:1 Cancelled:1 Unknown:1 (仅用户可见行)", report.BaselineApplied)
+	}
+	if b := cmdBaseline(t, db); b.OperationsTotal != 4 || b.Succeeded != 1 || b.Failed != 1 ||
+		b.Cancelled != 1 || b.Unknown != 1 {
+		t.Errorf("baseline = %+v, want only user-visible deletions", b)
+	}
+	assertCmdStrings(t, "remaining executions", cmdExecutionIDs(t, db), []string{
+		"h5-queued", "h6-recent", "h7-completed-recent", "v5-unknown-unresolved",
+	})
+	// 幂等: 再跑不删行、不改基线。
+	second, err := c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second execution cleanup: %v", err)
+	}
+	if second.DeletedTotal != 0 || second.DeletedVisibleTotal != 0 || second.DeletedHiddenChildren != 0 {
+		t.Errorf("second run report = %+v, want all zero", second)
+	}
+	if b := cmdBaseline(t, db); b.OperationsTotal != 4 || b.Unknown != 1 {
+		t.Errorf("second run changed baseline: %+v", b)
+	}
+}
+
+// ── INV-4: 在途行永不删 (命令域各表一起) ─────────────────────────────
 
 // TestCommandDomain_InFlightRowsNeverDeleted 是所有清理器一起跑时的 INV-4 断言。
 //
@@ -696,6 +828,156 @@ func TestCommandDomain_OutboxRedundancyIsToleranceNotEquality(t *testing.T) {
 	}
 }
 
+// ── command_transactions: 终态 + 未锁 + 到期 + 父执行不在途 才删 ──────────
+
+// TestCommandTransactionCleaner_DeletesOnlyExpiredTerminalUnlockedRows 钉住
+// command_transactions 清理的四条删除条件 (缺一不可):
+//   - 终态 + 未持锁 + 过保留期 + 父执行不在途 ⇒ 删 (含父执行已删的孤儿);
+//   - 非终态 (在途) 永不删, 即使父执行已删/已终态;
+//   - channel_locked=true 永不删 (异常锁另行收尾);
+//   - 未过保留期永不删 (按 COALESCE(updated_at, created_at));
+//   - 父执行仍在途 (非终态) ⇒ 不删, 避免删掉在途编排的状态机。
+//
+// 变红条件: 任一条件被省略, 对应的行就会在 remaining 断言里暴露。
+func TestCommandTransactionCleaner_DeletesOnlyExpiredTerminalUnlockedRows(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	now := cmdNow()
+	old := cmdDaysAgo(now, 800)
+	recent := cmdDaysAgo(now, 100)
+
+	// 父执行: 终态且到期 (允许事务删除) / 在途 (保护事务)。
+	seedCmdExecution(t, db, "tx-done", commandexec.StatusSucceeded, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "tx-cancelled", commandexec.StatusCancelled, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "tx-unknown-parent", commandexec.StatusUnknown, "{}", old, cmdPtr(old))
+	seedCmdExecution(t, db, "tx-active-writing", commandexec.StatusVerifying, "{}", old, nil)
+	seedCmdExecution(t, db, "tx-done-active-parent", commandexec.StatusDispatched, "{}", old, nil)
+	seedCmdExecution(t, db, "tx-done-recent", commandexec.StatusSucceeded, "{}", old, cmdPtr(old))
+
+	// 删: 终态、未锁、到期、父执行终态或缺失。
+	seedCmdTransaction(t, db, "tx-done", models.CommandTransactionStateDone, false, old, old)
+	seedCmdTransaction(t, db, "tx-orphan", models.CommandTransactionStateFailed, false, old, old)
+	seedCmdTransaction(t, db, "tx-cancelled", models.CommandTransactionStateCancelled, false, old, old)
+	seedCmdTransaction(t, db, "tx-unknown-parent", models.CommandTransactionStateUnknown, false, old, old)
+	// 留: channel_locked=true (孤儿 + 终态 + 到期, 仅锁条件拦住它)。
+	seedCmdTransaction(t, db, "tx-locked", models.CommandTransactionStateDone, true, old, old)
+	// 留: 非终态在途 (父执行在途)。
+	seedCmdTransaction(t, db, "tx-active-writing", models.CommandTransactionStateWriting, false, old, old)
+	// 留: 非终态孤儿 (父执行已删也不能删在途事务)。
+	seedCmdTransaction(t, db, "tx-active-orphan", models.CommandTransactionStateReadBaseline, false, old, old)
+	// 留: 终态但父执行仍在途。
+	seedCmdTransaction(t, db, "tx-done-active-parent", models.CommandTransactionStateDone, false, old, old)
+	// 留: 终态但 updated_at 在窗内 (created_at 虽老, COALESCE 取 updated_at)。
+	seedCmdTransaction(t, db, "tx-done-recent", models.CommandTransactionStateDone, false, old, recent)
+	// 留: 终态但 created_at/updated_at 都在窗内。
+	seedCmdTransaction(t, db, "tx-done-recent-created", models.CommandTransactionStateDone, false, recent, recent)
+
+	c := newCmdTransactionCleaner(db, now)
+	report, err := c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("command transaction cleanup: %v", err)
+	}
+	if report.Deleted != 4 {
+		t.Errorf("Deleted = %d, want 4 (tx-done/tx-orphan/tx-cancelled/tx-unknown-parent)", report.Deleted)
+	}
+	assertCmdStrings(t, "remaining command transactions", cmdTransactionIDs(t, db), []string{
+		"tx-active-orphan", "tx-active-writing", "tx-done-active-parent",
+		"tx-done-recent", "tx-done-recent-created", "tx-locked",
+	})
+	// 幂等: 再跑一轮不删任何行。
+	second, err := c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second command transaction cleanup: %v", err)
+	}
+	if second.Deleted != 0 {
+		t.Errorf("second run Deleted = %d, want 0", second.Deleted)
+	}
+}
+
+// TestCommandTransactionCleaner_BatchLoopAndNoCascade 钉住批处理、幂等与 INV-3:
+// 单表删除不级联, 不碰父执行/attempt/outbox。
+func TestCommandTransactionCleaner_BatchLoopAndNoCascade(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	now := cmdNow()
+	old := cmdDaysAgo(now, 800)
+
+	if got := NewCommandTransactionCleaner(db).retentionWindowDays(); got != 730 {
+		t.Errorf("transaction 默认窗口 = %d, want 730 (与 execution 同寿命)", got)
+	}
+
+	const expired = 5
+	for i := 0; i < expired; i++ {
+		id := fmt.Sprintf("batch-tx-%c", rune('a'+i))
+		seedCmdTransaction(t, db, id, models.CommandTransactionStateDone, false, old, old)
+	}
+	seedCmdExecution(t, db, "cascade-parent", commandexec.StatusSucceeded, "{}", old, cmdPtr(old))
+	seedCmdAttempt(t, db, "cascade-parent", "cascade-parent", old, cmdPtr(old))
+	seedCmdOutbox(t, db, "cascade-parent-outbox", "cascade-parent", "PROCESSED", "{}", old, cmdPtr(old))
+	// 活跃事务 (在途) 必须保留, 同时它的父执行/attempt/outbox 不得被级联删除。
+	seedCmdTransaction(t, db, "cascade-parent", models.CommandTransactionStateWriting, false, old, old)
+
+	execBefore := cmdCount(t, db, &models.CommandExecution{})
+	attemptBefore := cmdCount(t, db, &models.CommandAttempt{})
+	outboxBefore := cmdCount(t, db, &models.CommandOutbox{})
+
+	c := newCmdTransactionCleaner(db, now)
+	c.SetBatchSize(2) // 强制多批: 5 条到期行 / 每批 2
+	report, err := c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("command transaction cleanup: %v", err)
+	}
+	if report.Deleted != expired {
+		t.Errorf("Deleted = %d, want %d", report.Deleted, expired)
+	}
+	assertCmdStrings(t, "remaining command transactions", cmdTransactionIDs(t, db), []string{"cascade-parent"})
+	if got := cmdCount(t, db, &models.CommandExecution{}); got != execBefore {
+		t.Errorf("INV-3 违反: command_executions %d → %d", execBefore, got)
+	}
+	if got := cmdCount(t, db, &models.CommandAttempt{}); got != attemptBefore {
+		t.Errorf("INV-3 违反: command_attempts %d → %d", attemptBefore, got)
+	}
+	if got := cmdCount(t, db, &models.CommandOutbox{}); got != outboxBefore {
+		t.Errorf("INV-3 违反: command_outboxes %d → %d", outboxBefore, got)
+	}
+	second, err := c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second command transaction cleanup: %v", err)
+	}
+	if second.Deleted != 0 {
+		t.Errorf("second run Deleted = %d, want 0 (幂等)", second.Deleted)
+	}
+}
+
+// TestCommandTransactionCleaner_TerminalWhitelistMatchesModel 钉住终态白名单与
+// models.CommandTransaction.IsTerminal 一致且不含任何在途状态 (fail-closed)。
+func TestCommandTransactionCleaner_TerminalWhitelistMatchesModel(t *testing.T) {
+	states := commandTransactionTerminalStates()
+	if len(states) != 4 {
+		t.Fatalf("终态白名单 = %v, want 4 项", states)
+	}
+	for _, s := range states {
+		if !(models.CommandTransaction{State: s}).IsTerminal() {
+			t.Errorf("白名单状态 %q 在模型 IsTerminal 中不是终态", s)
+		}
+	}
+	for _, active := range []string{
+		models.CommandTransactionStateWaitingChannel,
+		models.CommandTransactionStateReadBaseline,
+		models.CommandTransactionStateWriting,
+		models.CommandTransactionStateInspect,
+		models.CommandTransactionStateRollback,
+		models.CommandTransactionStateFinalRead,
+	} {
+		if (models.CommandTransaction{State: active}).IsTerminal() {
+			t.Errorf("在途状态 %q 被模型判为终态", active)
+		}
+		for _, s := range states {
+			if s == active {
+				t.Errorf("在途状态 %q 混入清理白名单", active)
+			}
+		}
+	}
+}
+
 // ── 纯函数: 删除范围快照 ─────────────────────────────────────────────
 
 // TestCommandDomain_PrunableScopeIsWhitelistNotBlacklist 直接调用删除范围函数,
@@ -737,6 +1019,11 @@ func TestCommandDomain_PrunableScopeIsWhitelistNotBlacklist(t *testing.T) {
 	if len(outboxTerminalStates()) != 2 {
 		t.Errorf("outbox 终态白名单 = %v, want 恰好 PROCESSED/CANCELLED", outboxTerminalStates())
 	}
+	// command_transactions 与 execution 同寿命 (事务行是父执行证据的一部分)。
+	if DefaultCommandTransactionRetentionDays != DefaultCommandExecutionRetentionDays {
+		t.Errorf("transaction 窗口 = %d, want %d (与 execution 同寿命)",
+			DefaultCommandTransactionRetentionDays, DefaultCommandExecutionRetentionDays)
+	}
 }
 
 // TestCommandDomain_CleanersRequireDB 是最小安全网: 没有 db 时报错而不是 panic。
@@ -751,12 +1038,15 @@ func TestCommandDomain_CleanersRequireDB(t *testing.T) {
 	if _, err := NewCommandOutboxCleaner(nil).RunOnce(ctx); err == nil {
 		t.Error("CommandOutboxCleaner(nil).RunOnce 未报错")
 	}
+	if _, err := NewCommandTransactionCleaner(nil).RunOnce(ctx); err == nil {
+		t.Error("CommandTransactionCleaner(nil).RunOnce 未报错")
+	}
 }
 
-// ── 挂载点: 三个清理器必须在每日 RetentionTask.RunOnce 里被调用 ──────
+// ── 挂载点: 四个清理器必须在每日 RetentionTask.RunOnce 里被调用 ──────
 
 // TestRetentionTask_RunOnceInvokesCommandDomainCleaners 是挂载点的接线测试:
-// 有人把三个 runOnceLogged 调用从 RunOnce 里删掉, 本用例立刻变红
+// 有人把四个 runOnceLogged 调用从 RunOnce 里删掉, 本用例立刻变红
 // (清理器写得再好, 没人调用等于没上线)。
 func TestRetentionTask_RunOnceInvokesCommandDomainCleaners(t *testing.T) {
 	db := testutil.OpenTestDB(t)
@@ -770,6 +1060,9 @@ func TestRetentionTask_RunOnceInvokesCommandDomainCleaners(t *testing.T) {
 	seedCmdExecution(t, db, "w3-exec-unknown-unresolved", commandexec.StatusUnknown, "{}", old, cmdPtr(old))
 	seedCmdAttempt(t, db, "w1-attempt", "w1-exec", old, cmdPtr(old))
 	seedCmdOutbox(t, db, "w1-outbox", "w1-exec", "PROCESSED", "{}", old, cmdPtr(old))
+	// command_transactions: w1 的终态事务随父执行到期被删; w3 的非终态事务必须保留。
+	seedCmdTransaction(t, db, "w1-exec", models.CommandTransactionStateDone, false, old, old)
+	seedCmdTransaction(t, db, "w3-exec-unknown-unresolved", models.CommandTransactionStateWriting, false, old, old)
 	// 30 天窗内: 不得被误删。
 	seedCmdExecution(t, db, "w4-exec", commandexec.StatusFailed, "{}", recent, cmdPtr(recent))
 	seedCmdOutbox(t, db, "w4-outbox", "w4-exec", "PROCESSED", "{}", recent, cmdPtr(recent))
@@ -783,6 +1076,8 @@ func TestRetentionTask_RunOnceInvokesCommandDomainCleaners(t *testing.T) {
 		[]string{"w3-exec-unknown-unresolved", "w4-exec"})
 	assertCmdStrings(t, "attempts after RunOnce", cmdAttemptIDs(t, db), nil)
 	assertCmdStrings(t, "outboxes after RunOnce", cmdOutboxIDs(t, db), []string{"w4-exec"})
+	assertCmdStrings(t, "command transactions after RunOnce", cmdTransactionIDs(t, db),
+		[]string{"w3-exec-unknown-unresolved"})
 	if b := cmdBaseline(t, db); b.OperationsTotal != 2 || b.Unknown != 1 {
 		t.Errorf("baseline after RunOnce = %+v, want Total:2 Unknown:1", b)
 	}

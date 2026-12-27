@@ -85,7 +85,7 @@ func (s *Service) IssueConfirmation(ctx context.Context, in ConfirmationInput) (
 					return ErrActionUnavailable
 				}
 				definition, ok := s.actions.Get(edge.Type, in.ActionID)
-				if !ok || !definition.Enabled || !deviceaction.CurrentEngineAllows(definition) {
+				if !ok || !definition.Enabled || definition.Internal || !deviceaction.CurrentEngineAllows(definition) {
 					return ErrActionUnavailable
 				}
 				if !definition.RiskLevel.RequiresConfirmation() {
@@ -122,7 +122,7 @@ func (s *Service) IssueConfirmation(ctx context.Context, in ConfirmationInput) (
 				return ErrActionUnavailable
 			}
 			definition, ok := s.actions.Get(edge.Type, in.ActionID)
-			if !ok || !definition.Enabled {
+			if !ok || !definition.Enabled || definition.Internal {
 				return ErrActionUnavailable
 			}
 			if !definition.RiskLevel.RequiresConfirmation() {

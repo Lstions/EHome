@@ -25,6 +25,10 @@ type ControlAction struct {
 	// is reserved for a fixed, server-compiled sequence (readback/finally),
 	// never for a browser supplied script.
 	ExecutionShape string
+	// Internal marks a hidden action that only the backend orchestrator may
+	// enqueue as an internal child command. It must never be exposed as a
+	// user-callable catalog action and external Create/HTTP paths reject it.
+	Internal bool
 	// Verification is the evidence required before the action may become
 	// SUCCEEDED.  It is metadata as well as a review gate: an ACK alone is not
 	// a readback or reboot observation.
@@ -135,6 +139,103 @@ type ControlActionPlanCompiler interface {
 // dispatcher binds every plan step to the EdgeDevice-owned physical address.
 type ControlActionPlanCompilerForAddress interface {
 	CompileControlActionPlanForAddress(actionID string, params json.RawMessage, address uint8) (CompiledControlPlan, error)
+}
+
+// CoordinatedWriteStep is one field-level write selected by the trusted driver
+// for a coordinated action. Param is the action parameter name (for example
+// low_voltage/charge_voltage/float_voltage); Value is the target value in
+// Forward and the baseline value in Rollback.
+type CoordinatedWriteStep struct {
+	Param string
+	Value float64
+}
+
+// CoordinatedPlan is the driver-owned field ordering for a coordinated
+// action. Forward contains only fields whose target differs from baseline, in
+// safe write order. Rollback is Forward reversed with baseline values; the
+// worker still filters it with ControlActionCoordinatedCompiler.RollbackControlActionCoordinated.
+type CoordinatedPlan struct {
+	Forward  []CoordinatedWriteStep
+	Rollback []CoordinatedWriteStep
+}
+
+// CoordinatedFieldOutcome is the public, per-field outcome reported in
+// result_detail.fields. Values are declared below as CoordinatedField*.
+type CoordinatedFieldOutcome struct {
+	Param   string
+	Outcome string
+}
+
+// CoordinatedOutcome / field / rollback string constants are the stable wire
+// values shared by the driver evaluator, coordinator worker and API result.
+const (
+	CoordinatedOutcomeSucceeded  = "succeeded"
+	CoordinatedOutcomeRolledBack = "rolled_back"
+	CoordinatedOutcomePartial    = "partial"
+	CoordinatedOutcomeFailed     = "failed"
+	CoordinatedOutcomeUnknown    = "unknown"
+
+	CoordinatedRollbackNone       = "none"
+	CoordinatedRollbackComplete   = "complete"
+	CoordinatedRollbackIncomplete = "incomplete"
+
+	CoordinatedFieldApplied         = "applied"
+	CoordinatedFieldUnchanged       = "unchanged"
+	CoordinatedFieldRejected        = "rejected"
+	CoordinatedFieldNotApplied      = "not_applied"
+	CoordinatedFieldRolledBack      = "rolled_back"
+	CoordinatedFieldRollbackFailed  = "rollback_failed"
+	CoordinatedFieldExternalChanged = "external_changed"
+	CoordinatedFieldUnknown         = "unknown"
+)
+
+// CoordinatedExecutionState carries only observed/proven facts about the
+// forward and rollback child executions. Worker precedence matters:
+// ForwardAttempted contains fields whose write child has a surviving
+// command_attempts row with published_at non-empty (created/queued only
+// children are excluded); Compensation is true only when at least one
+// rollback write child has a physical attempt.
+type CoordinatedExecutionState struct {
+	ForwardAttempted  []string
+	ForwardSucceeded  []string
+	ForwardFailed     []string
+	RollbackAttempted []string
+	RollbackSucceeded []string
+	Compensation      bool
+	FailureCause      string
+}
+
+// CoordinatedVerdict is the driver-evaluated final classification for a
+// coordinated parent command. Observed is the final safe HEEP1 projection
+// (nil when no readable snapshot exists).
+type CoordinatedVerdict struct {
+	Outcome  string
+	Fields   []CoordinatedFieldOutcome
+	Rollback string
+	Observed []SensorData
+	Message  string
+}
+
+// ControlActionCoordinatedCompiler is implemented by drivers that own a
+// coordinated_sequence action. All methods are pure, server-side functions:
+// they never read the database, caches or network. Baseline/observed inputs
+// are the driver's own safe HEEP1 SensorData projection.
+type ControlActionCoordinatedCompiler interface {
+	// ValidateControlActionCoordinated is a pure parameter check executed
+	// before Create persists any row or touches the device.
+	ValidateControlActionCoordinated(actionID string, params json.RawMessage) error
+	// CompileControlActionCoordinated is called after a fresh baseline read;
+	// it validates the target again and returns the safe Forward/Rollback
+	// field order.
+	CompileControlActionCoordinated(actionID string, params json.RawMessage, observed []SensorData) (CoordinatedPlan, error)
+	// RollbackControlActionCoordinated returns only Forward ∩ forwardAttempted
+	// fields whose current observed value differs from baseline, in reverse
+	// Forward order. Untried and non-managed fields are never returned.
+	RollbackControlActionCoordinated(actionID string, params json.RawMessage, plan CoordinatedPlan, forwardAttempted []string, observed []SensorData) ([]CoordinatedWriteStep, error)
+	// EvaluateControlActionCoordinated classifies the parent result from the
+	// final fresh readback and the worker's execution state using the T/A
+	// transaction scope (see scheme §6.5).
+	EvaluateControlActionCoordinated(actionID string, params json.RawMessage, baseline, observed []SensorData, plan CoordinatedPlan, state CoordinatedExecutionState) (CoordinatedVerdict, error)
 }
 
 // ControlActionVerifier is the trusted, action-specific interpretation of a

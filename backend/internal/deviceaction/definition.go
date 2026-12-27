@@ -15,6 +15,13 @@ import (
 
 const ChannelCmdV2Adapter = "channel_cmd_v2"
 
+// ExecutionShapeCoordinated marks an action whose physical work is a
+// server-orchestrated sequence of hidden single-write child commands. The
+// coordinator is the only trusted source of field ordering and result
+// classification; the driver must not also expose a single-step or bounded
+// physical plan for the same action.
+const ExecutionShapeCoordinated = "coordinated_sequence"
+
 // PeriphCmdAdapter is the transport adapter for node-level peripherals
 // (GPIO/PWM) controlled via the PeriphCmd (0x1B) protocol frame. Peripherals
 // are not EdgeDevices and have no channel/manifest/capability lifecycle, so
@@ -81,26 +88,32 @@ type Definition struct {
 	RiskLevel RiskLevel `json:"risk_level"`
 	// RequiresConfirmation 是 RiskLevel 的对外派生字段, 供前端直接消费,
 	// 使前端不必持有任何风险字面量 (方案 §3.4 D1 / §8 F-5)。
-	RequiresConfirmation bool                 `json:"requires_confirmation"`
-	ExecutionShape       string               `json:"execution_shape"`
-	Verification         string               `json:"verification"`
-	AtMostOnce           bool                 `json:"at_most_once"`
-	MaxSteps             uint8                `json:"max_steps"`
-	Enabled              bool                 `json:"enabled"`
-	Transport            string               `json:"transport"`
-	InputSchema          ParameterSchema      `json:"input_schema"`
-	Presets              []map[string]any     `json:"presets,omitempty"`
-	Setting              *drivers.SettingSpec `json:"setting,omitempty"`
-	AvailabilityCode     string               `json:"availability_code,omitempty"`
-	AvailabilityReason   string               `json:"availability_reason,omitempty"`
-	SingleStep           SingleStep           `json:"-"`
-	Plan                 BoundedPlan          `json:"-"`
-	compiler             Compiler
-	addressCompiler      AddressCompiler
-	planCompiler         PlanCompiler
-	planAddrCompiler     PlanAddressCompiler
-	verifier             Verifier
-	addressVerifier      AddressVerifier
+	RequiresConfirmation bool   `json:"requires_confirmation"`
+	ExecutionShape       string `json:"execution_shape"`
+	Verification         string `json:"verification"`
+	AtMostOnce           bool   `json:"at_most_once"`
+	MaxSteps             uint8  `json:"max_steps"`
+	Enabled              bool   `json:"enabled"`
+	// Internal marks a backend-only hidden action (for example the hidden
+	// single-field write child). The service layer must filter it out of the
+	// user catalog and reject external Create calls; keeping the flag on the
+	// Definition lets those layers enforce that without naming a driver action.
+	Internal           bool                 `json:"internal,omitempty"`
+	Transport          string               `json:"transport"`
+	InputSchema        ParameterSchema      `json:"input_schema"`
+	Presets            []map[string]any     `json:"presets,omitempty"`
+	Setting            *drivers.SettingSpec `json:"setting,omitempty"`
+	AvailabilityCode   string               `json:"availability_code,omitempty"`
+	AvailabilityReason string               `json:"availability_reason,omitempty"`
+	SingleStep         SingleStep           `json:"-"`
+	Plan               BoundedPlan          `json:"-"`
+	compiler           Compiler
+	addressCompiler    AddressCompiler
+	planCompiler       PlanCompiler
+	planAddrCompiler   PlanAddressCompiler
+	verifier           Verifier
+	addressVerifier    AddressVerifier
+	coordinator        drivers.ControlActionCoordinatedCompiler
 }
 
 type Registry struct {
@@ -131,7 +144,7 @@ func (r *Registry) Register(def Definition) error {
 	if def.MaxSteps == 0 {
 		def.MaxSteps = 1
 	}
-	if def.ExecutionShape != "single" && def.ExecutionShape != "bounded_sequence" {
+	if def.ExecutionShape != "single" && def.ExecutionShape != "bounded_sequence" && def.ExecutionShape != ExecutionShapeCoordinated {
 		return fmt.Errorf("invalid execution shape for %q", def.ID)
 	}
 	if def.Verification != "none" && def.Verification != "ack" && def.Verification != "readback" && def.Verification != "observation" {
@@ -146,10 +159,38 @@ func (r *Registry) Register(def Definition) error {
 	if def.AtMostOnce && def.Risk != "high" && def.Risk != "critical" {
 		return fmt.Errorf("at-most-once action %q must be high or critical risk", def.ID)
 	}
+	if def.ExecutionShape == ExecutionShapeCoordinated {
+		if def.Semantics != "set" && def.Semantics != "reset" {
+			return fmt.Errorf("coordinated action %q must be set or reset", def.ID)
+		}
+		if def.coordinator == nil {
+			return fmt.Errorf("coordinated action %q requires a trusted coordinator", def.ID)
+		}
+		if def.compiler != nil || def.addressCompiler != nil || def.planCompiler != nil || def.planAddrCompiler != nil {
+			return fmt.Errorf("coordinated action %q must not bind a single-step or physical plan compiler", def.ID)
+		}
+		if def.Verification != "readback" || !def.AtMostOnce {
+			return fmt.Errorf("coordinated action %q requires readback verification and at-most-once policy", def.ID)
+		}
+	}
+	if def.Internal {
+		if def.ExecutionShape != "bounded_sequence" {
+			return fmt.Errorf("internal action %q must be bounded_sequence", def.ID)
+		}
+		if def.Semantics != "set" && def.Semantics != "reset" {
+			return fmt.Errorf("internal action %q must be a set/reset write", def.ID)
+		}
+		if def.verifier == nil {
+			return fmt.Errorf("internal action %q requires a trusted verifier", def.ID)
+		}
+		if def.planCompiler == nil && def.planAddrCompiler == nil && len(def.Plan.Steps) == 0 {
+			return fmt.Errorf("internal action %q requires a trusted plan compiler", def.ID)
+		}
+	}
 	if err := def.InputSchema.Validate(); err != nil {
 		return fmt.Errorf("invalid action schema %q: %w", def.ID, err)
 	}
-	if (def.Semantics == "set" || def.Semantics == "reset") && def.verifier == nil && def.AvailabilityCode == "" && def.Transport != PeriphCmdAdapter {
+	if (def.Semantics == "set" || def.Semantics == "reset") && def.verifier == nil && def.AvailabilityCode == "" && def.Transport != PeriphCmdAdapter && def.ExecutionShape != ExecutionShapeCoordinated {
 		// A transport ACK is not evidence that a setting took effect.  Every
 		// setter must supply a trusted ACK/readback verifier before it can enter
 		// the catalog, even while its rollout flag remains disabled.
@@ -165,6 +206,9 @@ func (r *Registry) Register(def Definition) error {
 			// PeriphTransport from canonical params; there is no TXData compiler.
 			// Schema validation above plus gate/dispatch-time CanonicalizeParams
 			// remain the parameter safety net.
+		} else if def.ExecutionShape == ExecutionShapeCoordinated {
+			// The coordinator owns parameter validation and the physical child
+			// workflow; a single-step compiler is deliberately not bound.
 		} else if def.compiler == nil {
 			// Do not let a parameterized definition look executable until a trusted
 			// compiler is attached. The compiler is server code, never data from a
@@ -184,9 +228,17 @@ func (r *Registry) Register(def Definition) error {
 			if err := validatePlan(def.Plan, def.MaxSteps, def.AtMostOnce); err != nil {
 				return fmt.Errorf("invalid action plan %q: %w", def.ID, err)
 			}
+			if def.Internal {
+				if err := validateInternalPlan(def.Plan); err != nil {
+					return fmt.Errorf("invalid internal action plan %q: %w", def.ID, err)
+				}
+			}
 		} else if def.planCompiler == nil && def.planAddrCompiler == nil {
 			return fmt.Errorf("bounded action %q has no plan source", def.ID)
 		}
+	} else if def.AvailabilityCode == "" && def.ExecutionShape == ExecutionShapeCoordinated {
+		// Coordinator validation above is the complete source of truth; there is
+		// intentionally no static or dynamic physical plan for this shape.
 	} else if def.AvailabilityCode == "" && def.ExecutionShape != "single" {
 		return fmt.Errorf("invalid action shape %q", def.ID)
 	}
@@ -212,6 +264,9 @@ func allowedTransport(value string) bool {
 func (def Definition) Compile(params json.RawMessage) (SingleStep, error) {
 	if def.AvailabilityCode != "" {
 		return SingleStep{}, fmt.Errorf("action %q unavailable: %s", def.ID, def.AvailabilityReason)
+	}
+	if def.ExecutionShape == ExecutionShapeCoordinated {
+		return SingleStep{}, fmt.Errorf("action %q is coordinated and has no single-step physical plan", def.ID)
 	}
 	if def.ExecutionShape != "single" {
 		return SingleStep{}, fmt.Errorf("action %q requires bounded plan transport", def.ID)
@@ -284,6 +339,9 @@ func (def Definition) CompilePlan(params json.RawMessage) (BoundedPlan, error) {
 	if def.AvailabilityCode != "" {
 		return BoundedPlan{}, fmt.Errorf("action %q unavailable: %s", def.ID, def.AvailabilityReason)
 	}
+	if def.ExecutionShape == ExecutionShapeCoordinated {
+		return BoundedPlan{}, fmt.Errorf("action %q is coordinated and has no physical plan", def.ID)
+	}
 	if def.ExecutionShape != "bounded_sequence" {
 		return BoundedPlan{}, fmt.Errorf("action %q is not a bounded plan", def.ID)
 	}
@@ -296,6 +354,11 @@ func (def Definition) CompilePlan(params json.RawMessage) (BoundedPlan, error) {
 	}
 	if err := validatePlan(plan, def.MaxSteps, def.AtMostOnce); err != nil {
 		return BoundedPlan{}, fmt.Errorf("compiled action plan %q: %w", def.ID, err)
+	}
+	if def.Internal {
+		if err := validateInternalPlan(plan); err != nil {
+			return BoundedPlan{}, fmt.Errorf("compiled internal action plan %q: %w", def.ID, err)
+		}
 	}
 	return clonePlan(plan), nil
 }
@@ -315,6 +378,9 @@ func (def Definition) CompilePlanForAddress(params json.RawMessage, hardwareID s
 	if def.AvailabilityCode != "" {
 		return BoundedPlan{}, fmt.Errorf("action %q unavailable: %s", def.ID, def.AvailabilityReason)
 	}
+	if def.ExecutionShape == ExecutionShapeCoordinated {
+		return BoundedPlan{}, fmt.Errorf("action %q is coordinated and has no physical plan", def.ID)
+	}
 	if def.ExecutionShape != "bounded_sequence" {
 		return BoundedPlan{}, fmt.Errorf("action %q is not a bounded plan", def.ID)
 	}
@@ -328,6 +394,11 @@ func (def Definition) CompilePlanForAddress(params json.RawMessage, hardwareID s
 	if err := validatePlan(plan, def.MaxSteps, def.AtMostOnce); err != nil {
 		return BoundedPlan{}, fmt.Errorf("compiled action plan %q: %w", def.ID, err)
 	}
+	if def.Internal {
+		if err := validateInternalPlan(plan); err != nil {
+			return BoundedPlan{}, fmt.Errorf("compiled internal action plan %q: %w", def.ID, err)
+		}
+	}
 	return clonePlan(plan), nil
 }
 
@@ -336,6 +407,9 @@ func (def Definition) CompilePlanForAddress(params json.RawMessage, hardwareID s
 // future setter become SUCCEEDED merely because the ESP32 completed a byte
 // transaction.
 func (def Definition) Verify(params json.RawMessage, raw []byte) ([]drivers.SensorData, error) {
+	if def.ExecutionShape == ExecutionShapeCoordinated {
+		return nil, fmt.Errorf("action %q is coordinated; verify with EvaluateCoordinatedResult", def.ID)
+	}
 	if def.verifier == nil {
 		return nil, fmt.Errorf("action %q has no final verifier", def.ID)
 	}
@@ -348,6 +422,9 @@ func (def Definition) Verify(params json.RawMessage, raw []byte) ([]drivers.Sens
 // VerifyForAddress binds a final response to the physical EdgeDevice target
 // when the trusted driver supports addressed verification.
 func (def Definition) VerifyForAddress(params json.RawMessage, raw []byte, hardwareID string) ([]drivers.SensorData, error) {
+	if def.ExecutionShape == ExecutionShapeCoordinated {
+		return nil, fmt.Errorf("action %q is coordinated; verify with EvaluateCoordinatedResult", def.ID)
+	}
 	if def.addressVerifier == nil {
 		return def.Verify(params, raw)
 	}
@@ -423,6 +500,95 @@ func clonePlan(plan BoundedPlan) BoundedPlan {
 	return plan
 }
 
+// validateInternalPlan enforces the only physical shape allowed for a hidden
+// internal write child: exactly one write followed by one readback. This is
+// defense in depth on top of the driver compiler and applies to both static
+// and dynamically compiled plans.
+func validateInternalPlan(plan BoundedPlan) error {
+	if plan.RequiresFinally {
+		return fmt.Errorf("internal action plan must not declare finally")
+	}
+	if len(plan.Steps) != 2 || plan.Steps[0].Kind != "write" || plan.Steps[1].Kind != "readback" {
+		return fmt.Errorf("internal action plan must be exactly one write + one readback")
+	}
+	return nil
+}
+
+// ValidateCoordinatedParams is the trusted pre-create parameter check for a
+// coordinated_sequence action. It never reads the device or any cache.
+func (def Definition) ValidateCoordinatedParams(params json.RawMessage) error {
+	if def.ExecutionShape != ExecutionShapeCoordinated {
+		return fmt.Errorf("action %q is not coordinated", def.ID)
+	}
+	if def.coordinator == nil {
+		return fmt.Errorf("action %q has no trusted coordinator", def.ID)
+	}
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	return def.coordinator.ValidateControlActionCoordinated(def.ID, append(json.RawMessage(nil), params...))
+}
+
+func (def Definition) CompileCoordinatedPlan(params json.RawMessage, observed []drivers.SensorData) (drivers.CoordinatedPlan, error) {
+	if def.ExecutionShape != ExecutionShapeCoordinated {
+		return drivers.CoordinatedPlan{}, fmt.Errorf("action %q is not coordinated", def.ID)
+	}
+	if def.coordinator == nil {
+		return drivers.CoordinatedPlan{}, fmt.Errorf("action %q has no trusted coordinator", def.ID)
+	}
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	return def.coordinator.CompileControlActionCoordinated(def.ID, append(json.RawMessage(nil), params...), cloneSensors(observed))
+}
+
+func (def Definition) RollbackCoordinatedPlan(params json.RawMessage, plan drivers.CoordinatedPlan, forwardAttempted []string, observed []drivers.SensorData) ([]drivers.CoordinatedWriteStep, error) {
+	if def.ExecutionShape != ExecutionShapeCoordinated {
+		return nil, fmt.Errorf("action %q is not coordinated", def.ID)
+	}
+	if def.coordinator == nil {
+		return nil, fmt.Errorf("action %q has no trusted coordinator", def.ID)
+	}
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	return def.coordinator.RollbackControlActionCoordinated(def.ID, append(json.RawMessage(nil), params...), cloneCoordinatedPlan(plan), append([]string(nil), forwardAttempted...), cloneSensors(observed))
+}
+
+func (def Definition) EvaluateCoordinatedResult(params json.RawMessage, baseline, observed []drivers.SensorData, plan drivers.CoordinatedPlan, state drivers.CoordinatedExecutionState) (drivers.CoordinatedVerdict, error) {
+	if def.ExecutionShape != ExecutionShapeCoordinated {
+		return drivers.CoordinatedVerdict{}, fmt.Errorf("action %q is not coordinated", def.ID)
+	}
+	if def.coordinator == nil {
+		return drivers.CoordinatedVerdict{}, fmt.Errorf("action %q has no trusted coordinator", def.ID)
+	}
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	stateCopy := state
+	stateCopy.ForwardAttempted = append([]string(nil), state.ForwardAttempted...)
+	stateCopy.ForwardSucceeded = append([]string(nil), state.ForwardSucceeded...)
+	stateCopy.ForwardFailed = append([]string(nil), state.ForwardFailed...)
+	stateCopy.RollbackAttempted = append([]string(nil), state.RollbackAttempted...)
+	stateCopy.RollbackSucceeded = append([]string(nil), state.RollbackSucceeded...)
+	return def.coordinator.EvaluateControlActionCoordinated(def.ID, append(json.RawMessage(nil), params...), cloneSensors(baseline), cloneSensors(observed), cloneCoordinatedPlan(plan), stateCopy)
+}
+
+func cloneSensors(in []drivers.SensorData) []drivers.SensorData {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]drivers.SensorData, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneCoordinatedPlan(plan drivers.CoordinatedPlan) drivers.CoordinatedPlan {
+	plan.Forward = append([]drivers.CoordinatedWriteStep(nil), plan.Forward...)
+	plan.Rollback = append([]drivers.CoordinatedWriteStep(nil), plan.Rollback...)
+	return plan
+}
+
 func (r *Registry) Get(deviceType, actionID string) (Definition, bool) {
 	def, ok := r.byType[deviceType][actionID]
 	return def, ok
@@ -480,6 +646,13 @@ func CurrentEngineAllows(def Definition) bool {
 		return true
 	}
 	if def.Semantics == "reset" || def.Semantics == "set" {
+		// coordinated_sequence: a trusted coordinator owns parameter validation,
+		// hidden child sequencing and final T/A classification. The parent has
+		// no physical plan/verifier of its own, so the coordinator is the full
+		// execution chain and the action is at-most-once by construction.
+		if def.ExecutionShape == ExecutionShapeCoordinated {
+			return def.coordinator != nil && def.Verification == "readback" && def.AtMostOnce
+		}
 		// PeriphCmd single-step setters are confirmed by the PeriphRsp
 		// observation event (WS push), not by a driver readback verifier. The
 		// PeriphCmd protocol is idempotent by level/duty value, so a single
@@ -553,9 +726,17 @@ func NewBuiltInRegistry(driverRegistry *drivers.Registry) *Registry {
 			if err != nil {
 				panic(fmt.Errorf("invalid driver action %s/%s: %w", deviceType, action.ID, err))
 			}
+			var coordinator drivers.ControlActionCoordinatedCompiler
+			if action.ExecutionShape == ExecutionShapeCoordinated {
+				coord, ok := driver.(drivers.ControlActionCoordinatedCompiler)
+				if !ok {
+					panic(fmt.Errorf("coordinated driver action %s/%s has no coordinator", deviceType, action.ID))
+				}
+				coordinator = coord
+			}
 			var compiler Compiler
 			var addressCompiler AddressCompiler
-			if len(action.Parameters) != 0 {
+			if action.ExecutionShape != ExecutionShapeCoordinated && len(action.Parameters) != 0 {
 				driverCompiler, ok := driver.(drivers.ControlActionCompiler)
 				if !ok {
 					panic(fmt.Errorf("parameterized driver action %s/%s has no compiler", deviceType, action.ID))
@@ -566,7 +747,7 @@ func NewBuiltInRegistry(driverRegistry *drivers.Registry) *Registry {
 					return SingleStep{TXData: step.TXData, ReadSize: step.ReadSize, RXTimeoutMS: step.RXTimeoutMS, PostTXDelayMS: step.PostTXDelayMS}, err
 				}
 			}
-			if targetCompiler, ok := driver.(drivers.ControlActionAddressCompiler); ok {
+			if targetCompiler, ok := driver.(drivers.ControlActionAddressCompiler); ok && action.ExecutionShape != ExecutionShapeCoordinated {
 				actionID := action.ID
 				addressCompiler = func(params json.RawMessage, address uint8) (SingleStep, error) {
 					step, err := targetCompiler.CompileControlActionForAddress(actionID, params, address)
@@ -599,22 +780,24 @@ func NewBuiltInRegistry(driverRegistry *drivers.Registry) *Registry {
 			}
 			var verifier Verifier
 			var addressVerifier AddressVerifier
-			if actionVerifier, ok := driver.(drivers.ControlActionVerifier); ok {
-				actionID := action.ID
-				verifier = func(params json.RawMessage, raw []byte) ([]drivers.SensorData, error) {
-					return actionVerifier.VerifyControlAction(actionID, params, raw)
+			if action.ExecutionShape != ExecutionShapeCoordinated {
+				if actionVerifier, ok := driver.(drivers.ControlActionVerifier); ok {
+					actionID := action.ID
+					verifier = func(params json.RawMessage, raw []byte) ([]drivers.SensorData, error) {
+						return actionVerifier.VerifyControlAction(actionID, params, raw)
+					}
+				} else if action.Semantics == "read" {
+					// Pure reads retain the existing driver parser as their explicit
+					// verifier.  Setters do not receive this fallback.
+					verifier = func(_ json.RawMessage, raw []byte) ([]drivers.SensorData, error) {
+						return driver.ParseData(raw)
+					}
 				}
-			} else if action.Semantics == "read" {
-				// Pure reads retain the existing driver parser as their explicit
-				// verifier.  Setters do not receive this fallback.
-				verifier = func(_ json.RawMessage, raw []byte) ([]drivers.SensorData, error) {
-					return driver.ParseData(raw)
-				}
-			}
-			if targetVerifier, ok := driver.(drivers.ControlActionAddressVerifier); ok {
-				actionID := action.ID
-				addressVerifier = func(params json.RawMessage, raw []byte, address uint8) ([]drivers.SensorData, error) {
-					return targetVerifier.VerifyControlActionForAddress(actionID, params, raw, address)
+				if targetVerifier, ok := driver.(drivers.ControlActionAddressVerifier); ok {
+					actionID := action.ID
+					addressVerifier = func(params json.RawMessage, raw []byte, address uint8) ([]drivers.SensorData, error) {
+						return targetVerifier.VerifyControlActionForAddress(actionID, params, raw, address)
+					}
 				}
 			}
 			// 默认启用原则：功能实现出来就应该默认可用。不需要环境变量白名单
@@ -632,7 +815,9 @@ func NewBuiltInRegistry(driverRegistry *drivers.Registry) *Registry {
 			// 未冻结等显式门禁）。
 			enabled := action.Enabled
 			if action.Semantics == "set" || action.Semantics == "reset" {
-				if verifier != nil && action.Verification != "" && action.AvailabilityCode == "" {
+				if action.ExecutionShape == ExecutionShapeCoordinated {
+					enabled = coordinator != nil && action.Verification != "" && action.AvailabilityCode == ""
+				} else if verifier != nil && action.Verification != "" && action.AvailabilityCode == "" {
 					enabled = true
 				} else {
 					enabled = false
@@ -664,10 +849,11 @@ func NewBuiltInRegistry(driverRegistry *drivers.Registry) *Registry {
 				Setting:        setting,
 				ExecutionShape: action.ExecutionShape, Verification: action.Verification,
 				AtMostOnce: action.AtMostOnce, MaxSteps: action.MaxSteps, Enabled: enabled, Transport: ChannelCmdV2Adapter,
+				Internal:         action.Internal,
 				AvailabilityCode: action.AvailabilityCode, AvailabilityReason: action.AvailabilityReason,
 				InputSchema: schema, addressCompiler: addressCompiler, addressVerifier: addressVerifier,
 				SingleStep: SingleStep{TXData: action.TXData, ReadSize: action.ReadSize,
-					RXTimeoutMS: action.RXTimeoutMS, PostTXDelayMS: action.PostTXDelayMS}, Plan: BoundedPlan{}, compiler: compiler, planCompiler: planCompiler, planAddrCompiler: planAddrCompiler, verifier: verifier}); err != nil {
+					RXTimeoutMS: action.RXTimeoutMS, PostTXDelayMS: action.PostTXDelayMS}, Plan: BoundedPlan{}, compiler: compiler, planCompiler: planCompiler, planAddrCompiler: planAddrCompiler, verifier: verifier, coordinator: coordinator}); err != nil {
 				panic(err)
 			}
 		}

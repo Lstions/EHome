@@ -67,6 +67,8 @@ var allModels = []interface{}{
 	&models.PendingWriteRecord{},
 	&models.NodeLog{},
 	&models.CommandExecution{},
+	// 后端编排父命令事务表（设计文档 §7.3.2；与生产 AutoMigrate 同步）
+	&models.CommandTransaction{},
 	&models.CommandAttempt{},
 	&models.CommandOutbox{},
 	&models.CommandInbox{},

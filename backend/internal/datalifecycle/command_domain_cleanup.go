@@ -10,10 +10,11 @@ import (
 	"ehome/backend/internal/commandexec"
 )
 
-// ─ 命令域三表清理 (设计: docs/分析/运行期无界增长表-保留策略设计-2026-09-13.md
-//   §2.4 / §2.5 / §2.6 与 §3 专项) ───────────────────────────────────────
+// ─ 命令域四表清理 (设计: docs/分析/运行期无界增长表-保留策略设计-2026-09-13.md
+//   §2.4 / §2.5 / §2.6 与 §3 专项; command_transactions 见 command_transaction_cleanup.go)
+//   ─────────────────────────────────────────────────────────────────────
 //
-// 三张表的保留策略【各不相同】, 因此本文件刻意【不】提供"一套参数删三张表"的
+// 四张表的保留策略【各不相同】, 因此本文件刻意【不】提供"一套参数删四张表"的
 // 通用入口 —— 那正是设计文档 §3 专项要防的错误:
 //
 //	把 outbox 当审计 → 为一个已无作用的队列行付 730 天的存储与合规解释成本;
@@ -24,6 +25,7 @@ import (
 //	| command_executions  | 真相源     | COALESCE(completed_at, created_at)| 730d | 终态 (未处置 UNKNOWN 除外)   |
 //	| command_attempts    | 防伪锚点   | created_at                        | 730d | 全部 (与 execution 同寿命)   |
 //	| command_outboxes    | 协议中间态 | COALESCE(processed_at, created_at)| 30d  | 终态且对应 execution 终态    |
+//	| command_transactions| 编排状态机 | COALESCE(updated_at, created_at)  | 730d | 终态且未持锁、父执行不在途   |
 //
 // 三条硬约束 (每条都有实测依据, 违反即缺陷):
 //
@@ -46,7 +48,7 @@ import (
 //   - 挂在既有 RetentionTask.RunOnce 的旁路段, 不新增 goroutine, 不改 main.go;
 //   - 分批删除 (PG 1 万 / SQLite 1 千) + 批间 sleep, 每批独立事务, 避免长事务持锁;
 //   - 失败只 slog.Warn + 指标, 绝不影响逐设备 retention 主流程;
-//   - 单表 DELETE, 不级联 (三表之间实测零 DB 外键, 设计 §2.1/INV-3)。
+//   - 单表 DELETE, 不级联 (四表之间实测零 DB 外键, 设计 §2.1/INV-3)。
 
 const (
 	// DefaultCommandExecutionRetentionDays 是 command_executions (真相源) 的保留期。

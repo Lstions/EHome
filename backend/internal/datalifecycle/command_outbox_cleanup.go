@@ -18,7 +18,7 @@ type CommandOutboxCleanupReport struct {
 
 // CommandOutboxCleaner 按保留期分批硬删 command_outboxes 的终态行。
 //
-// 这是三张表里【唯一可以短留】的一张 (30 天), 依据是设计 §2.5 实跑过的等价性验证
+// 这是命令域四张表里【唯一可以短留】的一张 (30 天), 依据是设计 §2.5 实跑过的等价性验证
 // (INV-9): outbox 的两条"唯一事实"在别处都有第二份记录 ——
 //   - payload_json 逐字节等于 execution.params_json (断言 A, 实测 3776/3776 相等);
 //   - processed_at ≈ attempt.published_at (断言 B, 【容差】关系: 实测仅 11/3773
@@ -83,7 +83,7 @@ func (c *CommandOutboxCleaner) retentionWindowDays() int {
 //     —— 否则它永远删不掉, 表重新无界增长。
 //
 // 【绝不级联】: 只 DELETE command_outboxes 一张表。删 outbox 不得连带删除
-// execution / attempt (INV-3), 三表之间实测零 DB 外键 —— 若有人加了
+// execution / attempt / command_transactions (INV-3), 命令域各表实测零 DB 外键 —— 若有人加了
 // ON DELETE CASCADE, TestCommandDomain_DeletingOutboxDoesNotCascade 会红。
 //
 // Idempotent; 失败只由调用方 slog.Warn + 指标。

@@ -35,11 +35,19 @@ type CommandExecution struct {
 	// VerifiedResultJSON is a server-produced, driver-parsed projection of a
 	// successful Final.  Raw control bytes remain in the device protocol path
 	// and are deliberately not exposed as a generic operation result.
-	VerifiedResultJSON string                   `gorm:"type:jsonb;default:'[]'" json:"-"`
-	CreatedAt          time.Time                `gorm:"not null;index" json:"created_at"`
-	UpdatedAt          time.Time                `json:"updated_at"`
-	CompletedAt        *time.Time               `gorm:"index" json:"completed_at,omitempty"`
-	ManualResolution   *CommandManualResolution `gorm:"foreignKey:CommandID;references:CommandID" json:"manual_resolution,omitempty"`
+	VerifiedResultJSON string `gorm:"type:jsonb;default:'[]'" json:"-"`
+	// ParentCommandID / ParentStepKey 标记后端编排器创建的内部子命令；
+	// 父命令与普通命令的 ParentCommandID 为 NULL、ParentStepKey 为空串。
+	// 唯一索引保证同一父命令的同一步骤只会创建一条子命令。
+	ParentCommandID *string `gorm:"size:36;index;uniqueIndex:idx_cmd_parent_step,priority:1" json:"-"`
+	ParentStepKey   string  `gorm:"size:64;not null;default:'';uniqueIndex:idx_cmd_parent_step,priority:2" json:"-"`
+	// ResultDetailJSON 是父命令的安全结果投影（字段级结论、可读说明、安全回读），
+	// 不保存原始协议帧/响应字节。
+	ResultDetailJSON string                   `gorm:"type:jsonb;default:'{}'" json:"-"`
+	CreatedAt        time.Time                `gorm:"not null;index" json:"created_at"`
+	UpdatedAt        time.Time                `json:"updated_at"`
+	CompletedAt      *time.Time               `gorm:"index" json:"completed_at,omitempty"`
+	ManualResolution *CommandManualResolution `gorm:"foreignKey:CommandID;references:CommandID" json:"manual_resolution,omitempty"`
 }
 
 func (c CommandExecution) MarshalJSON() ([]byte, error) {
@@ -51,7 +59,33 @@ func (c CommandExecution) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		alias
 		VerifiedResult json.RawMessage `json:"verified_result"`
-	}{alias: alias(c), VerifiedResult: verified})
+		ResultDetail   json.RawMessage `json:"result_detail"`
+	}{alias: alias(c), VerifiedResult: verified, ResultDetail: safeResultDetailRaw(c.ResultDetailJSON)})
+}
+
+// IsInternalChild 报告该执行是否为后端编排器创建的内部子命令。
+func (c CommandExecution) IsInternalChild() bool {
+	return c.ParentCommandID != nil
+}
+
+// ResultDetailMessage 返回安全结果投影中的人可读说明；旧行/空值/非法投影返回空串。
+func (c CommandExecution) ResultDetailMessage() string {
+	detail, ok := ParseResultDetailJSON(c.ResultDetailJSON)
+	if !ok {
+		return ""
+	}
+	return detail.Message
+}
+
+// EnsureFailureDetail 在尚无 inbox 终态失败证据（FailureDetail 为空）时，
+// 用 result_detail.message 兜底，供 API/自动化读取同一失败原因。
+func (c *CommandExecution) EnsureFailureDetail() {
+	if c.FailureDetail != "" {
+		return
+	}
+	if message := c.ResultDetailMessage(); message != "" {
+		c.FailureDetail = message
+	}
 }
 
 // CommandManualResolution appends an operator conclusion to an UNKNOWN

@@ -3,11 +3,15 @@ package commandexec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"ehome/backend/internal/deviceaction"
+	"ehome/backend/internal/drivers"
 	"ehome/backend/internal/models"
 	"ehome/backend/pkg/metrics"
 
@@ -59,6 +63,7 @@ func (s *Service) recordInbox(ctx context.Context, event InboxEvent, finalizer I
 	}
 	var execution models.CommandExecution
 	applied := false
+	isInternalChild := false
 	// automationUpdate 是本事务里回填出的自动化事件投影，事务提交后才交给观察者
 	// （WS 广播 / 通知）。零值 = 这条命令不是自动化下发，或已回填过。
 	var automationUpdate AutomationEventUpdate
@@ -77,6 +82,7 @@ func (s *Service) recordInbox(ctx context.Context, event InboxEvent, finalizer I
 		if err := tx.First(&execution, "command_id = ?", event.CommandID).Error; err != nil {
 			return err
 		}
+		isInternalChild = execution.IsInternalChild()
 		to := ""
 		switch event.EventType {
 		case "accepted":
@@ -138,12 +144,14 @@ func (s *Service) recordInbox(ctx context.Context, event InboxEvent, finalizer I
 		// have succeeded. The transaction still provides atomicity, while this
 		// ordering prevents a stale event from applying a config mutation when
 		// its command-state UPDATE affects zero rows.
-		if finalizer != nil {
+		// Hidden coordinator children never carry user-visible config side effects:
+		// the coordinator's own parent completion owns every user-facing action.
+		if finalizer != nil && !isInternalChild {
 			if err := finalizer(tx); err != nil {
 				return err
 			}
 		}
-		if IsTerminal(to) {
+		if IsTerminal(to) && !isInternalChild {
 			// 自动化审计行的终态回填（2026-11-20 生产缺陷修复）。
 			//
 			// 必须在**同一事务**内：命令终态与自动化审计终态是同一个事实的两面，
@@ -176,7 +184,7 @@ func (s *Service) recordInbox(ctx context.Context, event InboxEvent, finalizer I
 		applied = true
 		return nil
 	})
-	if err == nil && applied {
+	if err == nil && applied && !isInternalChild {
 		metrics.DeviceActionTransitionsTotal.WithLabelValues(execution.Status).Inc()
 		if IsTerminal(execution.Status) && !execution.CreatedAt.IsZero() {
 			metrics.DeviceActionDuration.Observe(s.now().Sub(execution.CreatedAt).Seconds())
@@ -261,21 +269,81 @@ func composeDeadlineReason(attemptCause, executionCause string) string {
 // RecoverExpired never creates a new physical attempt. A lost publication
 // lease is made available again only while the execution is still QUEUED;
 // anything dispatched past its deadline is conservatively UNKNOWN. It returns
-// the changed executions so the composition root can publish their terminal
-// state to connected clients after the transaction commits.
+// the changed user-visible executions (parents and ordinary commands; hidden
+// coordinator children keep their own evidence but are never returned for WS
+// broadcast) so the composition root can publish their terminal state.
+//
+// Coordinated parents are terminated through the shared completion helper:
+// WAITING_CHANNEL parents (still QUEUED, never locked, no children) fail with
+// the legacy deadline-before-dispatch reason and release the fairness boundary;
+// VERIFYING parents (lock held, children may exist) become UNKNOWN and release
+// the channel lock. All paths lock the channels row before command_* rows.
 func (s *Service) RecoverExpired(ctx context.Context) ([]models.CommandExecution, error) {
 	now := s.now()
 	var expired []models.CommandExecution
-	// 超时收尾同样要让自动化审计跟着动：一条 QUEUED 命令因下发被拒/超期而落 FAILED、
-	// 或一条已下发的命令因没有最终证据落 UNKNOWN，对用户都是"策略动作没做成"。
-	// 收集到事务外再广播（观察者要写 WS + 通知，不得处在未提交事务里）。
 	var automationUpdates []AutomationEventUpdate
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Read-only probe first: discover every channel whose row must be locked
+		// before we touch command_* rows (channels -> command_* lock order).
+		var probeQueued []models.CommandExecution
+		if err := tx.Select("command_id", "node_id", "channel_id", "action_id", "parent_command_id").
+			Where("status = ? AND deadline_at < ?", StatusQueued, now).Find(&probeQueued).Error; err != nil {
+			return err
+		}
+		var probeDispatched []models.CommandExecution
+		if err := tx.Select("command_id", "node_id", "channel_id", "action_id", "parent_command_id").
+			Where("status IN ? AND deadline_at < ?", []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}, now).Find(&probeDispatched).Error; err != nil {
+			return err
+		}
+		var probeLocked []models.CommandTransaction
+		if err := tx.Select("command_id", "node_id", "channel_id").Where("channel_locked = ?", true).Find(&probeLocked).Error; err != nil {
+			return err
+		}
+		type channelKey struct {
+			nodeID    string
+			channelID uint
+		}
+		keys := map[channelKey]bool{}
+		for _, list := range [][]models.CommandExecution{probeQueued, probeDispatched} {
+			for _, item := range list {
+				if item.ChannelID != 0 && strings.TrimSpace(item.NodeID) != "" && !deviceaction.IsPeriphAction(item.ActionID) {
+					keys[channelKey{item.NodeID, item.ChannelID}] = true
+				}
+			}
+		}
+		for _, row := range probeLocked {
+			if row.ChannelID != 0 && strings.TrimSpace(row.NodeID) != "" {
+				keys[channelKey{row.NodeID, row.ChannelID}] = true
+			}
+		}
+		sortedKeys := make([]channelKey, 0, len(keys))
+		for key := range keys {
+			sortedKeys = append(sortedKeys, key)
+		}
+		sort.Slice(sortedKeys, func(i, j int) bool {
+			if sortedKeys[i].nodeID != sortedKeys[j].nodeID {
+				return sortedKeys[i].nodeID < sortedKeys[j].nodeID
+			}
+			return sortedKeys[i].channelID < sortedKeys[j].channelID
+		})
+		for _, key := range sortedKeys {
+			if _, err := lockActionChannelTx(tx, key.nodeID, key.channelID); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+		// Lease recovery only touches command_outboxes; safe after channel locks
+		// because no further channel row is acquired below.
 		if err := tx.Model(&models.CommandOutbox{}).Where("state = ? AND lease_expires_at < ?", "LEASED", now).Updates(map[string]interface{}{"state": "PENDING", "lease_owner": "", "lease_expires_at": nil}).Error; err != nil {
 			return err
 		}
+		// Re-query under the channel locks so a racing worker's terminal transition
+		// is observed rather than overwritten.
 		var queued []models.CommandExecution
-		if err := tx.Where("status = ? AND deadline_at < ?", StatusQueued, now).Find(&queued).Error; err != nil {
+		if err := tx.Where("status = ? AND deadline_at < ?", StatusQueued, now).Order("created_at ASC, command_id ASC").Find(&queued).Error; err != nil {
+			return err
+		}
+		var dispatched []models.CommandExecution
+		if err := tx.Where("status IN ? AND deadline_at < ?", []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}, now).Order("created_at ASC, command_id ASC").Find(&dispatched).Error; err != nil {
 			return err
 		}
 		if len(queued) > 0 {
@@ -283,48 +351,61 @@ func (s *Service) RecoverExpired(ctx context.Context) ([]models.CommandExecution
 			for i := range queued {
 				commandIDs = append(commandIDs, queued[i].CommandID)
 			}
-			// G5 (2026-09-21): the deadline is ONE reason, but it is not always the
-			// MOST SPECIFIC one. dispatcher.recordDispatchRejection already wrote
-			// "dispatch rejected: <cause>" while the command was still QUEUED
-			// (dispatcher.go recordDispatchRejection), precisely so the operator
-			// could see WHY nothing was dispatched. Overwriting it here with the generic
-			// deadline text re-hid that cause behind the same message the 2026-09-20
-			// incident produced, which is what made the outage 120s of silence.
-			//
-			// M-3 (2026-09-21): the cause is now ALSO recorded on the attempt that was
-			// rejected (command_attempts.final_reason), and that attempt-scoped copy is
-			// read FIRST. The two copies exist for different lifetimes: the execution
-			// row is what the UI shows while the command is QUEUED, and it must be
-			// cleared once an attempt actually publishes (otherwise the new attempt
-			// would inherit the old attempt's cause); the attempt row is the durable
-			// "this specific delivery was refused, and why". Preferring the attempt
-			// copy means a future second attempt can clear the execution-level value
-			// without erasing the first attempt's cause. When only the execution-level
-			// copy exists — rows written before this column, or a rejection that could
-			// not be attributed to an attempt — the composed text is byte-for-byte
-			// what G5 produced.
-			//
-			// Semantics that must NOT change: status still becomes FAILED, completed_at
-			// is still stamped, the outbox is still CANCELLED, and a command with no
-			// recorded rejection still gets exactly "deadline expired before dispatch".
-			// Only the case "a specific cause is already known" keeps that cause.
-			//
-			// Per-row UPDATEs (instead of one IN (...) batch) are the price of that
-			// distinction: the reason is per-command data, so the rows can no longer
-			// share a single statement. The row set, the WHERE status = QUEUED guard and
-			// the transaction are unchanged, so no extra row can be touched.
 			attemptReasons, err := loadAttemptFinalReasons(tx, commandIDs)
 			if err != nil {
 				return err
 			}
+			txRows := map[string]models.CommandTransaction{}
+			var rows []models.CommandTransaction
+			if err := tx.Where("command_id IN ?", commandIDs).Find(&rows).Error; err != nil {
+				return err
+			}
+			for _, row := range rows {
+				txRows[row.CommandID] = row
+			}
 			for i := range queued {
-				reason := composeDeadlineReason(attemptReasons[queued[i].CommandID], queued[i].FinalReason)
-				if err := tx.Model(&models.CommandExecution{}).Where("command_id = ? AND status = ?", queued[i].CommandID, StatusQueued).Updates(map[string]interface{}{"status": StatusFailed, "completed_at": now, "final_reason": reason}).Error; err != nil {
-					return err
+				item := &queued[i]
+				if txRow, ok := txRows[item.CommandID]; ok && !txRow.IsTerminal() && item.ParentCommandID == nil {
+					// WAITING_CHANNEL parent timed out before ever acquiring the lock:
+					// no read/write/child/outbox exists -> FAILED (not UNKNOWN).
+					effects, err := s.applyCoordinatedCompletionTx(tx, coordinatedCompletionRequest{
+						ParentCommandID: item.CommandID,
+						Verdict: drivers.CoordinatedVerdict{
+							Outcome:  drivers.CoordinatedOutcomeFailed,
+							Fields:   []drivers.CoordinatedFieldOutcome{},
+							Rollback: drivers.CoordinatedRollbackNone,
+							Message:  "等待通道超时，未执行任何读写",
+						},
+						FinalReason: "deadline expired before dispatch",
+					})
+					if err != nil {
+						return err
+					}
+					if effects.Applied {
+						expired = append(expired, effects.Execution)
+						if effects.Automation.Applied() {
+							automationUpdates = append(automationUpdates, effects.Automation)
+						}
+					}
+					continue
 				}
-				queued[i].FinalReason = reason
+				reason := composeDeadlineReason(attemptReasons[item.CommandID], item.FinalReason)
+				result := tx.Model(&models.CommandExecution{}).Where("command_id = ? AND status = ?", item.CommandID, StatusQueued).Updates(map[string]interface{}{"status": StatusFailed, "completed_at": now, "final_reason": reason})
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != 1 {
+					continue
+				}
+				item.FinalReason = reason
+				item.Status = StatusFailed
+				item.CompletedAt = &now
+				if item.IsInternalChild() {
+					// Hidden child evidence stays durable; no user automation/metrics.
+					continue
+				}
 				update, err := backfillAutomationEventTx(tx, AutomationTerminalEvent{
-					CommandID:   queued[i].CommandID,
+					CommandID:   item.CommandID,
 					Status:      StatusFailed,
 					FinalReason: reason,
 				})
@@ -334,59 +415,118 @@ func (s *Service) RecoverExpired(ctx context.Context) ([]models.CommandExecution
 				if update.Applied() {
 					automationUpdates = append(automationUpdates, update)
 				}
+				expired = append(expired, *item)
 			}
 			if err := tx.Model(&models.CommandOutbox{}).Where("command_id IN ? AND state IN ?", commandIDs, []string{"PENDING", "LEASED"}).Updates(map[string]interface{}{"state": "CANCELLED", "processed_at": now, "lease_expires_at": nil}).Error; err != nil {
 				return err
 			}
-			for i := range queued {
-				queued[i].Status = StatusFailed
-				queued[i].CompletedAt = &now
-				// FinalReason was composed and persisted above; the returned slice must
-				// carry THAT value, not the generic deadline text — the composition root
-				// publishes these structs to connected clients.
+		}
+		if len(dispatched) > 0 {
+			ids := make([]string, 0, len(dispatched))
+			for i := range dispatched {
+				ids = append(ids, dispatched[i].CommandID)
 			}
-			expired = append(expired, queued...)
-		}
-
-		var dispatched []models.CommandExecution
-		if err := tx.Where("status IN ? AND deadline_at < ?", []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}, now).Find(&dispatched).Error; err != nil {
-			return err
-		}
-		if len(dispatched) == 0 {
-			return nil
-		}
-		commandIDs := make([]string, 0, len(dispatched))
-		for i := range dispatched {
-			commandIDs = append(commandIDs, dispatched[i].CommandID)
-		}
-		// The without-evidence text is a constant well inside the column budget, but
-		// it is clamped through the same helper as the composed text so the column
-		// budget has exactly ONE enforcement point for every terminal reason.
-		withoutEvidenceReason := clampRunes("deadline expired without final evidence", FinalReasonColumnRunes)
-		updates := map[string]interface{}{"status": StatusUnknown, "completed_at": now, "final_reason": withoutEvidenceReason}
-		if err := tx.Model(&models.CommandExecution{}).Where("command_id IN ? AND status IN ?", commandIDs, []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}).Updates(updates).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&models.CommandAttempt{}).Where("command_id IN ? AND status IN ?", commandIDs, []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}).Updates(map[string]interface{}{"status": StatusUnknown, "completed_at": now}).Error; err != nil {
-			return err
-		}
-		for i := range dispatched {
-			dispatched[i].Status = StatusUnknown
-			dispatched[i].CompletedAt = &now
-			dispatched[i].FinalReason = withoutEvidenceReason
-			update, err := backfillAutomationEventTx(tx, AutomationTerminalEvent{
-				CommandID:   dispatched[i].CommandID,
-				Status:      StatusUnknown,
-				FinalReason: withoutEvidenceReason,
-			})
-			if err != nil {
+			txRows := map[string]models.CommandTransaction{}
+			var rows []models.CommandTransaction
+			if err := tx.Where("command_id IN ?", ids).Find(&rows).Error; err != nil {
 				return err
 			}
-			if update.Applied() {
-				automationUpdates = append(automationUpdates, update)
+			for _, row := range rows {
+				txRows[row.CommandID] = row
+			}
+			normalOrChild := make([]models.CommandExecution, 0, len(dispatched))
+			for i := range dispatched {
+				item := &dispatched[i]
+				if row, ok := txRows[item.CommandID]; ok && !row.IsTerminal() && item.ParentCommandID == nil {
+					// VERIFYING coordinated parent past deadline: lock held and children
+					// may exist -> UNKNOWN, release channel_locked.
+					effects, err := s.applyCoordinatedCompletionTx(tx, coordinatedCompletionRequest{
+						ParentCommandID: item.CommandID,
+						Verdict: drivers.CoordinatedVerdict{
+							Outcome:  drivers.CoordinatedOutcomeUnknown,
+							Fields:   []drivers.CoordinatedFieldOutcome{},
+							Rollback: drivers.CoordinatedRollbackNone,
+							Message:  "编排执行超过截止时间，结果未知",
+						},
+						FinalReason: "deadline expired without final evidence",
+					})
+					if err != nil {
+						return err
+					}
+					if effects.Applied {
+						expired = append(expired, effects.Execution)
+						if effects.Automation.Applied() {
+							automationUpdates = append(automationUpdates, effects.Automation)
+						}
+					}
+					continue
+				}
+				normalOrChild = append(normalOrChild, *item)
+			}
+			if len(normalOrChild) > 0 {
+				commandIDs := make([]string, 0, len(normalOrChild))
+				for i := range normalOrChild {
+					commandIDs = append(commandIDs, normalOrChild[i].CommandID)
+				}
+				withoutEvidenceReason := clampRunes("deadline expired without final evidence", FinalReasonColumnRunes)
+				updates := map[string]interface{}{"status": StatusUnknown, "completed_at": now, "final_reason": withoutEvidenceReason}
+				if err := tx.Model(&models.CommandExecution{}).Where("command_id IN ? AND status IN ?", commandIDs, []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}).Updates(updates).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&models.CommandAttempt{}).Where("command_id IN ? AND status IN ?", commandIDs, []string{StatusDispatched, StatusDeviceAccepted, StatusVerifying}).Updates(map[string]interface{}{"status": StatusUnknown, "completed_at": now}).Error; err != nil {
+					return err
+				}
+				for i := range normalOrChild {
+					item := &normalOrChild[i]
+					item.Status = StatusUnknown
+					item.CompletedAt = &now
+					item.FinalReason = withoutEvidenceReason
+					if item.IsInternalChild() {
+						continue
+					}
+					update, err := backfillAutomationEventTx(tx, AutomationTerminalEvent{
+						CommandID:   item.CommandID,
+						Status:      StatusUnknown,
+						FinalReason: withoutEvidenceReason,
+					})
+					if err != nil {
+						return err
+					}
+					if update.Applied() {
+						automationUpdates = append(automationUpdates, update)
+					}
+					expired = append(expired, *item)
+				}
 			}
 		}
-		expired = append(expired, dispatched...)
+		// Clean up orphaned logical channel locks: a terminal transaction or a
+		// transaction whose parent execution is already terminal must not keep
+		// blocking future dispatches.
+		var lockedNow []models.CommandTransaction
+		if err := tx.Where("channel_locked = ?", true).Find(&lockedNow).Error; err != nil {
+			return err
+		}
+		for _, row := range lockedNow {
+			var execution models.CommandExecution
+			execErr := tx.Select("command_id", "status").First(&execution, "command_id = ?", row.CommandID).Error
+			if execErr != nil && !errors.Is(execErr, gorm.ErrRecordNotFound) {
+				return execErr
+			}
+			parentTerminal := execErr == nil && IsTerminal(execution.Status)
+			if !row.IsTerminal() && !parentTerminal {
+				continue
+			}
+			updates := map[string]interface{}{"channel_locked": false, "updated_at": now}
+			if !row.IsTerminal() {
+				updates["state"] = transactionStateForParentStatus(execution.Status)
+				updates["lease_owner"] = ""
+				updates["lease_expires_at"] = nil
+				updates["current_child_command_id"] = nil
+			}
+			if err := tx.Model(&models.CommandTransaction{}).Where("command_id = ?", row.CommandID).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err == nil {
