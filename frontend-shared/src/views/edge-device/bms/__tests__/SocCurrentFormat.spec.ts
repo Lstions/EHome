@@ -79,10 +79,14 @@ describe('socAxisRange：左轴固定 3 个整数刻度，包住数据且不越 
   })
 })
 
-describe('currentAxisRange：右轴以 0 为轴心对称 ±M（P90 抗尖刺 + ±5A 保底）', () => {
-  it('典型 -4A 电流中混入一次 -62.5A 尖刺 → 右轴 ±5A，不被尖刺拉爆', () => {
+describe('currentAxisRange：右轴以 0 为轴心对称 ±M（覆盖全部数据 + ±5A 保底）', () => {
+  it('真实大电流不会被截断：−62.5A 尖刺 → niceCeil=80 → ±80A', () => {
     const typical = Array.from({ length: 240 }, (_, i) => (i === 120 ? -62.5 : -4 + 0.3 * Math.sin(i)))
-    expect(currentAxisRange(pairs(typical))).toEqual({ min: -5, max: 5, interval: 5 })
+    expect(currentAxisRange(pairs(typical))).toEqual({ min: -80, max: 80, interval: 80 })
+  })
+
+  it('+22.66A 实际充电峰值 → niceCeil=25 → ±25A（修复 ±15A 截断）', () => {
+    expect(currentAxisRange(pairs([-5, 10, 22.66, -2]))).toEqual({ min: -25, max: 25, interval: 25 })
   })
 
   it('常见小电流（3.94A / 0.8A / 空数据）统一保底 ±5A', () => {

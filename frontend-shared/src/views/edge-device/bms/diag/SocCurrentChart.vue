@@ -231,13 +231,7 @@ const buildOption = (): EChartsCoreOption => {
   const currentPairs = toPairs(props.current)
   const socRange = socAxisRange(socPairs)
   const currentRange = currentAxisRange(currentPairs)
-  // 右轴按 P90 量程显示：超出 ±M 的瞬时尖刺贴边截断，tooltip 仍用原始 currentPairs 显示真实值
-  const currentMax = currentRange.max
-  const visibleCurrentPairs: Pair[] = currentPairs.map(([ts, value]) => [
-    ts,
-    Math.max(-currentMax, Math.min(currentMax, value)),
-  ])
-  const split = splitBySign(visibleCurrentPairs)
+  const split = splitBySign(currentPairs)
   const extent = timeExtent(socPairs, currentPairs)
   const daySpan = extent ? extent[1] - extent[0] : 0
   const tickFormatter = (ts: number) =>
