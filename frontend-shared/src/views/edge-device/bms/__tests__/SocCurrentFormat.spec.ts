@@ -79,23 +79,31 @@ describe('socAxisRange：左轴固定 3 个整数刻度，包住数据且不越 
   })
 })
 
-describe('currentAxisRange：右轴以 0 为轴心对称 ±M，尖刺完整保留不截断', () => {
-  it('18.4A → ±20A', () => {
+describe('currentAxisRange：右轴以 0 为轴心对称 ±M（P90 抗尖刺 + ±5A 保底）', () => {
+  it('典型 -4A 电流中混入一次 -62.5A 尖刺 → 右轴 ±5A，不被尖刺拉爆', () => {
+    const typical = Array.from({ length: 240 }, (_, i) => (i === 120 ? -62.5 : -4 + 0.3 * Math.sin(i)))
+    expect(currentAxisRange(pairs(typical))).toEqual({ min: -5, max: 5, interval: 5 })
+  })
+
+  it('常见小电流（3.94A / 0.8A / 空数据）统一保底 ±5A', () => {
+    expect(currentAxisRange(pairs([-3.94, 4]))).toEqual({ min: -5, max: 5, interval: 5 })
+    expect(currentAxisRange(pairs([0.8, -0.3]))).toEqual({ min: -5, max: 5, interval: 5 })
+    expect(currentAxisRange([])).toEqual({ min: -5, max: 5, interval: 5 })
+  })
+
+  it('持续大电流时动态扩展：持续 12A → P90=12 → niceCeil=15 → ±15A', () => {
+    const sustained = Array.from({ length: 20 }, () => 12)
+    expect(currentAxisRange(pairs(sustained))).toEqual({ min: -15, max: 15, interval: 15 })
+  })
+
+  it('样本少于 10 个时退回最大值：18.4A → ±20A', () => {
     expect(currentAxisRange(pairs([-18.4, 12, -4]))).toEqual({ min: -20, max: 20, interval: 20 })
-  })
-
-  it('3.94A → ±4A', () => {
-    expect(currentAxisRange(pairs([-3.94, 4]))).toEqual({ min: -4, max: 4, interval: 4 })
-  })
-
-  it('小电流保底 ±1A，空数据也给 ±1A（零线仍在轴心）', () => {
-    expect(currentAxisRange(pairs([0.8, -0.3]))).toEqual({ min: -1, max: 1, interval: 1 })
-    expect(currentAxisRange([])).toEqual({ min: -1, max: 1, interval: 1 })
   })
 
   it('niceCeil 取整规则', () => {
     expect(niceCeil(18.4)).toBe(20)
     expect(niceCeil(3.94)).toBe(4)
+    expect(niceCeil(12)).toBe(15)
     expect(niceCeil(0)).toBe(0)
   })
 })

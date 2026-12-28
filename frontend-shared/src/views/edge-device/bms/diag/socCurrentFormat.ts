@@ -90,16 +90,24 @@ export function socAxisRange(points: Pair[]): { min: number; max: number; interv
 
 /**
  * 电流右轴量程（A）：以 0 为轴心的对称量程 −M / 0 / +M，
- * M 取全局最大绝对值 niceCeil（保底 1A），保证尖刺也能完整画出而不被截断。
+ * M = max(5, niceCeil(P90(|I|)))：
+ *   · P90 代表普通电流水平，少量瞬时尖刺（如一次 −60A）不会把常态 −4A 压平；
+ *   · 保底 ±5A，常见小电流（±4A 级）也有清晰可读的刻度；
+ *   · 样本少于 10 个时退回最大值，避免早期少量点位被低估。
+ * 超出 ±M 的点位在图上贴边截断，tooltip 仍显示原始值。
  */
 export function currentAxisRange(points: Pair[]): { min: number; max: number; interval: number } {
-  let maxAbs = 0
+  const absList: number[] = []
   for (const [, value] of points) {
     const abs = Math.abs(value)
-    if (Number.isFinite(abs) && abs > maxAbs) maxAbs = abs
+    if (Number.isFinite(abs)) absList.push(abs)
   }
-  if (maxAbs < 1e-9) return { min: -1, max: 1, interval: 1 }
-  const m = Math.max(1, niceCeil(maxAbs))
+  if (!absList.length) return { min: -5, max: 5, interval: 5 }
+  absList.sort((a, b) => a - b)
+  const basis = absList.length < 10
+    ? absList[absList.length - 1]
+    : absList[Math.floor((absList.length - 1) * 0.9)]
+  const m = Math.max(5, niceCeil(basis))
   return { min: -m, max: m, interval: m }
 }
 
