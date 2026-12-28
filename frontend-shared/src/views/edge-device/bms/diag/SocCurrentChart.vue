@@ -1,30 +1,20 @@
 <!--
-  SOC 与电流双区图（diag #9）—— 一张 ECharts 实例、两个 grid、共享一根时间轴。
+  SOC 与电流双轴图（diag #9）—— 一张 ECharts 实例、单绘图区、左右两根 Y 轴。
 
-  ── 为什么和温度卡不同，要自己写一张图 ──────────────────────────────────────
-  SOC（%）与电流（A）量纲差两个数量级，LineChart 会把它们分到左右两根 Y 轴上：
-  两根轴各自自适应，于是「SOC 掉了 10%」和「电流 −5A」在同一高度上看起来一样陡，
-  这正是要避免的假信息。这里改成**上下两个独立绘图区**：
-    · 上区：SOC 面积图，单 Y 轴 %，量程按数据自适应；
-    · 下区：电流折线，单 Y 轴 A，零线用 markLine 实线；
-    · 两区共享同一根时间轴（X 刻度只画在下区），上下对齐才有可比性。
+  ── 为什么是左右双轴而不是上下双区 ───────────────────────────────────────────
+  · 左轴（position:left）：专属 SOC（%），蓝色刻度与蓝色曲线一一对应；
+  · 右轴（position:right）：专属电流（A），正绿负红刻度 + 0A 实线锚定充放方向；
+  · 两侧刻度物理隔离，共用底部一根时间轴，同一时刻的 SOC 与电流上下对照。
+  早先的上下双区在 120px 画布里把电流区压到 22.6px，且一次尖刺就把量程拉到 ±80A，
+  常态充放电贴成一条线；改回单区双轴后绘图区完整保留，右轴也终于有了位置。
 
-  ── 几何（196px 画布，契约 §C / 实测目标）──────────────────────────────────
-    上区 SOC：top 12、height 96
-    间隔：16
-    下区 电流：top 124、height 44
-    底部 28px 留给 X 轴刻度（只在下区画）
-  写死像素 + containLabel:false（与 LineChart 常规档同思路）：grid rect 因此可被
-  探针量到确定的 96 / 44，而不是随标签宽度浮动。
-
-  ── 为什么电流要拆成正/负两条 series ───────────────────────────────────────
-  一次充电/放电的方向是这张图要回答的核心问题，单一颜色表达不了。
-  拆成两条 + 互相 null 占位（并在过零点补一个插值点，让两块面积在零线处闭合），
-  正段走 --color-success、负段走 --color-danger，面积以 0 为原点。
+  ── 几何（168px 画布）────────────────────────────────────────────────────────
+  grid：left 34 / right 34 / top 10 / bottom 20 → 绘图区高 138px；
+  左右各 3 个刻度（中心距 69px），窄屏 393px 视口下左右刻度相隔 325px 不会互压。
 
   ── 工程约束（踩过的坑）────────────────────────────────────────────────────
     · 只注册用到的模块（tree-shaking）：core + Canvas + Line + Grid/Tooltip +
-      MarkLine（零线）+ AxisPointer（axisPointer.link 双区联动，缺了会静默失效）；
+      MarkLine（零线）+ AxisPointer；
     · 颜色全部走 CSS 变量，并监听 documentElement 的 class/data-theme 重建 option；
     · **不要把 computed ref / 响应式数组直接塞进 option** —— ECharts 6 会深度 clone
       这份 option，遇到 Vue 的 reactive proxy 会递归到爆栈。这里一律先 .map() 成
@@ -46,8 +36,17 @@ import {
   AxisPointerComponent,
 } from 'echarts/components'
 import type { EChartsCoreOption } from 'echarts/core'
+import {
+  currentAxisRange,
+  directionOf,
+  formatAmpereAxis,
+  formatSignedAmpere,
+  socAxisRange,
+  trimNumber,
+  type Pair,
+} from './socCurrentFormat'
 
-// 缺一个都会「静默失效」：markLine 不画零线、axisPointer.link 不联动双区。
+// 缺一个都会「静默失效」：markLine 不画零线、axisPointer 不显示十字线。
 echarts.use([
   CanvasRenderer,
   LineChartSeries,
@@ -67,7 +66,7 @@ const props = withDefaults(defineProps<{
   soc: ChartPoint[]
   /** 电流点位（A），空数组表示这半区没有数据 */
   current: ChartPoint[]
-  /** 画布高度；几何按 196px 标定，超过 196 的余量全部留给 X 轴刻度 */
+  /** 画布高度；几何按 168px 标定（grid 固定，不再随高度压缩） */
   height?: string
   /**
    * X 轴最大刻度间隔（毫秒）。页面级时间窗可切 1h / 24h / 7d，
@@ -76,11 +75,8 @@ const props = withDefaults(defineProps<{
    */
   xMaxIntervalMs?: number
 }>(), {
-  height: '196px',
+  height: '168px',
 })
-
-/** 时间序列点：[时间戳(ms), 值] */
-type Pair = [number, number]
 
 /* ── 主题：全部取自 CSS 变量（与 LineChart.vue 的 cssToken 同写法）────────── */
 const cssToken = (name: string, fallback: string) =>
@@ -95,6 +91,7 @@ const readTheme = () => ({
   primary: cssToken('--color-primary', '#409eff'),
   success: cssToken('--color-success', '#67c23a'),
   danger: cssToken('--color-danger', '#f56c6c'),
+  zero: cssToken('--text-color-secondary', '#909399'),
 })
 
 /**
@@ -129,41 +126,10 @@ function withAlpha(color: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
-/* ── 几何：196px 画布 → 96 / 间隔 16 / 44 ─────────────────────────────────── */
+/* ── 几何：单绘图区左右双轴，固定像素（168px 画布 → 绘图区高 138px）────────── */
 /** X 轴最大刻度间隔（轴级 maxInterval，毫秒）：24h 窗按 6 小时一档 */
 const X_MAX_INTERVAL_MS = 6 * 3600 * 1000
-
-const BASE_HEIGHT = 196
-const SOC_HEIGHT = 96
-const CURRENT_HEIGHT = 44
-const GRID_GAP = 16
-const TOP_PAD = 12
-
-const parseHeightPx = (height: string): number => {
-  const px = Number.parseFloat(height)
-  return Number.isFinite(px) && px > 0 ? px : BASE_HEIGHT
-}
-
-/**
- * 两区几何。基线（196px）下就是 12 / 96 / 16 / 44，供探针实测核对。
- * 高度低于基线时按比例压缩两个区（保持 96:44 的视觉权重），
- * 高于基线时多出来的高度全部留在底部给 X 轴刻度 —— 不改变两区高度。
- */
-function gridGeometry(heightPx: number) {
-  const deficit = Math.max(0, BASE_HEIGHT - heightPx)
-  const fixed = SOC_HEIGHT + CURRENT_HEIGHT + GRID_GAP
-  const scale = deficit > 0 ? Math.max(0.5, (fixed - deficit) / fixed) : 1
-  const round2 = (n: number) => Math.round(n * 100) / 100
-  const socHeight = round2(SOC_HEIGHT * scale)
-  const currentHeight = round2(CURRENT_HEIGHT * scale)
-  const gap = round2(GRID_GAP * scale)
-  return {
-    socTop: TOP_PAD,
-    socHeight,
-    currentTop: round2(TOP_PAD + socHeight + gap),
-    currentHeight,
-  }
-}
+const GRID = { left: 34, right: 34, top: 10, bottom: 20 } as const
 
 /* ── 数据整形（全部产出普通数组，绝不把响应式对象塞进 option）────────────── */
 function toPairs(list: ChartPoint[] | undefined): Pair[] {
@@ -204,64 +170,7 @@ function splitBySign(points: Pair[]): {
   return { positive, negative }
 }
 
-/** 刻度数字：整数不带小数，非整数保留 1 位（契约 §A6 同口径） */
-const trimNumber = (value: number): string =>
-  Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10)
-
-/**
- * 上区 SOC 量程（契约 §C 原式）：min = max(0, floor((dataMin - 5) / 10) * 10)，max = 100。
- * 再钉 3 个刻度：interval = (100 - min) / 2 ⇒ 刻度恒为「min / 中间 / 100」。
- * min 上限取 90：数据全部贴近 100 时（如 99），否则 (min,100] 会退化成 2 个刻度甚至重叠。
- */
-function socAxisRange(points: Pair[]): { min: number; max: number; interval: number } {
-  let dataMin = Number.POSITIVE_INFINITY
-  for (const [, value] of points) {
-    if (value < dataMin) dataMin = value
-  }
-  if (!Number.isFinite(dataMin)) return { min: 0, max: 100, interval: 50 }
-  const rawMin = Math.max(0, Math.floor((dataMin - 5) / 10) * 10)
-  const min = Math.min(rawMin, 90)
-  return { min, max: 100, interval: (100 - min) / 2 }
-}
-
-const NICE_MULTIPLIERS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
-/** 把绝对值向上取到「好看」的刻度基数（1/1.5/2/2.5/3/4/5/6/8/10 × 10^n） */
-function niceCeil(value: number): number {
-  const abs = Math.abs(value)
-  if (!Number.isFinite(abs) || abs < 1e-9) return 0
-  const magnitude = Math.pow(10, Math.floor(Math.log10(abs)))
-  const normalized = abs / magnitude
-  const multiplier =
-    NICE_MULTIPLIERS.find((m) => normalized <= m + 1e-9) ?? 10
-  return Number((multiplier * magnitude).toPrecision(12))
-}
-
-/**
- * 下区电流量程。零线必须落在量程内（markLine 才看得见），且固定 3 个刻度：
- *   · 既有充电又有放电：以 0 为轴心对称（−m / 0 / +m）—— 正负两块面积同尺度，才比得出「进多还是出多」；
- *   · 只有单侧：0 … m（充电）或 −m … 0（放电），中间刻度 m/2。
- */
-function currentAxisRange(points: Pair[]): { min: number; max: number; interval: number } {
-  if (!points.length) return { min: -10, max: 10, interval: 10 }
-  let low = 0
-  let high = 0
-  for (const [, value] of points) {
-    if (value < low) low = value
-    if (value > high) high = value
-  }
-  if (low < 0 && high > 0) {
-    const m = niceCeil(Math.max(-low, high)) || 1
-    return { min: -m, max: m, interval: m }
-  }
-  if (high > 0) {
-    const m = niceCeil(high) || 1
-    return { min: 0, max: m, interval: m / 2 }
-  }
-  const m = niceCeil(-low) || 1
-  return { min: -m, max: 0, interval: m / 2 }
-}
-
-/** 所有点位的时间跨度（两区取并集：共享 X 轴必须同一时间窗，否则上下对不齐） */
+/** 所有点位的时间跨度（两区取并集：共享 X 轴必须同一时间窗，否则对不齐） */
 function timeExtent(...groups: Pair[][]): [number, number] | null {
   let min = Number.POSITIVE_INFINITY
   let max = Number.NEGATIVE_INFINITY
@@ -283,9 +192,6 @@ const formatDateTime = (ts: number): string => {
   const d = new Date(ts)
   return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
-/** 电流读数口径：带符号的两位小数（−5.39A / +2.60A），指向「电在进还是在出」 */
-const formatCurrent = (value: number): string =>
-  `${value < 0 ? '\u2212' : '+'}${Math.abs(value).toFixed(2)}A`
 
 /** 二分找最近时间点：tooltip 在任一区悬停时，另一区的读数也要能一起显示 */
 function nearestValue(points: Pair[], ts: number): number | null {
@@ -320,7 +226,6 @@ const buildOption = (): EChartsCoreOption => {
   const theme = readTheme()
   const width = chartRef.value?.clientWidth ?? 0
   const narrow = isNarrow(width)
-  const geom = gridGeometry(parseHeightPx(props.height))
 
   const socPairs = toPairs(props.soc)
   const currentPairs = toPairs(props.current)
@@ -333,19 +238,6 @@ const buildOption = (): EChartsCoreOption => {
     daySpan > 2 * 86400000 ? formatDateTime(ts) : formatTimeOfDay(ts)
 
   const axisPointerLabel = { fontSize: 10, color: theme.overlay, backgroundColor: theme.regular }
-  const timeAxisBase = {
-    type: 'time' as const,
-    // 轴级字段（毫秒，不是 axisLabel 里的标签级配置）：24h 窗最密 6 小时一个刻度。
-    // 不设它时 ECharts 按 splitNumber 自行挑间隔，1h 窗会挑出 5 分钟级、7d 窗会稀到 2 天，
-    // 窄屏上要么挤要么空。标签重叠由 axisLabel.hideOverlap 兜底。
-    maxInterval: props.xMaxIntervalMs ?? X_MAX_INTERVAL_MS,
-    axisTick: { show: false },
-    splitLine: { show: false },
-    axisLine: { lineStyle: { color: theme.border } },
-    // 两个 grid 各自一根时间轴：显式钉同一对 min/max，
-    // 否则两半区按各自数据范围缩放，同一条竖线在上下两区指向不同时刻（假对齐）。
-    ...(extent ? { min: extent[0], max: extent[1] } : {}),
-  }
 
   const series: Record<string, unknown>[] = []
   if (socPairs.length > 0) {
@@ -355,18 +247,18 @@ const buildOption = (): EChartsCoreOption => {
       xAxisIndex: 0,
       yAxisIndex: 0,
       data: socPairs,
-      smooth: 0.25,
+      smooth: 0.15,
       showSymbol: false,
       sampling: 'lttb' as const,
       connectNulls: false,
-      lineStyle: { width: 1.6, color: theme.primary },
+      lineStyle: { width: 1.8, color: theme.primary },
       itemStyle: { color: theme.primary },
       z: 3,
       areaStyle: {
-        // 主色渐变（契约 §C）：上浓下淡，不抢零线/刻度的注意力
+        // 主色渐变（上浓下淡，不抢零线与电流面积）
         color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-          { offset: 0, color: withAlpha(theme.primary, 0.32) },
-          { offset: 1, color: withAlpha(theme.primary, 0.03) },
+          { offset: 0, color: withAlpha(theme.primary, 0.18) },
+          { offset: 1, color: withAlpha(theme.primary, 0.02) },
         ]),
       },
     })
@@ -383,35 +275,37 @@ const buildOption = (): EChartsCoreOption => {
       silent: true,
       symbol: 'none' as const,
       animation: false,
-      lineStyle: { color: theme.border, width: 1, type: 'solid' as const },
+      lineStyle: { color: theme.zero, width: 1.2, type: 'solid' as const },
       label: { show: false },
       data: [{ yAxis: 0 }],
     }
     const positiveSeries: Record<string, unknown> = {
       name: '电流',
       type: 'line' as const,
-      xAxisIndex: 1,
+      xAxisIndex: 0,
       yAxisIndex: 1,
       data: split.positive,
       smooth: false,
       showSymbol: false,
       connectNulls: false,
-      lineStyle: { width: 1.2, color: theme.success },
+      lineStyle: { width: 1.8, color: theme.success },
       itemStyle: { color: theme.success },
-      areaStyle: { origin: 0, color: withAlpha(theme.success, 0.24) },
+      areaStyle: { origin: 0, color: withAlpha(theme.success, 0.22) },
+      z: 2,
     }
     const negativeSeries: Record<string, unknown> = {
       name: '电流',
       type: 'line' as const,
-      xAxisIndex: 1,
+      xAxisIndex: 0,
       yAxisIndex: 1,
       data: split.negative,
       smooth: false,
       showSymbol: false,
       connectNulls: false,
-      lineStyle: { width: 1.2, color: theme.danger },
+      lineStyle: { width: 1.8, color: theme.danger },
       itemStyle: { color: theme.danger },
-      areaStyle: { origin: 0, color: withAlpha(theme.danger, 0.28) },
+      areaStyle: { origin: 0, color: withAlpha(theme.danger, 0.26) },
+      z: 2,
     }
     // 零线挂在**有数据**的那条 series 上：全放电时正段是整列 null，
     // 挂在它上面 markLine 不会渲染（静默丢零线）。
@@ -424,8 +318,6 @@ const buildOption = (): EChartsCoreOption => {
     // 移动端关闭动画：切时间窗时重绘 500 个点，动画只会让人等（契约 §C）
     ...(narrow ? { animation: false } : {}),
     textStyle: { color: theme.text },
-    // 双区联动：鼠标在任一区，竖线同时出现在两区
-    axisPointer: { link: [{ xAxisIndex: 'all' }] },
     tooltip: {
       trigger: 'axis',
       confine: true,
@@ -434,9 +326,13 @@ const buildOption = (): EChartsCoreOption => {
       textStyle: { color: theme.text, fontSize: 12 },
       axisPointer: { type: 'line', lineStyle: { color: theme.border } },
       formatter: (params: any) => {
-        const first = Array.isArray(params) ? params[0] : params
-        const rawValue = first?.value
-        const ts = Array.isArray(rawValue) ? Number(rawValue[0]) : Number(first?.axisValue)
+        const list = Array.isArray(params) ? params : [params]
+        let ts = NaN
+        for (const item of list) {
+          const raw = item?.value
+          const candidate = Array.isArray(raw) ? Number(raw[0]) : Number(item?.axisValue)
+          if (Number.isFinite(candidate)) { ts = candidate; break }
+        }
         if (!Number.isFinite(ts)) return ''
         const socValue = nearestValue(socPairs, ts)
         const currentValue = nearestValue(currentPairs, ts)
@@ -445,47 +341,37 @@ const buildOption = (): EChartsCoreOption => {
           rows.push(`${dot(theme.primary)}剩余电量 <b>${socValue.toFixed(1)}%</b>`)
         }
         if (currentValue !== null) {
-          rows.push(`${dot(currentValue >= 0 ? theme.success : theme.danger)}电流 <b>${formatCurrent(currentValue)}</b>`)
+          const color = currentValue >= 0 ? theme.success : theme.danger
+          rows.push(`${dot(color)}电流 <b>${directionOf(currentValue)} ${formatSignedAmpere(currentValue)}</b>`)
         }
         if (!rows.length) return ''
         return `<div style="margin-bottom:2px;font-weight:500">${formatDateTime(ts)}</div>${rows.join('<br/>')}`
       },
     },
-    grid: [
-      {
-        left: 36,
-        right: 10,
-        top: geom.socTop,
-        height: geom.socHeight,
-        containLabel: false,
-      },
-      {
-        left: 36,
-        right: 10,
-        top: geom.currentTop,
-        height: geom.currentHeight,
-        containLabel: false,
-      },
-    ],
+    grid: [{
+      left: GRID.left,
+      right: GRID.right,
+      top: GRID.top,
+      bottom: GRID.bottom,
+      containLabel: false,
+    }],
     xAxis: [
       {
-        ...timeAxisBase,
+        type: 'time' as const,
         gridIndex: 0,
-        // 上区不画刻度：X 轴只在下区出现一次（共享轴），避免两组时间标签上下打架。
-        // hideOverlap 仍要写：门禁读的是 xAxis[0]，开关缺失会被判成「没开」。
-        axisLabel: { show: false, hideOverlap: true },
-        axisLine: { show: false },
-        axisPointer: { label: { show: false } },
-      },
-      {
-        ...timeAxisBase,
-        gridIndex: 1,
-        splitNumber: 4,
+        // 轴级字段（毫秒，不是 axisLabel 里的标签级配置）：24h 窗最密 6 小时一个刻度。
+        // 不设它时 ECharts 按 splitNumber 自行挑间隔，1h 窗会挑出 5 分钟级、7d 窗会稀到 2 天，
+        // 窄屏上要么挤要么空。标签重叠由 axisLabel.hideOverlap 兜底。
+        maxInterval: props.xMaxIntervalMs ?? X_MAX_INTERVAL_MS,
+        axisTick: { show: false },
+        splitLine: { show: false },
+        axisLine: { lineStyle: { color: theme.border } },
+        ...(extent ? { min: extent[0], max: extent[1] } : {}),
         axisLabel: {
           show: true,
           color: theme.regular,
           fontSize: 10,
-          margin: 6,
+          margin: 8,
           hideOverlap: true,
           formatter: (value: number) => tickFormatter(value),
         },
@@ -494,8 +380,9 @@ const buildOption = (): EChartsCoreOption => {
     ],
     yAxis: [
       {
+        // 左轴：专属 SOC（%），蓝色刻度与蓝色曲线一一对应
         type: 'value' as const,
-        gridIndex: 0,
+        position: 'left' as const,
         min: socRange.min,
         max: socRange.max,
         interval: socRange.interval,
@@ -503,27 +390,33 @@ const buildOption = (): EChartsCoreOption => {
         axisTick: { show: false },
         splitLine: { lineStyle: { color: theme.split, type: [3, 3] } },
         axisLabel: {
-          color: theme.regular,
+          color: theme.primary,
           fontSize: 10,
           margin: 6,
           formatter: (value: number) => `${trimNumber(value)}%`,
         },
       },
       {
+        // 右轴：专属电流（A），正绿负红，以 0 为轴心对称
         type: 'value' as const,
-        gridIndex: 1,
+        position: 'right' as const,
         min: currentRange.min,
         max: currentRange.max,
         interval: currentRange.interval,
         axisLine: { show: false },
         axisTick: { show: false },
-        // 下区不画横向网格：零线已经由 markLine 实线承担，再叠虚线会分不清哪条是 0
+        // 右轴不画横向网格：零线已经由 markLine 实线承担，再叠虚线会分不清哪条是 0
         splitLine: { show: false },
         axisLabel: {
-          color: theme.regular,
           fontSize: 10,
           margin: 6,
-          formatter: (value: number) => `${trimNumber(value)}A`,
+          color: (value?: string | number) => {
+            const v = Number(value)
+            if (v > 0) return theme.success
+            if (v < 0) return theme.danger
+            return theme.text
+          },
+          formatter: (value: number) => formatAmpereAxis(value),
         },
       },
     ],
@@ -535,7 +428,7 @@ const applyOption = () => {
   if (!chartInstance) return
   const width = chartRef.value?.clientWidth ?? 0
   lastNarrow = isNarrow(width)
-  // notMerge：两区/两条电流 series 的条数会随数据变化（全充电时正段有值、负段全 null），
+  // notMerge：series 条数会随数据变化（全充电时正段有值、负段全 null），
   // merge 模式会把上一轮的 series 留在图上。
   chartInstance.setOption(buildOption(), { notMerge: true })
 }
@@ -558,7 +451,7 @@ const initChart = () => {
 }
 
 watch(
-  () => [props.soc, props.current, props.height],
+  () => [props.soc, props.current, props.height, props.xMaxIntervalMs],
   applyOption,
   { deep: true },
 )
@@ -590,34 +483,15 @@ const gridRect = (index: number): RectLike | null => {
   return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null
 }
 
-/**
- * 两区合并的外接矩形（门禁/探针口径，与 LineChart.getPlotRect 对齐）：
- *   x = min(两区 x)，y = 上区 y，width = 最右 - x，height = 下区底边 - 上区顶边。
- * 基线几何下应为 { x: 36, y: 12, width: 249, height: 156 }（96 + 16 + 44）。
- */
-const mergedRect = (): RectLike | null => {
-  const upper = gridRect(0)
-  const lower = gridRect(1)
-  if (!upper) return lower
-  if (!lower) return upper
-  const x = Math.min(upper.x, lower.x)
-  return {
-    x,
-    y: upper.y,
-    width: Math.max(upper.x + upper.width, lower.x + lower.width) - x,
-    height: lower.y + lower.height - upper.y,
-  }
-}
-
 defineExpose({
   getChartInstance: () => chartInstance,
-  /** 两个绘图区的实测 rect（顺序：上 SOC、下 电流） */
-  getGridRects: (): { soc: RectLike | null; current: RectLike | null } => ({
-    soc: gridRect(0),
-    current: gridRect(1),
-  }),
-  /** 两区合并 rect（门禁读这个；兼容只认单绘图区的探针） */
-  getPlotRect: (): RectLike | null => mergedRect(),
+  /** 左右双轴共用同一绘图区；保留 { soc, current } 形状兼容既有探针 */
+  getGridRects: (): { soc: RectLike | null; current: RectLike | null } => {
+    const rect = gridRect(0)
+    return { soc: rect, current: rect }
+  },
+  /** 单绘图区 rect（门禁读这个） */
+  getPlotRect: (): RectLike | null => gridRect(0),
   /** 排版档：本组件只为「紧凑 + 出血」这一档设计，故恒返回该档（与 LineChart 的 getTopLayout 配套） */
   getLayoutMode: (): { compact: boolean; bleed: boolean } => ({ compact: true, bleed: true }),
 })

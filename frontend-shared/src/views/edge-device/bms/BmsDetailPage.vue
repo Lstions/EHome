@@ -228,7 +228,7 @@
           <div class="card diag-card">
             <div class="card-head">
               <span class="card-title">SOC 与电流</span>
-              <span class="card-hint">双线 · 量级分轴</span>
+              <span class="card-hint">左轴 SOC · 右轴电流</span>
             </div>
             <!-- 同上：时间窗走页级，卡内 watch props 自行重取 -->
             <SocCurrentCard

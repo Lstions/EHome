@@ -3,14 +3,14 @@
 
   ── 只渲染内容 ──────────────────────────────────────────────────────────────
   外壳 / 折叠头由父页渲染。内容区高度目标：
-    画布 196 + 读数条 26 + 结论句 16 + 两处 6px 间距 ≈ 250px
+    画布 168 + 读数条 26 + 结论句 16 + 两处 6px 间距 ≈ 222px
 
   ── 为什么把 SOC 和电流放在一张图里 ────────────────────────────────────────
   两个量回答的是**同一个问题**：「电是进还是出、掉得快不快」。
   SOC 在掉的同时电流为正（充电）就说明 SOC 曲线有问题；
   只看 SOC 看不出是"没充电"还是"充电但充不进去"。
-  所以这里不再把两者塞进同一根 Y 轴（% 与 A 量纲差两个数量级，共轴后陡缓不可比），
-  而是交给 SocCurrentChart 画成上下两个绘图区、共享同一根时间轴。
+  所以交给 SocCurrentChart 画成「左轴 SOC（%）、右轴电流（A）」的双轴图：
+  两侧刻度分居左右、共用同一根时间轴，同一时刻可上下对照。
 
   ── 时间窗改由父页下发（契约 §C / §D）───────────────────────────────────────
   ⚠ 本卡**不再**自带 TimeRangeSelector / useTimeRange：页级时间窗由父页
@@ -60,6 +60,7 @@
         <i class="ro-dot" :style="{ '--dot': 'var(--color-primary)' }" aria-hidden="true"></i>
         <span class="ro-label">剩余电量</span>
         <b class="ro-value">{{ latestSoc.toFixed(1) }}%</b>
+        <span class="ro-axis">左轴</span>
       </span>
       <span v-if="latestCurrent !== null" class="ro-item">
         <i
@@ -68,7 +69,8 @@
           aria-hidden="true"
         ></i>
         <span class="ro-label">电流</span>
-        <b class="ro-value">{{ currentText }}</b>
+        <b class="ro-value">{{ currentDisplay }}</b>
+        <span class="ro-axis">右轴</span>
       </span>
       <span v-if="latestSoc === null && latestCurrent === null" class="ro-empty">暂无读数</span>
     </div>
@@ -83,6 +85,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { CircleCloseFilled, WarningFilled } from '@element-plus/icons-vue'
 import { resolveTimeRange } from '@/composables/useTimeRange'
 import SocCurrentChart from './SocCurrentChart.vue'
+import { computeFlowStats, directionOf, formatSignedAmpere } from './socCurrentFormat'
 import { useDiagHistory } from './useDiagHistory'
 
 const props = defineProps<{
@@ -103,8 +106,8 @@ const rangeMode = computed(() => props.timeRange || '24h')
 /** 折叠态摘要上抛给父页的折叠头（§3.2）—— 契约不变 */
 const emit = defineEmits<{ (e: 'summary', text: string): void }>()
 
-/** 画布高度：设计稿 bms.html 三列趋势卡的图表容器约 120px（SocCurrentChart 按高度等比压缩双区） */
-const PLOT_H = 120
+/** 画布高度：单绘图区左右双轴按 168px 标定（绘图区高 138px，电流区不再被压扁） */
+const PLOT_H = 168
 
 /** X 轴刻度间隔随窗口自适应（1h→15min，24h→6h，7d→1 天）：7d 固定 6h 会给出 ~29 个刻度 */
 const xMaxIntervalMs = computed(() => {
@@ -124,9 +127,6 @@ interface ChartHandle {
   getLayoutMode: () => { compact: boolean; bleed: boolean }
 }
 const chartComp = ref<ChartHandle | null>(null)
-/** 判「在充电/在放电」的最小电流：噪声（±0.1A 级）不算方向 */
-const CHARGE_EPS = 0.15
-
 const { loading, loaded, fetchRange } = useDiagHistory({
   nameMap: { rsoc: '剩余电量', current: '电流' },
   unitMap: { rsoc: '%', current: 'A' },
@@ -167,37 +167,21 @@ const lastValue = (points: ChartPoint[]): number | null => {
 const latestSoc = computed(() => lastValue(socPoints.value))
 const latestCurrent = computed(() => lastValue(currentPoints.value))
 
-/** 电流读数口径：带符号两位小数（−5.39A / +2.60A）—— 符号本身就是「电在进还是在出」 */
-const currentText = computed(() => {
+/** 电流读数：方向词 + 带符号两位小数（如「放电 −3.94A」），不用心算正负号 */
+const currentDisplay = computed(() => {
   const value = latestCurrent.value
   if (value === null) return ''
-  return `${value < 0 ? '\u2212' : '+'}${Math.abs(value).toFixed(2)}A`
-})
-
-/** 充/放统计：正负采样占比 + SOC 净变化（都从已取到的点位推导，不另发请求） */
-const flowStats = computed<{ positiveRatio: number; negativeRatio: number; socDelta: number } | null>(() => {
-  const currentList = currentPoints.value
-  const socList = socPoints.value
-  // 少于这些点说明这段时间基本没上报，任何「充电/放电」结论都是编的
-  if (currentList.length < 4 || socList.length < 2) return null
-  let positive = 0
-  let negative = 0
-  for (const point of currentList) {
-    if (point.value > CHARGE_EPS) positive += 1
-    else if (point.value < -CHARGE_EPS) negative += 1
-  }
-  const samples = positive + negative
-  if (samples === 0) return null
-  const socDelta = socList[socList.length - 1].value - socList[0].value
-  return {
-    positiveRatio: positive / samples,
-    negativeRatio: negative / samples,
-    socDelta,
-  }
+  return `${directionOf(value)} ${formatSignedAmpere(value)}`
 })
 
 /**
- * 结论句（契约 §C：如「充电段电流为正时 SOC 回升 12%」，数据不足给中性文案）。
+ * 充放电统计：电流对时间积分（Ah）判主导方向，SOC 净变化取首尾各 10 分钟窗口均值差
+ * （都从已取到的点位推导，不另发请求）。口径实现在 socCurrentFormat.ts，可直接单测。
+ */
+const flowStats = computed(() => computeFlowStats(currentPoints.value, socPoints.value))
+
+/**
+ * 结论句（契约 §C：如「充电为主（净充 12.0 Ah），SOC 回升 5.2%」，数据不足给中性文案）。
  *
  * 只做**可被数据推翻**的陈述：
  *   · 以充电为主 且 SOC 升 → 正常充电；
@@ -211,21 +195,25 @@ const conclusion = computed(() => {
   if (!hasData.value) return '暂无数据：无法判断充放电与 SOC 的关系'
   const stats = flowStats.value
   if (!stats) return '数据点不足，暂不判定：电流为正=充电、为负=放电'
+  const total = stats.chargeAh + stats.dischargeAh
+  if (total < 0.01) return '电流接近零（±0.15A 内），暂不判定充放电方向'
+  const chargeRatio = stats.chargeAh / total
   const magnitude = Math.abs(stats.socDelta).toFixed(1)
   const changed = Math.abs(stats.socDelta) >= 0.5
-  if (stats.positiveRatio >= 0.6) {
-    if (changed && stats.socDelta > 0) return `充电段电流为正时 SOC 回升 ${magnitude}%`
+  const netMagnitude = Math.abs(stats.netAh).toFixed(1)
+  if (chargeRatio >= 0.6) {
+    if (changed && stats.socDelta > 0) return `充电为主（净充 ${netMagnitude} Ah），SOC 回升 ${magnitude}%`
     if (changed) return `充电段电流为正，SOC 却下降 ${magnitude}%（采样可能滞后）`
-    return '充电段电流为正，SOC 基本持平'
+    return '充电为主，SOC 基本持平'
   }
-  if (stats.negativeRatio >= 0.6) {
-    if (changed && stats.socDelta < 0) return `放电段电流为负时 SOC 下降 ${magnitude}%`
+  if (chargeRatio <= 0.4) {
+    if (changed && stats.socDelta < 0) return `放电为主（净放 ${netMagnitude} Ah），SOC 下降 ${magnitude}%`
     if (changed) return `放电段电流为负，SOC 却回升 ${magnitude}%（可能有外部补电）`
-    return '放电段电流为负，SOC 基本持平'
+    return '放电为主，SOC 基本持平'
   }
-  const percent = Math.round(stats.positiveRatio * 100)
+  const percent = Math.round(chargeRatio * 100)
   const net = !changed ? '基本持平' : stats.socDelta > 0 ? `净升 ${magnitude}%` : `净降 ${magnitude}%`
-  return `充放电交替（正电流占 ${percent}%），SOC ${net}`
+  return `充放电交替（充电占 ${percent}%），SOC ${net}`
 })
 
 /** 折叠头摘要：「SOC 7.0%」—— 电量是这一块最该一眼看到的值（口径与改前一致） */
@@ -351,6 +339,7 @@ defineExpose({
   flex: 0 0 auto;
 }
 .ro-label { color: var(--el-text-color-secondary); }
+.ro-axis { color: var(--el-text-color-secondary); font-size: 10px; }
 .ro-value {
   font-weight: 600;
   color: var(--el-text-color-primary);
