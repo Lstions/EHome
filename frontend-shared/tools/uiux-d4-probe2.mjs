@@ -278,7 +278,7 @@ try {
   await page.keyboard.press('Escape'); await page.waitForTimeout(500);
 
   // 搜索 Enter
-  await page.click('.global-search input');
+  await page.click('.global-search');
   await page.keyboard.type('固件');
   await page.keyboard.press('Enter'); await page.waitForTimeout(1600);
   rec('kbd_search_enter', { url: page.url() });
@@ -289,7 +289,7 @@ try {
   await page.keyboard.press('Control+k'); await page.waitForTimeout(600);
   rec('kbd_ctrl_k', await page.evaluate(() => ({
     activeCls: document.activeElement ? document.activeElement.className : null,
-    isSearch: document.activeElement === document.querySelector('.global-search input'),
+    isSearch: document.activeElement === document.querySelector('.command-palette-dialog input'),
     activeTag: document.activeElement ? document.activeElement.tagName : null
   })));
 

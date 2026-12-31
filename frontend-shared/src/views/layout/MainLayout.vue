@@ -177,7 +177,7 @@
 
         <!-- 中间：全局搜索 -->
         <div class="header-center">
-          <GlobalSearch />
+          <GlobalSearch @open="paletteVisible = true" />
         </div>
 
         <!-- 右侧：通知 + 主题 + 用户 -->
@@ -199,6 +199,15 @@
               @click="handleRelogin"
             >重新登录</el-link>
           </div>
+
+          <!-- 窄屏命令面板入口：≤1024px 隐藏中段搜索框时仍可点击触发 -->
+          <el-button
+            class="header-palette-btn"
+            :icon="Search"
+            circle
+            aria-label="快速跳转"
+            @click="paletteVisible = true"
+          />
 
           <!-- 通知铃铛 -->
           <el-popover placement="bottom-end" :width="320" trigger="click" popper-class="notification-popover">
@@ -254,6 +263,9 @@
         </router-view>
       </el-main>
     </el-container>
+
+    <!-- 全局命令面板：Ctrl/⌘+K、顶栏触发按钮与窄屏按钮共用 -->
+    <CommandPaletteDialog v-model="paletteVisible" />
   </el-container>
 </template>
 
@@ -270,11 +282,13 @@ import {
   UserFilled,
   SwitchButton,
   Menu,
+  Search,
 } from '@element-plus/icons-vue'
 // 导航视图（图标绑定 + 分组）是纯映射，已搬到同目录 navMenu.ts；
 // 页面只保留**渲染与键盘协议**（el-menu / roving tabindex / keydown）。
 import { menuGroups, allGroupTitles, menuItems } from './navMenu'
 import GlobalSearch from './components/GlobalSearch.vue'
+import CommandPaletteDialog from './components/CommandPaletteDialog.vue'
 import NotificationPanel from './components/NotificationPanel.vue'
 import { useNotificationCenter } from './composables/useNotificationCenter'
 import { useUserStore } from '@/stores/user'
@@ -298,6 +312,7 @@ const router = useRouter()
 const route = useRoute()
 const userStore = useUserStore()
 const uiStore = useUIStore()
+const paletteVisible = ref(false)
 const breadcrumbStore = useBreadcrumbStore()
 const wsStore = useWebSocketStore()
 const nodeStore = useNodeStore()
@@ -672,7 +687,9 @@ const handleCommand = async (command: string) => {
 const handleKeydown = (e: KeyboardEvent) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
     e.preventDefault()
-    document.querySelector<HTMLInputElement>('.global-search input')?.focus()
+    // 输入法组词期间不切换面板
+    if (e.isComposing) return
+    paletteVisible.value = !paletteVisible.value
   }
 }
 
@@ -1082,6 +1099,11 @@ onUnmounted(() => {
   flex: 0 0 auto;
 }
 
+/* 窄屏命令面板按钮默认隐藏，≤1024px 时展示 */
+.header-palette-btn {
+  display: none;
+}
+
 .ws-status {
   display: flex;
   align-items: center;
@@ -1378,6 +1400,12 @@ onUnmounted(() => {
      实测 900 宽：隐藏前 left 只剩 197px（面包屑折 2 行），隐藏后余量足够单行。 */
   .header-center {
     display: none;
+  }
+}
+
+@media (max-width: 1024px) {
+  .header-palette-btn {
+    display: inline-flex;
   }
 }
 

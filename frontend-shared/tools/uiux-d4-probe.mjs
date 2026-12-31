@@ -276,7 +276,7 @@ const userMenuFacts = await page.evaluate(() => {
 });
 rec('user_menu_a11y', userMenuFacts);
 // 用键盘能否到达并展开？
-await page.evaluate(() => document.querySelector('.global-search input')?.blur());
+await page.evaluate(() => document.querySelector('.global-search')?.blur());
 const reached = [];
 for (let i = 0; i < 14; i++) {
   await page.keyboard.press('Tab');
@@ -288,7 +288,7 @@ rec('shell_tab_order_dark', reached);
 // 3h. Ctrl+K 快速跳转
 await page.keyboard.press('Control+k');
 await page.waitForTimeout(400);
-rec('ctrl_k_focus', await page.evaluate(() => ({ active: window.__m.label(document.activeElement), isSearchInput: document.activeElement === document.querySelector('.global-search input') })));
+rec('ctrl_k_focus', await page.evaluate(() => ({ active: window.__m.label(document.activeElement), isSearchInput: document.activeElement === document.querySelector('.command-palette-dialog input') })));
 await page.keyboard.type('节点');
 await page.keyboard.press('Enter');
 await page.waitForTimeout(1500);
