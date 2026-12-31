@@ -39,8 +39,10 @@ services:
     container_name: ehome-prod-web
     restart: unless-stopped
     ports:
-      - "${EHOME_HTTP_PORT:-18090}:8080"
-      # 设备链路入口（默认 TLS 1.3 PSK，兼容 tls/mtls）。3.0 固件硬编码连这个端口（编译期常量）。
+      # Web 仅绑定宿主回环：公网只暴露 nginx 443，由 nginx 反代到 127.0.0.1:${EHOME_HTTP_PORT:-18090}。
+      - "127.0.0.1:${EHOME_HTTP_PORT:-18090}:8080"
+      # 设备链路入口（默认/推荐 auth_mode=psk，兼容 mtls；禁止 tls）。3.0 固件硬编码连这个端口（编译期常量）。
+      # 该端口仍监听宿主所有网卡，必须用防火墙/云安全组仅放行设备来源 IP/网段，不要对公网开放。
       - "${EHOME_DEVICE_PORT:-8443}:8443"
     environment:
       GIN_MODE: release
@@ -57,6 +59,7 @@ services:
       # 下列证书 env 仅 tls/mtls 使用，PSK 模式会忽略并告警；升级旧 mTLS 部署需显式
       # auth_mode: mtls（或切 psk 并挂载 config.yaml 与 0600 的 /certs/link-psk.keys）。
       # 详见 docs/操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md。
+      # 生产要求：config.yaml 必须显式 auth_mode: psk（推荐）或 mtls，禁止 tls（不认证设备）。
       EHOME_DEVICE_ADDR: ":8443"
       EHOME_DEVICE_CERT_FILE: /certs/server.crt
       EHOME_DEVICE_KEY_FILE: /certs/server.key
@@ -66,7 +69,16 @@ services:
       EHOME_JWT_SECRET: ${EHOME_JWT_SECRET:?err — EHOME_JWT_SECRET is required}
       EHOME_DATA_RETENTION_DAYS: ${EHOME_DATA_RETENTION_DAYS:-90}
       EHOME_STATIC_DIR: /app/static/dist
+      # 非开发模式禁止 "*"（启动失败）；同源部署留空，跨源填精确 https origin（如 https://ehome.example.com）
       EHOME_ALLOWED_ORIGINS: ${EHOME_ALLOWED_ORIGINS:-}
+      # 2026-12-31 公网安全基线：
+      # - EHOME_TRUSTED_PROXIES: 宿主机 nginx 经 compose 端口映射进入容器时，容器看到的是
+      #   docker bridge 网关/子网（非 127.0.0.1）；用 `docker network inspect ehomesystem_ehome-internal`
+      #   取 Gateway/Subnet 后填入（逗号分隔 IP/CIDR；非法值启动失败；空=不信任任何代理）。
+      # - EHOME_METRICS_TOKEN: 设置后 GET /metrics 需要 Authorization: Bearer <token>；
+      #   同目录 deploy/monitoring/prometheus.yml 说明令牌文件挂载方式。
+      EHOME_TRUSTED_PROXIES: ${EHOME_TRUSTED_PROXIES:-}
+      EHOME_METRICS_TOKEN: ${EHOME_METRICS_TOKEN:-}
       # 2026-11-14：遥测/行为类环境变量全部删除（见 docs/操作/环境变量收敛-2026-11-14.md）。
       # 长窗图表由代码常量决定：帧解码 ≤6h、>6h 读分钟聚合，没有开关可配。
     healthcheck:

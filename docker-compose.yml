@@ -19,7 +19,7 @@ services:
       retries: 5
 
 
-  # Unified frontend+backend — single service, exposes port 80 only
+  # Unified frontend+backend — single service, exposed only on host loopback (nginx in front)
   ehome:
     build:
       context: .
@@ -27,7 +27,9 @@ services:
     container_name: ehome-web
     restart: unless-stopped
     ports:
-      - "${HOME_PORT:-80}:8080"
+      # Web 仅绑定宿主回环：公网只暴露 nginx 443，由 nginx 反代到 127.0.0.1:${HOME_PORT:-18090}。
+      # 不再监听 0.0.0.0；本地开发需要局域网直连时请显式改 bind 地址（不推荐）。
+      - "127.0.0.1:${HOME_PORT:-18090}:8080"
     environment:
       GIN_MODE: release
       EHOME_DB_HOST: postgres
@@ -37,10 +39,17 @@ services:
       EHOME_DB_NAME: ${POSTGRES_DB:-ehome}
       EHOME_DB_SSLMODE: ${EHOME_DB_SSLMODE:-disable}
       EHOME_EXTERNAL_HOST: ${EHOME_EXTERNAL_HOST:?err — EHOME_EXTERNAL_HOST is required in production}
+      # 强随机密钥（openssl rand -hex 48）；同时参与 2FA 密钥派生，轮换前先 ehomectl auth reset-2fa。
       EHOME_JWT_SECRET: ${EHOME_JWT_SECRET:?err — EHOME_JWT_SECRET is required in production}
       # CORS origin allowlist (comma-separated). Empty = same-origin only (no CORS middleware).
-      # Only needed when the frontend is served from a different origin than the backend.
+      # 非开发模式禁止 "*"（启动失败）；仅同源部署可留空，跨源填精确 https origin（见部署指南 §3/§6）。
       EHOME_ALLOWED_ORIGINS: ${EHOME_ALLOWED_ORIGINS:-}
+      # Trusted reverse proxy IP/CIDR (comma-separated). Host nginx -> compose container
+      # sees the docker bridge gateway/subnet, NOT 127.0.0.1; see deploy guide §6.2.
+      # Empty = trust no proxy (no Secure cookie / no HSTS / wrong client IP).
+      EHOME_TRUSTED_PROXIES: ${EHOME_TRUSTED_PROXIES:-}
+      # Optional Bearer token protecting GET /metrics (empty = public, compatible).
+      EHOME_METRICS_TOKEN: ${EHOME_METRICS_TOKEN:-}
       # 数据保留期快照 (天): 新建逻辑设备 retention_days 的默认值; 存量不受后续变更影响
       EHOME_DATA_RETENTION_DAYS: ${EHOME_DATA_RETENTION_DAYS:-90}
       EHOME_STATIC_DIR: /app/static/dist
@@ -102,6 +111,9 @@ services:
     volumes:
       - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./deploy/monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      # 若设置了 EHOME_METRICS_TOKEN：将令牌文件放在仓库外（0600），取消下一行注释，
+      # 并按 deploy/monitoring/prometheus.yml 注释启用 authorization（credentials_file）。
+      # - /etc/ehome/metrics_token:/etc/prometheus/metrics_token:ro
       - ehome-prometheus-data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"

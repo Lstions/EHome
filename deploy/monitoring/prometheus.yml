@@ -8,9 +8,17 @@
 #   开发:  http://localhost:8082/metrics   (docker-compose.dev.yml 后端映射端口)
 #
 # scrape_interval=15s 与 docs/设计/系统监控/详细设计.md §3.3 约定一致。
-# 认证: /metrics 是公开无认证端点 (routes.go:55) —— 仅暴露计数器与标签, 无行级数据。
-#   若 ehome 反代 (nginx) 前置 TLS, 将 http:// 改为 https:// 并在
-#   scheme/tls_config 中配置客户端证书。
+# 认证（2026-12-31）: /metrics 默认公开（仅暴露计数器与标签，无行级数据）；
+#   若 ehome 设置了 EHOME_METRICS_TOKEN，则必须带 Authorization: Bearer <token>：
+#   1) 把令牌单独写成文件（例：/etc/ehome/metrics_token，权限 0600，勿入库/勿进镜像）；
+#   2) 在根 docker-compose.yml 的 prometheus 服务额外挂载：
+#        - /etc/ehome/metrics_token:/etc/prometheus/metrics_token:ro
+#      （该行已作为注释示例写在 compose 中，取消注释即可）；
+#   3) 取消下面 scrape_config 中 authorization 三行注释；
+#   4) 验证：curl -H "Authorization: Bearer $EHOME_METRICS_TOKEN" http://ehome-web:8080/metrics
+#   未带令牌应返回 401 + error_code=METRICS_UNAUTHORIZED。
+#   若 ehome 反代 (nginx) 前置 TLS, 将 http:// 改为 https://（或 target 改 127.0.0.1:18090）
+#   并在 scheme/tls_config 中配置客户端证书。
 
 global:
   scrape_interval: 15s
@@ -28,6 +36,10 @@ alerting:
 scrape_configs:
   - job_name: ehome-server
     metrics_path: /metrics
+    # 若服务端设置了 EHOME_METRICS_TOKEN，启用下面 3 行（令牌文件见顶部说明）：
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/metrics_token
     static_configs:
       - targets:
           - ehome-web:8080

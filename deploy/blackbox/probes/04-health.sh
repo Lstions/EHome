@@ -9,7 +9,9 @@
 #
 # 本探针断言:
 #   H1  /health              未鉴权可达 (200) 且响应体是 JSON 且含 "status"
-#   H2  /metrics             未鉴权可达 (200) 且是 Prometheus 文本格式 (# HELP)
+#   H2  /metrics             默认（未设置 EHOME_METRICS_TOKEN）未鉴权可达 (200) 且是 Prometheus 文本格式 (# HELP)；
+#        （2026-12-31 鉴权增强）若设置 EHOME_METRICS_TOKEN：H2a 无 Authorization 必须 401，
+#        H2 带 Authorization: Bearer <token> 必须 200 + Prometheus 文本；令牌值不写入证据/日志。
 #   H3  反向对照: 未鉴权访问受保护端点 /api/v1/overview 必须 401
 #       （若它 200，说明"未鉴权可达"是因为整个 API 都没鉴权 —— 那 H1/H2 就没有意义）
 #   H4  /api/v1/health 陷阱: 该路径**不是**健康端点 —— SPA catch-all 对它返回 200 +
@@ -28,6 +30,7 @@ PROJECT="${BB_PROJECT:-ehome-bb}"
 HOME_PORT="${BB_HOME_PORT:-18080}"
 BASE="http://127.0.0.1:${HOME_PORT}"
 WEB="${PROJECT}-ehome"
+METRICS_TOKEN="${EHOME_METRICS_TOKEN:-}"
 EVID="${BB_EVIDENCE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/evidence/C-manual}"
 export PATH=/snap/bin:/home/sun/.local/share/pnpm/bin:$PATH
 export HOME="${HOME:-/home/sun}"
@@ -90,8 +93,13 @@ fi
 
 # HTTP 辅助: 输出 "STATUS<TAB>CONTENT_TYPE<TAB>BODY_FILE"
 http_get() {
-  local path="$1" out; out="$(mktemp)"
-  local meta; meta="$(curl -sS -m 20 -o "$out" -w '%{http_code}\t%{content_type}' "$BASE$path" 2>/dev/null)" || meta=$'000	-'
+  local path="$1" token="${2:-}" out; out="$(mktemp)"
+  local meta
+  if [[ -n "$token" ]]; then
+    meta="$(curl -sS -m 20 -H "Authorization: Bearer $token" -o "$out" -w '%{http_code}\t%{content_type}' "$BASE$path" 2>/dev/null)" || meta=$'000	-'
+  else
+    meta="$(curl -sS -m 20 -o "$out" -w '%{http_code}\t%{content_type}' "$BASE$path" 2>/dev/null)" || meta=$'000	-'
+  fi
   printf '%s\t%s\n' "$meta" "$out"
 }
 
@@ -111,27 +119,63 @@ else
 fi
 rm -f "$bodyf"
 
-# ---- H2 /metrics 未鉴权可达 + Prometheus 文本格式 ----------------------------
-note "探测 H2 GET /metrics (无 Authorization 头)"
-IFS=$'\t' read -r st ct bodyf <<< "$(http_get /metrics)"
-PROBED=$((PROBED+1))
-BYTES="$(wc -c < "$bodyf" | tr -d ' ')"
-HELPS="$(grep -c '^# HELP' "$bodyf" 2>/dev/null)"; HELPS="${HELPS:-0}"
-{
-  echo "GET /metrics -> status=$st content_type=$ct bytes=$BYTES help_lines=$HELPS"
-  echo "--- 前 5 行 ---"; head -5 "$bodyf"
-  echo "--- 前 64 字节 hexdump (诊断编码/gzip 双重帧问题) ---"; head -c 64 "$bodyf" | od -An -tx1 | head -4
-} > "$EVID/H2-metrics.txt"
-if [[ "$st" != "200" ]]; then
-  bad H2 "/metrics 未鉴权不可达: status=$st (期望 200) ct=$ct body=$(head -c 200 "$bodyf")"
-elif [[ "$HELPS" -lt 1 ]]; then
-  bad H2 "/metrics 返回 200 但非 Prometheus 文本 (无 '# HELP'): bytes=$BYTES ct=$ct body=$(head -c 200 "$bodyf")"
-elif [[ "$BYTES" -lt 100 ]]; then
-  bad H2 "/metrics 返回 200 但体积异常小: bytes=$BYTES (疑似空/错误页)"
+# ---- H2 /metrics 可达性 + Prometheus 文本格式 --------------------------------
+if [[ -n "$METRICS_TOKEN" ]]; then
+  # EHOME_METRICS_TOKEN 已设置：H2a 验证匿名访问被拒（401），H2 验证带 Bearer 可抓取。
+  # 安全：绝不把 token 值写入命令回显/证据文件（curl 的 -H 参数只留在进程内）。
+  note "探测 H2a GET /metrics (无 Authorization 头，期望 401；已设置 EHOME_METRICS_TOKEN)"
+  IFS=$'\t' read -r st0 ct0 body0 <<< "$(http_get /metrics)"
+  PROBED=$((PROBED+1))
+  { echo "GET /metrics (no Authorization) -> status=$st0 content_type=$ct0"; echo "--- body (head -c 300) ---"; head -c 300 "$body0"; echo; } > "$EVID/H2a-metrics-noauth.txt"
+  if [[ "$st0" == "401" ]]; then
+    ok H2a "/metrics 已设置 EHOME_METRICS_TOKEN：无令牌返回 401"
+  else
+    bad H2a "/metrics 无令牌返回 $st0（期望 401）—— EHOME_METRICS_TOKEN 未生效或反代放行"
+  fi
+  rm -f "$body0"
+
+  note "探测 H2 GET /metrics (带 Authorization: Bearer，令牌值不回显)"
+  IFS=$'\t' read -r st ct bodyf <<< "$(http_get /metrics "$METRICS_TOKEN")"
+  PROBED=$((PROBED+1))
+  BYTES="$(wc -c < "$bodyf" | tr -d ' ')"
+  HELPS="$(grep -c '^# HELP' "$bodyf" 2>/dev/null)"; HELPS="${HELPS:-0}"
+  {
+    echo "GET /metrics (Authorization: Bearer <redacted>) -> status=$st content_type=$ct bytes=$BYTES help_lines=$HELPS"
+    echo "--- 前 5 行 ---"; head -5 "$bodyf"
+    echo "--- 前 64 字节 hexdump (诊断编码/gzip 双重帧问题) ---"; head -c 64 "$bodyf" | od -An -tx1 | head -4
+  } > "$EVID/H2-metrics.txt"
+  if [[ "$st" != "200" ]]; then
+    bad H2 "/metrics 带 Bearer 不可达: status=$st (期望 200) ct=$ct body=$(head -c 200 "$bodyf")"
+  elif [[ "$HELPS" -lt 1 ]]; then
+    bad H2 "/metrics 带 Bearer 返回 200 但非 Prometheus 文本 (无 '# HELP'): bytes=$BYTES ct=$ct body=$(head -c 200 "$bodyf")"
+  elif [[ "$BYTES" -lt 100 ]]; then
+    bad H2 "/metrics 带 Bearer 返回 200 但体积异常小: bytes=$BYTES (疑似空/错误页)"
+  else
+    ok H2 "/metrics 带 Bearer 可达 200, Prometheus 格式 (bytes=$BYTES help_lines=$HELPS)"
+  fi
+  rm -f "$bodyf"
 else
-  ok H2 "/metrics 未鉴权可达 200, Prometheus 格式 (bytes=$BYTES help_lines=$HELPS)"
+  note "探测 H2 GET /metrics (无 Authorization 头；未设置 EHOME_METRICS_TOKEN)"
+  IFS=$'\t' read -r st ct bodyf <<< "$(http_get /metrics)"
+  PROBED=$((PROBED+1))
+  BYTES="$(wc -c < "$bodyf" | tr -d ' ')"
+  HELPS="$(grep -c '^# HELP' "$bodyf" 2>/dev/null)"; HELPS="${HELPS:-0}"
+  {
+    echo "GET /metrics -> status=$st content_type=$ct bytes=$BYTES help_lines=$HELPS"
+    echo "--- 前 5 行 ---"; head -5 "$bodyf"
+    echo "--- 前 64 字节 hexdump (诊断编码/gzip 双重帧问题) ---"; head -c 64 "$bodyf" | od -An -tx1 | head -4
+  } > "$EVID/H2-metrics.txt"
+  if [[ "$st" != "200" ]]; then
+    bad H2 "/metrics 未鉴权不可达: status=$st (期望 200) ct=$ct body=$(head -c 200 "$bodyf")"
+  elif [[ "$HELPS" -lt 1 ]]; then
+    bad H2 "/metrics 返回 200 但非 Prometheus 文本 (无 '# HELP'): bytes=$BYTES ct=$ct body=$(head -c 200 "$bodyf")"
+  elif [[ "$BYTES" -lt 100 ]]; then
+    bad H2 "/metrics 返回 200 但体积异常小: bytes=$BYTES (疑似空/错误页)"
+  else
+    ok H2 "/metrics 未鉴权可达 200, Prometheus 格式 (bytes=$BYTES help_lines=$HELPS)"
+  fi
+  rm -f "$bodyf"
 fi
-rm -f "$bodyf"
 
 # ---- H3 反向对照: 受保护端点未鉴权必须 401 ------------------------------------
 note "探测 H3 GET /api/v1/overview (反向对照, 期望 401)"

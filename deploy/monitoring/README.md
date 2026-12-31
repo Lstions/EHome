@@ -78,8 +78,13 @@ docker compose --profile monitoring config --quiet
 
 ## 部署注意
 
-- **scrape 端点是公开的**: `GET /metrics` (routes.go:55) 无认证, 仅暴露计数器与有限
-  标签, 不含行级数据/PII。若反向代理前置 TLS, 改 `scheme:` 为 https。
+- **scrape 端点认证**: `GET /metrics` 默认公开，仅暴露计数器与有限标签，不含行级数据/PII。
+  若设置了后端 `EHOME_METRICS_TOKEN`，必须带 Bearer 令牌抓取：
+  1. 生成令牌文件（例 `/etc/ehome/metrics_token`，权限 0600，勿入库/勿进镜像）；
+  2. 在根 `docker-compose.yml` 的 `prometheus` 服务加挂载 `- /etc/ehome/metrics_token:/etc/prometheus/metrics_token:ro`；
+  3. 在 `prometheus.yml` 的 `ehome-server` job 取消 `authorization: type: Bearer` + `credentials_file: /etc/prometheus/metrics_token` 注释；
+  4. 重启 monitoring profile 后确认 Status → Targets 为 UP；无令牌抓取应返回 401。
+  若反向代理前置 TLS，改 `scheme:` 为 https（非容器 Prometheus 可直接抓 `127.0.0.1:18090`）。
 - **alertmanager.yml 含 SMTP 占位符**: `${ALERT_EMAIL}` 等需替换为真实凭据, 或为
   Alertmanager 增加 `--config.expand-env` 并注入环境变量。
 - **阈值调整**: 正常负载下失败计数器应恒为 0; 各阈值为保守基线, 按实际误报调整。

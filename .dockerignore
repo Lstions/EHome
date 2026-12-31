@@ -16,6 +16,21 @@ simulation
 **/bin
 *.tar.gz
 
+# 本机缓存 / 证据 / 运行目录（2026-12-31 沙箱部署验证发现：这些目录合计 >8GB，
+# 不排除会让真实 docker build 在 Sending build context 阶段卡住）
+.gocache
+.pnpm-store
+.dsbx-evidence
+.logs
+.run
+.contract
+.fwbuild*
+.pytest_cache
+.ptc-repl*
+designs
+protocol
+tools
+
 # 本机部署凭据 / PKI / env 不进构建上下文
 .secrets
 deploy/local
