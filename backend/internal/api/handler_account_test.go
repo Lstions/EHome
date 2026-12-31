@@ -25,10 +25,7 @@ func setupAccountRouter(t *testing.T) (*gin.Engine, *models.User, string) {
 	subjectKey := models.SystemAdminSubjectKey
 	user := models.User{Username: "admin", Email: "admin@example.test", PasswordHash: string(hash), Role: "admin", Enabled: true, SubjectKey: &subjectKey, SessionVersion: 1, InitializedAt: &now}
 	db.Create(&user)
-	token, err := authservice.SignSessionToken(user, jwtSecret, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueSessionForTest(t, db, user)
 	r := gin.New()
 	v1 := r.Group("/api/v1")
 	v1.Use(JWTAuthWithDB(db))

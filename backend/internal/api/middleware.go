@@ -7,6 +7,7 @@ import (
 	"time"
 
 	authservice "ehome/backend/internal/auth"
+	"ehome/backend/internal/models"
 	"ehome/backend/pkg/logger"
 
 	"github.com/gin-gonic/gin"
@@ -112,45 +113,77 @@ func JWTAuth() gin.HandlerFunc {
 	}
 }
 
-// JWTAuthWithDB validates the single authenticated subject against the
-// authoritative database on every request.
+// NewSessionService 构造使用 API 签名密钥的会话服务（供 main 做会话清理/WS 校验）。
+func NewSessionService(db *gorm.DB) *authservice.SessionService {
+	return authservice.NewSessionService(db, jwtSecret)
+}
+
+// NewMFAService 构造使用 API 签名密钥的 2FA 服务。
+func NewMFAService(db *gorm.DB) *authservice.MFAService {
+	return authservice.NewMFAService(db, jwtSecret)
+}
+
+// NewSessionValidator 返回供 WebSocket Hub 复核会话的回调。
+func NewSessionValidator(db *gorm.DB) func(sessionID string, subjectID uint, sessionVersion int64) bool {
+	return NewSessionService(db).ValidateSessionID
+}
+
+// JWTAuthWithDB validates the single authenticated subject and its server-side
+// session row against the authoritative database on every request.
 func JWTAuthWithDB(db *gorm.DB) gin.HandlerFunc {
+	sessionSvc := NewSessionService(db)
 	return func(c *gin.Context) {
 		tokenStr := extractToken(c)
 		if tokenStr == "" {
 			AbortError(c, http.StatusUnauthorized, "missing authentication token")
 			return
 		}
-		claims, err := authservice.ParseSessionToken(tokenStr, jwtSecret, time.Now())
+		sessCtx, err := sessionSvc.Authenticate(tokenStr)
 		if err != nil {
 			AbortError(c, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
-		user, err := authservice.ValidateSessionClaims(db, claims)
-		if err != nil {
-			AbortError(c, http.StatusUnauthorized, "invalid or expired token")
-			return
+		// trusted 会话临近过期时续签 Cookie（同一 sid，不改会话）；续签失败不阻断本次请求。
+		if newToken, refresh, rerr := sessionSvc.RefreshIfNeeded(sessCtx); rerr == nil && refresh && newToken != "" {
+			setSessionCookie(c, newToken, models.SessionKindTrusted)
 		}
-		c.Set("subject_id", user.ID)
-		c.Set("user_id", user.ID)
-		c.Set("session_version", user.SessionVersion)
-		c.Set("token_expires_at", claims.ExpiresAt.Time)
-		c.Set("token_jti", claims.ID)
+		c.Set("subject_id", sessCtx.UserID)
+		c.Set("user_id", sessCtx.UserID)
+		c.Set("session_id", sessCtx.SessionID)
+		c.Set("session_version", sessCtx.SessionVersion)
+		c.Set("token_expires_at", sessCtx.TokenExpiresAt)
+		c.Set("token_jti", sessCtx.JTI)
 		c.Next()
 	}
 }
 
+// extractToken 依次从 Authorization: Bearer 与 HttpOnly Cookie 提取会话令牌。
+// 已移除 ?token= 查询参数（长期令牌不进 URL/代理日志）。
 func extractToken(c *gin.Context) string {
-	authHeader := c.GetHeader("Authorization")
-	if authHeader != "" {
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			if token := strings.TrimSpace(parts[1]); token != "" {
-				return token
-			}
-		}
+	if token := extractBearerToken(c); token != "" {
+		return token
 	}
-	return strings.TrimSpace(c.Query("token"))
+	return extractCookieToken(c)
+}
+
+func extractBearerToken(c *gin.Context) string {
+	authHeader := c.GetHeader("Authorization")
+	if authHeader == "" {
+		return ""
+	}
+	parts := strings.SplitN(authHeader, " ", 2)
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return strings.TrimSpace(parts[1])
+	}
+	return ""
+}
+
+func extractCookieToken(c *gin.Context) string {
+	token, err := c.Cookie(SessionCookieName)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(token)
 }
 
 // GenerateToken creates a JWT token for a given user ID and role.

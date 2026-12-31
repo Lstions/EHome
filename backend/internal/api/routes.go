@@ -142,6 +142,13 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 		certMgr = nodeMgr.CertManager()
 	}
 	controlPolicy = resolveControlPolicy(controlPolicy)
+	// 安全响应头 / 请求体上限 / CSRF 必须挂在所有路由之前。
+	r.Use(SecurityHeadersMiddleware())
+	r.Use(BodyLimitMiddleware(DefaultBodyLimit, defaultBodyLimitSkip))
+	r.Use(CSRFMiddleware())
+	if wsHub != nil {
+		SetSessionRevokedHook(func(sessionID string) { wsHub.DisconnectSession(sessionID) })
+	}
 	// 构建 id 响应头（§6.4 通道 1）：必须挂在所有路由之前 —— 挂在业务组里会让
 	// v1 组之外的 /api/*（含 JWT 401）拿不到头。
 	r.Use(buildHeaderMiddleware())
@@ -159,7 +166,7 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 	// target. Prometheus/Alertmanager scrape from outside the API; requiring a
 	// session token would break scraping. Exposed format only carries counts
 	// over labels (consumer/table) — no row payloads, no PII.
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	r.GET("/metrics", metricsAuthMiddleware(), gin.WrapH(promhttp.Handler()))
 
 	// Health check (no auth required)
 	r.GET("/health", func(c *gin.Context) {

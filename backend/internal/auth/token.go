@@ -22,21 +22,25 @@ const (
 var ErrInvalidSession = errors.New("invalid session")
 
 type SessionClaims struct {
-	SessionVersion int64 `json:"sv"`
+	SessionVersion int64  `json:"sv"`
+	SessionID      string `json:"sid"`
 	jwt.RegisteredClaims
 }
 
-func SignSessionToken(user models.User, secret []byte, ttl time.Duration) (string, error) {
-	if user.ID == 0 || user.SessionVersion <= 0 {
+// SignSessionToken 签发绑定服务端会话 ID（sid）的会话令牌。
+// 旧的 sv 仍是全局撤销代际；sid 用于按设备撤销/查询。
+func SignSessionToken(user models.User, sessionID string, secret []byte, ttl time.Duration, now time.Time) (string, error) {
+	if user.ID == 0 || user.SessionVersion <= 0 || sessionID == "" {
 		return "", ErrInvalidSession
 	}
 	jti, err := randomJTI()
 	if err != nil {
 		return "", err
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	claims := SessionClaims{
 		SessionVersion: user.SessionVersion,
+		SessionID:      sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    TokenIssuer,
 			Subject:   strconv.FormatUint(uint64(user.ID), 10),
@@ -62,7 +66,7 @@ func ParseSessionToken(raw string, secret []byte, now time.Time) (*SessionClaims
 		jwt.WithLeeway(time.Minute),
 		jwt.WithTimeFunc(func() time.Time { return now }),
 	)
-	if err != nil || !token.Valid || claims.Subject == "" || claims.ID == "" || claims.IssuedAt == nil || claims.ExpiresAt == nil || claims.SessionVersion <= 0 {
+	if err != nil || !token.Valid || claims.Subject == "" || claims.ID == "" || claims.SessionID == "" || claims.IssuedAt == nil || claims.ExpiresAt == nil || claims.SessionVersion <= 0 {
 		return nil, ErrInvalidSession
 	}
 	if _, err := strconv.ParseUint(claims.Subject, 10, 64); err != nil {

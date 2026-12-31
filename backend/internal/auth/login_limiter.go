@@ -36,11 +36,42 @@ func (l *LoginLimiter) AllowFailure(ctx context.Context, sourceIP, username stri
 
 func (l *LoginLimiter) Reset(ctx context.Context, sourceIP, username string) {
 	keys := limiterKeys(sourceIP, username)
+	l.ResetKeys(keys...)
+}
+
+// Blocked 只检查键集合是否已达上限，不记录尝试。
+// 用于在「验证凭据/验证码之前」拦截已锁定的请求，避免锁定期间仍可猜中。
+func (l *LoginLimiter) Blocked(keys ...string) (bool, time.Duration) {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, key := range keys {
+		bucket := l.memory[key]
+		if now.Before(bucket.expiresAt) && bucket.count >= l.maxFailures {
+			return true, time.Until(bucket.expiresAt)
+		}
+	}
+	return false, 0
+}
+
+// AllowKeys 记录一次失败尝试（任一键已达上限则拒绝并保持原计数）。
+func (l *LoginLimiter) AllowKeys(keys ...string) (bool, time.Duration) {
+	allowed, retryAfter, _ := l.recordMemory(keys)
+	return allowed, retryAfter
+}
+
+// ResetKeys 清除指定键的失败计数（成功登录/2FA 验证后调用）。
+func (l *LoginLimiter) ResetKeys(keys ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, key := range keys {
 		delete(l.memory, key)
 	}
+}
+
+// LoginLimiterKeys 导出登录限流键（IP / 用户名 / IP+用户名）。
+func LoginLimiterKeys(sourceIP, username string) []string {
+	return limiterKeys(sourceIP, username)
 }
 
 func limiterKeys(sourceIP, username string) []string {

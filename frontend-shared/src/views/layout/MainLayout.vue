@@ -319,9 +319,9 @@ const {
 // 「认证失效」与「网络中断」是两种完全不同的用户处境，却都只表现为「离线」：
 // 前者只能重新登录才能恢复，后者等网络回来即可。把前者独立成一个可区分态，
 // 并给出唯一的恢复入口（回登录页），否则用户会对着「离线」徽标无限等待。
-// 判据是「**当前** token 是否被判定失效」而不是裸的 sessionInvalidated：
-// 用户重新登录后 storage 换了新 token，旧结论必须立刻作废，徽标回到正常态。
-const wsSessionInvalid = computed(() => wsStore.isCurrentTokenInvalidated())
+// 判据是「**当前**会话代际是否被判定失效」而不是裸的 sessionInvalidated：
+// 用户重新登录后会话代际推进，旧结论立刻作废，徽标回到正常态。
+const wsSessionInvalid = computed(() => wsStore.isCurrentSessionInvalidated())
 const wsStatusText = computed(() =>
   wsSessionInvalid.value
     ? '登录已失效'
@@ -360,14 +360,15 @@ watch(() => route.path, (path) => {
   if (path === '/login') closeSessionInvalidNotification()
 })
 
-// 凭证变更 → 用新凭证重建 WS 连接。
-// 服务端对同一主体只保留最新一条会话：登录页建立的连接会把旧连接踢掉，而旧连接的
-// 重连链会带着旧 token 在 /dashboard 上反复 401。以 token 为唯一触发源，
-// 变了就换连接；失效时 store 内部统一收敛（invalidateSession，只此一处）。
-watch(() => userStore.token, (token, previous) => {
-  if (token === previous || !token) return
-  logger.info('[MainLayout] 检测到凭证变更，重建 WebSocket 连接')
-  wsStore.reconnectWithFreshToken()
+// 会话代际变更（登录成功 / 2FA 成功等）→ 用当前 Cookie 会话重建 WS 连接。
+// Cookie 会话无法比较 token 字面值，改以 sessionEpoch（登录/登出/401/WS 401 自增）
+// 为唯一触发源；失效/登出时代际同样变化但 isLoggedIn=false，不触发换连接
+// （失效收敛由 websocket store 统一处理，只此一处）。
+watch(() => userStore.sessionEpoch, (epoch, previous) => {
+  if (epoch === previous || epoch === undefined) return
+  if (!userStore.isLoggedIn) return
+  logger.info('[MainLayout] 检测到会话变更，重建 WebSocket 连接')
+  wsStore.reconnectWithFreshSession()
 })
 
 
@@ -377,7 +378,7 @@ watch(() => wsStore.authInvalidationNonce, (nonce, previous) => {
   if (nonce === previous || nonce === 0) return
   sessionInvalidNotification = ElNotification({
     title: '登录已失效',
-    message: '登录状态已失效，请重新登录。',
+    message: '登录状态已失效，请重新登录。勾选「保持登录」可保持 30 天；开启 2FA 后通过验证的设备将一直保持登录。',
     type: 'warning',
     duration: 0,
     position: 'bottom-right',

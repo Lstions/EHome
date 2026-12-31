@@ -50,11 +50,15 @@ const run = async () => {
   const ctx = await browser.newContext({ viewport: { width: W, height: H }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: 'zh-CN', colorScheme: 'dark' })
   const page = await ctx.newPage()
   await page.addInitScript(() => {
-    localStorage.setItem('token', 'gate')
-    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'gate', role: 'admin' }))
+    // 仅缓存非敏感用户信息（key 与 src/utils/authSession.ts 一致）；会话由 HttpOnly Cookie 承载
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'gate', email: '' }))
   })
   // catch-all 必须先注册（Playwright 路由按注册逆序匹配）
   await page.route('**/api/v1/**', (r) => r.fulfill({ status: 404, contentType: 'application/json', body: '{"code":404}' }))
+  // 路由守卫冷启动会话探测（/account）：返回当前管理员，避免依赖 fail-open
+  await page.route('**/api/v1/account', (r) =>
+    r.fulfill({ status: 200, contentType: 'application/json', body: env({ id: 1, username: 'gate', email: '' }) }),
+  )
   await page.route('**/api/v1/system/maintenance**', (r) => r.fulfill({ status: 401, body: '{}' }))
   await page.route('**/api/v1/unified-data/historical**', (r) => {
     if (r.request().url().includes('batch')) return r.fallback()

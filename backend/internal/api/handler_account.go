@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -29,7 +30,9 @@ func registerAccountRoutes(v1 *gin.RouterGroup, db *gorm.DB) {
 // limiter 保留在签名里只为不改动调用点：2026-11-15 删除 /account/reauthenticate 后，
 // 账户路由已不需要限流器（登录限流在 registerAuthRoutesWithLimiter 里）。
 func registerAccountRoutesWithLimiter(v1 *gin.RouterGroup, db *gorm.DB, _ *authservice.LoginLimiter) {
-	v1.GET("/account", func(c *gin.Context) {
+	sessionSvc := NewSessionService(db)
+	mfaSvc := NewMFAService(db)
+	v1.GET("/account", noStoreMiddleware(), func(c *gin.Context) {
 		user, ok := currentSubject(c, db)
 		if !ok {
 			return
@@ -37,7 +40,7 @@ func registerAccountRoutesWithLimiter(v1 *gin.RouterGroup, db *gorm.DB, _ *auths
 		Success(c, toAccountResponse(user))
 	})
 
-	v1.PATCH("/account", func(c *gin.Context) {
+	v1.PATCH("/account", noStoreMiddleware(), func(c *gin.Context) {
 		user, ok := currentSubject(c, db)
 		if !ok {
 			return
@@ -75,7 +78,7 @@ func registerAccountRoutesWithLimiter(v1 *gin.RouterGroup, db *gorm.DB, _ *auths
 		Success(c, toAccountResponse(user))
 	})
 
-	v1.POST("/account/password", func(c *gin.Context) {
+	v1.POST("/account/password", noStoreMiddleware(), func(c *gin.Context) {
 		user, ok := currentSubject(c, db)
 		if !ok {
 			return
@@ -92,6 +95,8 @@ func registerAccountRoutesWithLimiter(v1 *gin.RouterGroup, db *gorm.DB, _ *auths
 			Error(c, http.StatusForbidden, "password change failed")
 			return
 		}
+		// 改密会递增 session_version 并撤销全部会话行，浏览器 Cookie 同步清除。
+		clearSessionCookie(c)
 		Success(c, gin.H{"reauthenticate": true})
 	})
 
@@ -100,19 +105,39 @@ func registerAccountRoutesWithLimiter(v1 *gin.RouterGroup, db *gorm.DB, _ *auths
 	// 已随该门一并删除；保留它只会让客户端以为"还有密码环节"。回归判据见
 	// handler_account_test.go 的 TestAccountReauthenticateEndpointIsGone。
 
-	revoke := func(c *gin.Context) {
+	v1.POST("/account/logout-all", noStoreMiddleware(), func(c *gin.Context) {
 		user, ok := currentSubject(c, db)
 		if !ok {
 			return
 		}
-		if _, err := authservice.RevokeAllSessions(db, user.ID, "logout"); err != nil {
+		if _, err := authservice.RevokeAllSessions(db, user.ID, "logout_all"); err != nil {
 			Error(c, http.StatusInternalServerError, "failed to revoke sessions")
 			return
 		}
+		clearSessionCookie(c)
 		Success(c, gin.H{"reauthenticate": true})
-	}
-	v1.POST("/account/logout-all", revoke)
-	v1.POST("/auth/logout", revoke)
+	})
+
+	// /auth/logout 只撤销当前会话（其他设备保持登录）；全量退出用 /account/logout-all。
+	v1.POST("/auth/logout", noStoreMiddleware(), func(c *gin.Context) {
+		user, ok := currentSubject(c, db)
+		if !ok {
+			return
+		}
+		sid := currentSessionID(c)
+		if sid != "" {
+			if err := sessionSvc.Revoke(user.ID, sid, "logout"); err != nil && !errors.Is(err, authservice.ErrSessionNotFound) {
+				Error(c, http.StatusInternalServerError, "failed to revoke session")
+				return
+			}
+			notifySessionRevoked(sid)
+		}
+		clearSessionCookie(c)
+		authAudit(db, c, "auth.logout", "success", "admin", &user, map[string]interface{}{"session_id": sid})
+		Success(c, gin.H{"ok": true})
+	})
+
+	registerAccountSecurityRoutes(v1, db, sessionSvc, mfaSvc)
 }
 
 func currentSubject(c *gin.Context, db *gorm.DB) (models.User, bool) {

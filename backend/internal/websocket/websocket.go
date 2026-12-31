@@ -44,7 +44,7 @@ type Hub struct {
 	// C4 fix: protected by onMsgMu for concurrent read/write
 	onMsgMu   sync.RWMutex
 	onMessage MessageHandler
-	validator func(subjectID uint, sessionVersion int64) bool
+	validator func(sessionID string, subjectID uint, sessionVersion int64) bool
 }
 
 // Client represents a WebSocket client
@@ -53,6 +53,7 @@ type Client struct {
 	conn           *websocket.Conn
 	send           chan []byte
 	SubjectID      uint
+	SessionID      string
 	SessionVersion int64
 	ExpiresAt      time.Time
 	JTI            string
@@ -115,7 +116,7 @@ func (h *Hub) SetOnMessage(handler MessageHandler) {
 	h.onMsgMu.Unlock()
 }
 
-func (h *Hub) SetSessionValidator(validator func(subjectID uint, sessionVersion int64) bool) {
+func (h *Hub) SetSessionValidator(validator func(sessionID string, subjectID uint, sessionVersion int64) bool) {
 	h.onMsgMu.Lock()
 	h.validator = validator
 	h.onMsgMu.Unlock()
@@ -134,6 +135,24 @@ func (h *Hub) ClientCount() int {
 	return len(h.clients)
 }
 
+// DisconnectSession 断开指定会话的 WebSocket 连接（单设备撤销/登出时使用）。
+func (h *Hub) DisconnectSession(sessionID string) int {
+	if sessionID == "" {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	count := 0
+	for client := range h.clients {
+		if client.SessionID == sessionID {
+			delete(h.clients, client)
+			close(client.send)
+			count++
+		}
+	}
+	return count
+}
+
 func (h *Hub) DisconnectSubject(subjectID uint) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -149,13 +168,13 @@ func (h *Hub) DisconnectSubject(subjectID uint) int {
 }
 
 func (c *Client) SessionValid() bool {
-	if c.hub == nil || c.SubjectID == 0 || c.SessionVersion <= 0 || c.ExpiresAt.IsZero() || !time.Now().Before(c.ExpiresAt) {
+	if c.hub == nil || c.SubjectID == 0 || c.SessionID == "" || c.SessionVersion <= 0 || c.ExpiresAt.IsZero() || !time.Now().Before(c.ExpiresAt) {
 		return false
 	}
 	c.hub.onMsgMu.RLock()
 	validator := c.hub.validator
 	c.hub.onMsgMu.RUnlock()
-	return validator != nil && validator(c.SubjectID, c.SessionVersion)
+	return validator != nil && validator(c.SessionID, c.SubjectID, c.SessionVersion)
 }
 
 // Run starts the hub event loop
@@ -266,6 +285,9 @@ func (h *Hub) HandleWebSocket(c *gin.Context) {
 	if value, exists := c.Get("subject_id"); exists {
 		client.SubjectID, _ = value.(uint)
 	}
+	if value, exists := c.Get("session_id"); exists {
+		client.SessionID, _ = value.(string)
+	}
 	if value, exists := c.Get("session_version"); exists {
 		client.SessionVersion, _ = value.(int64)
 	}
@@ -275,8 +297,8 @@ func (h *Hub) HandleWebSocket(c *gin.Context) {
 	if value, exists := c.Get("token_jti"); exists {
 		client.JTI, _ = value.(string)
 	}
-	if client.SubjectID == 0 {
-		logger.Warnf("WebSocket missing authenticated subject")
+	if client.SubjectID == 0 || client.SessionID == "" {
+		logger.Warnf("WebSocket missing authenticated subject or session")
 		conn.Close()
 		return
 	}

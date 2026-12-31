@@ -48,7 +48,7 @@ func init() {
 	})
 	Register(Scenario{
 		ID:     "SIM-AUTH-004",
-		Title:  "登出后原令牌立即失效，无法重放",
+		Title:  "登出后当前令牌立即失效，其他设备会话保持有效",
 		Domain: DomainAUTH,
 		Doc:    authDoc,
 		Run:    authRun004,
@@ -76,7 +76,7 @@ func init() {
 	})
 	Register(Scenario{
 		ID:     "SIM-AUTH-008",
-		Title:  "勾选“记住我”签发更长有效期的令牌",
+		Title:  "勾选“保持登录”签发 30 天有效期的令牌",
 		Domain: DomainAUTH,
 		Doc:    authDoc,
 		Run:    authRun008,
@@ -189,9 +189,8 @@ func authRun003(e *harness.Env) {
 	e.Evidence("limiter_reset_by_success", true)
 }
 
-// authRun004 守护的不变量：登出必须让令牌立即失效（不可重放）。
-// 单主体系统里登出会吊销该主体的全部会话，因此 Env.Admin 的令牌同样失效，
-// 场景结束前必须重建它。
+// authRun004 守护的不变量：登出只撤销当前设备会话（不可重放），
+// 其他设备（Env.Admin 的会话）不受影响；全量退出走 /account/logout-all。
 func authRun004(e *harness.Env) {
 	session, err := e.Session(e.AdminUser, e.AdminPass)
 	if err != nil {
@@ -210,19 +209,12 @@ func authRun004(e *harness.Env) {
 	e.Evidence("replay_status", rejected.Status)
 	e.Evidence("replay_message", rejected.Message)
 
-	// 单主体语义：并发存在的另一个会话（Env.Admin）同样被吊销。
+	// 单设备语义：另一个会话（Env.Admin）保持有效，全量退出才使用 logout-all。
 	other := e.Admin.Get("/api/v1/account")
-	if other.Status != http.StatusUnauthorized {
-		e.Fatalf("登出应吊销该主体的全部会话，但另一个会话仍返回 %d: %s", other.Status, other.BodyString())
+	if other.Status != http.StatusOK {
+		e.Fatalf("单设备登出不应影响其他会话，但另一个会话返回 %d: %s", other.Status, other.BodyString())
 	}
 	e.Evidence("other_session_status", other.Status)
-
-	// 恢复运行期会话，后续场景依赖 Env.Admin。
-	if err := e.RefreshAdmin(); err != nil {
-		e.Fatalf("登出后重建管理员会话失败: %v", err)
-	}
-	e.Admin.Get("/api/v1/account").Expect(http.StatusOK)
-	e.Evidence("admin_session_restored", true)
 }
 
 // authRun005 守护的不变量：改密必须让所有旧令牌失效（会话版本递增），
@@ -360,7 +352,7 @@ func authRun007(e *harness.Env) {
 	e.Evidence("original_token_status", http.StatusOK)
 }
 
-// authRun008 守护的不变量："记住我"必须真的延长令牌有效期，
+// authRun008 守护的不变量："保持登录"（keepLogin）必须签发 30 天有效期，
 // 且两个令牌都能通过鉴权（不能签出一个谁也验证不过的令牌）。
 func authRun008(e *harness.Env) {
 	short, err := authTokenTTL(e, false)
@@ -369,21 +361,21 @@ func authRun008(e *harness.Env) {
 	}
 	long, err := authTokenTTL(e, true)
 	if err != nil {
-		e.Fatalf("“记住我”令牌解析失败: %v", err)
+		e.Fatalf("“保持登录”令牌解析失败: %v", err)
 	}
 
 	const day = 24 * time.Hour
 	if math.Abs(short.Seconds()-day.Seconds()) > 120 {
 		e.Fatalf("普通登录令牌有效期 %s，期望约 24 小时", short)
 	}
-	if math.Abs(long.Seconds()-(7*day).Seconds()) > 120 {
-		e.Fatalf("“记住我”令牌有效期 %s，期望约 7 天", long)
+	if math.Abs(long.Seconds()-(30*day).Seconds()) > 120 {
+		e.Fatalf("“保持登录”令牌有效期 %s，期望约 30 天", long)
 	}
 	if long <= short {
-		e.Fatalf("“记住我”令牌有效期 %s 未长于普通令牌 %s", long, short)
+		e.Fatalf("“保持登录”令牌有效期 %s 未长于普通令牌 %s", long, short)
 	}
 	e.Evidence("default_ttl_seconds", int(short.Seconds()))
-	e.Evidence("remember_me_ttl_seconds", int(long.Seconds()))
+	e.Evidence("keep_login_ttl_seconds", int(long.Seconds()))
 	e.Evidence("ttl_ratio", long.Hours()/short.Hours())
 
 	// 两个令牌都必须可用（有效期差异不是以牺牲可验证性换来的）。
@@ -398,8 +390,8 @@ func authRun008(e *harness.Env) {
 
 // authTokenTTL 登录并解码 JWT payload，返回 exp - iat。
 // 不校验签名：这里断言的是令牌自身公开的有效期属性。
-func authTokenTTL(e *harness.Env, rememberMe bool) (time.Duration, error) {
-	login := simLoginAttempt(e, e.AdminUser, e.AdminPass, rememberMe).Expect(http.StatusOK)
+func authTokenTTL(e *harness.Env, keepLogin bool) (time.Duration, error) {
+	login := simLoginAttempt(e, e.AdminUser, e.AdminPass, keepLogin).Expect(http.StatusOK)
 	claims, err := harness.DecodeJWTPayload(login.DataString("token"))
 	if err != nil {
 		return 0, err

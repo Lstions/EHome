@@ -102,8 +102,8 @@ const run = async () => {
     // 资源时间线默认只保留 250 条，dev 下模块请求极易把 echarts 那条挤掉 ⇒
     // 柱状图（没有 defineExpose 探针，只能靠 getInstanceByDom）会「未取到实例」。放开上限。
     try { performance.setResourceTimingBufferSize(30000) } catch { /* 忽略 */ }
-    localStorage.setItem('token', 'audit-token')
-    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'audit', role: 'admin', nickname: '审计' }))
+    // 仅缓存非敏感用户信息（key 与 src/utils/authSession.ts 一致）；会话由 HttpOnly Cookie 承载
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'audit', email: '' }))
   })
 
   // ⚠ Playwright 路由按**注册逆序**匹配（后注册先检查）：
@@ -152,7 +152,7 @@ const run = async () => {
     r.fulfill({ status: 200, contentType: 'application/json', body: envelope(devicePayload) }),
   )
   await page.route('**/api/v1/account', (r) =>
-    r.fulfill({ status: 200, contentType: 'application/json', body: envelope({ id: 1, username: 'audit', role: 'admin', nickname: '审计' }) }),
+    r.fulfill({ status: 200, contentType: 'application/json', body: envelope({ id: 1, username: 'audit', email: '' }) }),
   )
 
   await page.goto(BASE + '/edge-device/' + DEVICE_ID, { waitUntil: 'domcontentloaded', timeout: 60000 })

@@ -1,7 +1,7 @@
 import axios, { type AxiosInstance, type AxiosError, type AxiosResponse } from 'axios'
-import { clearSessionCaches } from '@/utils/sessionCache'
 import { loginPath } from '@/utils/basePath'
 import { notifyServerBuild } from '@/stores/appUpdate'
+import { invalidateAuthSession } from '@/utils/authSession'
 
 interface ErrorEnvelope {
   code?: number | string
@@ -52,26 +52,25 @@ export function isApiErrorCode(error: unknown, errorCode: string): boolean {
 const apiBaseURL = import.meta.env.VITE_API_BASE_URL
   ? import.meta.env.VITE_API_BASE_URL
   : (import.meta.env.VITE_BASE_PATH ? import.meta.env.VITE_BASE_PATH.replace(/\/+$/, '') : '')
+
 const apiClient: AxiosInstance = axios.create({
   baseURL: apiBaseURL,
   timeout: 10000,
+  // 会话令牌在 HttpOnly Cookie 中，请求必须携带凭证（同源默认发送，跨源部署亦需开启）
+  withCredentials: true,
+  // CSRF：Cookie 认证的非安全方法要求该头（方案 §3.7）；全局默认头随实例下发
+  headers: { 'X-Requested-With': 'XMLHttpRequest' },
   // 不设置默认 Content-Type，让 axios 根据请求体自动处理
   // (FormData 需要浏览器自动生成 multipart/form-data + boundary)
 })
 
-// 请求拦截器 - 添加JWT Token
-apiClient.interceptors.request.use(
-  (config) => {
-    const token = localStorage.getItem('token') || sessionStorage.getItem('token')
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`
-    }
-    return config
-  },
-  (error) => {
-    return Promise.reject(error)
-  }
-)
+/** 登录相关端点的 401 属于凭据错误，不做会话清理/硬跳转（保留登录页内联错误提示） */
+const AUTH_LOGIN_PATHS = ['/api/v1/auth/login', '/api/v1/auth/login/2fa']
+
+export function isAuthLoginRequest(url: string): boolean {
+  const path = url.split('?')[0].replace(/\/+$/, '')
+  return AUTH_LOGIN_PATHS.some((endpoint) => path === endpoint || path.endsWith(endpoint))
+}
 
 /**
  * 读取响应头 `X-EHome-Build`（契约 §4.3「版本探测响应头」）。
@@ -97,7 +96,7 @@ function readBuildHeader(headers: unknown): string {
   return typeof raw === 'string' ? raw.trim() : ''
 }
 
-// 响应拦截器 - 统一错误处理
+// 响应拦截器 - 统一错误处理（请求拦截器不再注入 Authorization：令牌由 Cookie 自动携带）
 apiClient.interceptors.response.use(
   (response) => {
     // 通道 1：版本探测响应头（在解包 envelope 之前，且不阻塞返回值）。
@@ -113,21 +112,12 @@ apiClient.interceptors.response.use(
   },
   (error: AxiosError) => {
     const requestURL = error.config?.url || ''
-    const isLoginAttempt = requestURL.endsWith('/api/v1/auth/login')
-    const hasStoredSession = !!(localStorage.getItem('token') || sessionStorage.getItem('token'))
-    if (error.response?.status === 401 && hasStoredSession && !isLoginAttempt) {
-      // Only an authenticated request can prove that the current session is
-      // invalid. A 401 from the login endpoint is an expected credential
-      // failure; reloading /login would erase its inline error and can leave
-      // the application blank while the hard navigation is in progress.
-      clearSessionCaches()
-      localStorage.removeItem('token')
-      sessionStorage.removeItem('token')
-      // 硬跳转必须带原因。否则用户只会看到"又莫名其妙被踢回登录页"，无法区分
-      // 是会话过期（记住我到期 / 服务端吊销 / 改过密码）还是别的问题 ——
-      // 这正是「记住我"没生效"」最常见的真实原因：勾了，但那是 24h 的旧 token，
-      // 24 小时后就过期了，而页面从未解释过这一点。
-      // 登录页据 reason=session_expired 渲染明确文案。
+    if (error.response?.status === 401 && !isAuthLoginRequest(requestURL)) {
+      // 登录 / 2FA 端点的 401 是凭据错误：保留登录页内联提示，不清会话也不跳转，
+      // 否则硬跳转 /login 会抹掉用户刚看到的错误原因。
+      // 其它端点的 401 证明当前服务端会话失效：清本地会话态并硬跳登录页，
+      // 带 reason=session_expired 让登录页解释原因（30 天保持登录 / 2FA 可信设备语义）。
+      invalidateAuthSession('session_expired')
       if (window.location.pathname !== loginPath()) {
         // 纯字符串拼接而不是 new URL(...)：单元测试会替换 window.location（只保留
         // pathname/assign），此时 location.origin 可能不存在，new URL 会抛错。

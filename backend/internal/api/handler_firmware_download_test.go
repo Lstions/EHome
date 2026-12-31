@@ -35,6 +35,10 @@ func TestFirmwareDownloadTicketHandlerSignsURL(t *testing.T) {
 	}
 
 	r := gin.New()
+	// httptest.NewRequest 的 RemoteAddr 固定是 192.0.2.1；只有受信代理的 XFP 才会被采信。
+	if err := ConfigureTrustedProxies(r, "192.0.2.0/24"); err != nil {
+		t.Fatalf("configure trusted proxies: %v", err)
+	}
 	r.POST("/api/v1/firmwares/:id/download-ticket", firmwareDownloadTicketHandler(db))
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/firmwares/1/download-ticket", nil)
@@ -89,6 +93,10 @@ func TestFirmwareDownloadTicketHandlerNotFound(t *testing.T) {
 	db := testutil.OpenTestDB(t)
 
 	r := gin.New()
+	// httptest.NewRequest 的 RemoteAddr 固定是 192.0.2.1；只有受信代理的 XFP 才会被采信。
+	if err := ConfigureTrustedProxies(r, "192.0.2.0/24"); err != nil {
+		t.Fatalf("configure trusted proxies: %v", err)
+	}
 	r.POST("/api/v1/firmwares/:id/download-ticket", firmwareDownloadTicketHandler(db))
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/firmwares/999/download-ticket", nil)
@@ -105,6 +113,10 @@ func TestFirmwareDownloadTicketHandlerRejectsBadID(t *testing.T) {
 	db := testutil.OpenTestDB(t)
 
 	r := gin.New()
+	// httptest.NewRequest 的 RemoteAddr 固定是 192.0.2.1；只有受信代理的 XFP 才会被采信。
+	if err := ConfigureTrustedProxies(r, "192.0.2.0/24"); err != nil {
+		t.Fatalf("configure trusted proxies: %v", err)
+	}
 	r.POST("/api/v1/firmwares/:id/download-ticket", firmwareDownloadTicketHandler(db))
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/firmwares/not-a-number/download-ticket", nil)

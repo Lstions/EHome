@@ -19,13 +19,16 @@ var (
 )
 
 func ChangePassword(db *gorm.DB, userID uint, oldPassword, newPassword string) (models.User, error) {
-	if len(newPassword) < minimumPasswordLength || newPassword == oldPassword {
+	if newPassword == oldPassword {
 		return models.User{}, errors.New("new password does not satisfy policy")
 	}
 	var updated models.User
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var user models.User
 		if err := tx.Where("id = ? AND subject_key = ? AND retired_at IS NULL", userID, models.SystemAdminSubjectKey).First(&user).Error; err != nil {
+			return err
+		}
+		if err := ValidatePassword(user.Username, newPassword); err != nil {
 			return err
 		}
 		if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(oldPassword)) != nil {
@@ -57,6 +60,9 @@ func ChangePassword(db *gorm.DB, userID uint, oldPassword, newPassword string) (
 		if err := writeRevocationOutbox(tx, updated, "password_changed"); err != nil {
 			return err
 		}
+		if err := revokeSessionsTx(tx, updated.ID, "password_changed", now); err != nil {
+			return err
+		}
 		return audit.NewWriter(tx).Write(audit.Event{ActorType: "admin", ActorUserID: &updated.ID, ActorSnapshot: updated.Username, EventName: "auth.password.changed", Result: "success", TargetType: "account"})
 	})
 	return updated, err
@@ -69,13 +75,16 @@ func ChangePassword(db *gorm.DB, userID uint, oldPassword, newPassword string) (
 // existing sessions and writes the same durable revocation/audit evidence as
 // an authenticated password change.
 func ResetPasswordHostLocal(db *gorm.DB, newPassword string) (models.User, error) {
-	if len(newPassword) < 12 {
+	if len(newPassword) < PasswordMinLength || len(newPassword) > PasswordMaxBytes {
 		return models.User{}, errors.New("new password does not satisfy policy")
 	}
 	var updated models.User
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var user models.User
 		if err := tx.Where("subject_key = ? AND retired_at IS NULL AND enabled = ?", models.SystemAdminSubjectKey, true).First(&user).Error; err != nil {
+			return err
+		}
+		if err := ValidatePassword(user.Username, newPassword); err != nil {
 			return err
 		}
 		if user.SessionVersion >= math.MaxInt64 {
@@ -102,6 +111,9 @@ func ResetPasswordHostLocal(db *gorm.DB, newPassword string) (models.User, error
 			return err
 		}
 		if err := writeRevocationOutbox(tx, updated, "host_password_reset"); err != nil {
+			return err
+		}
+		if err := revokeSessionsTx(tx, updated.ID, "host_password_reset", now); err != nil {
 			return err
 		}
 		return audit.NewWriter(tx).Write(audit.Event{ActorType: "system", ActorSnapshot: "ehomectl", EventName: "auth.password.reset", Result: "success", TargetType: "account", TargetID: fmt.Sprint(updated.ID)})
@@ -131,6 +143,9 @@ func RevokeAllSessions(db *gorm.DB, userID uint, reason string) (models.User, er
 			return err
 		}
 		if err := writeRevocationOutbox(tx, updated, reason); err != nil {
+			return err
+		}
+		if err := revokeSessionsTx(tx, updated.ID, reason, time.Now().UTC()); err != nil {
 			return err
 		}
 		return audit.NewWriter(tx).Write(audit.Event{ActorType: "admin", ActorUserID: &updated.ID, ActorSnapshot: updated.Username, EventName: "auth.sessions.revoked", Result: "success", TargetType: "account", Metadata: map[string]interface{}{"reason": reason}})

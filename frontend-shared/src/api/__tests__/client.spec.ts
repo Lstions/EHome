@@ -1,12 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 // hoisted: factory 内部可以使用
-const { mockRequestHandler, mockResponseFulfilled, mockResponseRejected } = vi.hoisted(() => ({
-  mockRequestHandler: vi.fn(),
+const { mockRequestUse, mockResponseFulfilled, mockResponseRejected, createConfig, mockClearSessionCaches } = vi.hoisted(() => ({
+  mockRequestUse: vi.fn(),
   mockResponseFulfilled: vi.fn(),
   mockResponseRejected: vi.fn(),
-}))
-const { mockClearSessionCaches } = vi.hoisted(() => ({
+  createConfig: { current: null as any },
   mockClearSessionCaches: vi.fn(),
 }))
 
@@ -15,7 +14,7 @@ vi.mock('@/utils/sessionCache', () => ({ clearSessionCaches: mockClearSessionCac
 vi.mock('axios', () => {
   const instance = {
     interceptors: {
-      request: { use: (ok: any, _err: any) => mockRequestHandler.mockImplementation(ok) },
+      request: { use: (...args: any[]) => mockRequestUse(...args) },
       response: { use: (ok: any, err: any) => {
         mockResponseFulfilled.mockImplementation(ok)
         mockResponseRejected.mockImplementation(err)
@@ -23,56 +22,42 @@ vi.mock('axios', () => {
     },
   }
   return {
-    default: { create: () => instance, ...instance },
-    create: () => instance,
+    default: { create: (config: any) => { createConfig.current = config; return instance }, ...instance },
+    create: (config: any) => { createConfig.current = config; return instance },
   }
 })
 
 // import 在 mock 之后
 import apiClient, { ApiError, isApiErrorCode } from '../client'
+import { isAuthSessionInvalidated, resetAuthSessionState } from '@/utils/authSession'
 void apiClient // 触发模块加载 + 拦截器注册
 
 describe('apiClient 拦截器', () => {
   beforeEach(() => {
     localStorage.clear()
     sessionStorage.clear()
+    resetAuthSessionState()
   })
 
   afterEach(() => {
     vi.clearAllMocks()
+    vi.unstubAllEnvs()
   })
 
-  it('请求时自动附加 Authorization Bearer Token (from localStorage)', () => {
-    localStorage.setItem('token', 'test-jwt-123')
-    const handler = mockRequestHandler.getMockImplementation() as any
-    expect(handler).toBeDefined()
-    const config = { headers: {} as any }
-    const result = handler(config)
-    expect(result.headers.Authorization).toBe('Bearer test-jwt-123')
+  it('实例配置：withCredentials=true + 默认头 X-Requested-With: XMLHttpRequest + 无 Authorization 注入', () => {
+    expect(createConfig.current).toMatchObject({
+      withCredentials: true,
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    })
+    expect(createConfig.current.headers.Authorization).toBeUndefined()
+    // 请求拦截器已移除：不再从 localStorage/sessionStorage 读取 token 拼 Bearer
+    expect(mockRequestUse).not.toHaveBeenCalled()
   })
 
-  it('请求时也读取 sessionStorage 中的 Token', () => {
-    sessionStorage.setItem('token', 'session-jwt-456')
-    const handler = mockRequestHandler.getMockImplementation() as any
-    const config = { headers: {} as any }
-    const result = handler(config)
-    expect(result.headers.Authorization).toBe('Bearer session-jwt-456')
-  })
-
-  it('localStorage 优先于 sessionStorage', () => {
-    localStorage.setItem('token', 'local-priority')
-    sessionStorage.setItem('token', 'session-fallback')
-    const handler = mockRequestHandler.getMockImplementation() as any
-    const config = { headers: {} as any }
-    const result = handler(config)
-    expect(result.headers.Authorization).toBe('Bearer local-priority')
-  })
-
-  it('没有 Token 时不附加 Authorization', () => {
-    const handler = mockRequestHandler.getMockImplementation() as any
-    const config = { headers: {} as any }
-    const result = handler(config)
-    expect(result.headers.Authorization).toBeUndefined()
+  it('不再有 token 存储读取（即使 localStorage 残留旧 token 也不注入 Authorization）', () => {
+    localStorage.setItem('token', 'legacy-token')
+    expect(createConfig.current.headers.Authorization).toBeUndefined()
+    expect(mockRequestUse).not.toHaveBeenCalled()
   })
 
   it('业务 code 非 200 时 reject with message', async () => {
@@ -120,9 +105,10 @@ describe('apiClient 拦截器', () => {
     expect(handler({ data })).toEqual(data)
   })
 
-  it('已认证请求收到 HTTP 401 时清除 token 并跳 /login', async () => {
-    localStorage.setItem('token', 'expired')
-    sessionStorage.setItem('token', 'expired-session')
+  it('已认证请求收到 HTTP 401 时清会话（缓存用户/旧 token/会话缓存）并硬跳 /login?reason=session_expired', async () => {
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin', email: 'a@b' }))
+    localStorage.setItem('token', 'legacy-expired-token')
+    sessionStorage.setItem('token', 'legacy-expired-session-token')
 
     // happy-dom location.assign is read-only; replace location for this unit.
     const originalLocation = window.location
@@ -131,13 +117,15 @@ describe('apiClient 拦截器', () => {
     ;(window as any).location = { ...originalLocation, pathname: '/dashboard', assign }
 
     const handler = mockResponseRejected.getMockImplementation() as any
-    await expect(handler({ config: { url: '/api/v1/account' }, response: { status: 401 } })).rejects.toBeDefined()
+    const response = { status: 401, data: { message: 'session expired', error_code: 'SESSION_NOT_FOUND' } }
+    await expect(handler({ config: { url: '/api/v1/account' }, response })).rejects.toBeInstanceOf(ApiError)
 
+    expect(localStorage.getItem('user')).toBeNull()
     expect(localStorage.getItem('token')).toBeNull()
     expect(sessionStorage.getItem('token')).toBeNull()
     expect(mockClearSessionCaches).toHaveBeenCalledOnce()
-    // 2026-10-20：跳转必须带原因参数，否则用户只会看到"莫名其妙被踢出登录"，
-    // 并误以为「记住我」失效（实际是那个 token 本身过期了）。
+    expect(isAuthSessionInvalidated()).toBe(true)
+    // 硬跳转必须带原因参数：登录页据 reason=session_expired 渲染明确的过期说明
     expect(assign).toHaveBeenCalledWith('/login?reason=session_expired')
 
     // 还原
@@ -146,7 +134,7 @@ describe('apiClient 拦截器', () => {
 
   it('已认证请求收到 HTTP 401 时跳转带 VITE_BASE_PATH 前缀的登录页', async () => {
     vi.stubEnv('VITE_BASE_PATH', '/ehome-dev/')
-    localStorage.setItem('token', 'expired')
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin' }))
 
     const originalLocation = window.location
     delete (window as any).location
@@ -161,36 +149,57 @@ describe('apiClient 拦截器', () => {
 
     // 还原
     ;(window as any).location = originalLocation
-    vi.unstubAllEnvs()
   })
 
-  it('登录接口 HTTP 401 保留当前登录页和错误响应', async () => {
+  it.each(['/api/v1/auth/login', '/api/v1/auth/login/2fa'])('登录相关端点 %s 的 HTTP 401 不清会话、不跳转（内联错误）', async (url) => {
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin' }))
     const originalLocation = window.location
     delete (window as any).location
     const assign = vi.fn()
     ;(window as any).location = { ...originalLocation, pathname: '/login', assign }
 
     const handler = mockResponseRejected.getMockImplementation() as any
-    const response = { status: 401, data: { message: '用户名或密码错误' } }
-    await expect(handler({ config: { url: '/api/v1/auth/login' }, response, message: 'Request failed' })).rejects.toMatchObject({
+    const response = { status: 401, data: { message: '用户名或密码错误', error_code: 'INVALID_CREDENTIALS' } }
+    await expect(handler({ config: { url }, response, message: 'Request failed' })).rejects.toMatchObject({
       message: '用户名或密码错误',
       response,
     })
     expect(assign).not.toHaveBeenCalled()
     expect(mockClearSessionCaches).not.toHaveBeenCalled()
+    expect(isAuthSessionInvalidated()).toBe(false)
+    expect(localStorage.getItem('user')).not.toBeNull()
     ;(window as any).location = originalLocation
   })
 
-  it('非 401 HTTP 错误不跳 /login', async () => {
+  it('已在 /login 时收到非登录端点 401：清会话但不重复硬跳（避免刷新循环）', async () => {
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin' }))
     const originalLocation = window.location
     delete (window as any).location
-    ;(window as any).location = { ...originalLocation, href: '' }
+    const assign = vi.fn()
+    ;(window as any).location = { ...originalLocation, pathname: '/login', assign }
 
-    localStorage.setItem('token', 'still-valid')
     const handler = mockResponseRejected.getMockImplementation() as any
-    await expect(handler({ response: { status: 500, data: { message: 'Server Error' } } })).rejects.toThrow('Server Error')
-    expect(localStorage.getItem('token')).toBe('still-valid')
-    expect(window.location.href).toBe('')
+    await expect(handler({ config: { url: '/api/v1/account' }, response: { status: 401 } })).rejects.toBeDefined()
+    expect(assign).not.toHaveBeenCalled()
+    expect(mockClearSessionCaches).toHaveBeenCalledOnce()
+    expect(isAuthSessionInvalidated()).toBe(true)
+    ;(window as any).location = originalLocation
+  })
+
+  it('非 401 HTTP 错误不清会话、不跳 /login', async () => {
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin' }))
+    localStorage.setItem('token', 'legacy-still-valid')
+    const originalLocation = window.location
+    delete (window as any).location
+    const assign = vi.fn()
+    ;(window as any).location = { ...originalLocation, pathname: '/dashboard', assign }
+
+    const handler = mockResponseRejected.getMockImplementation() as any
+    await expect(handler({ config: { url: '/api/v1/account' }, response: { status: 500, data: { message: 'Server Error' } } })).rejects.toThrow('Server Error')
+    expect(localStorage.getItem('user')).not.toBeNull()
+    expect(isAuthSessionInvalidated()).toBe(false)
+    expect(assign).not.toHaveBeenCalled()
+    expect(mockClearSessionCaches).not.toHaveBeenCalled()
     ;(window as any).location = originalLocation
   })
 })

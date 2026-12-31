@@ -33,10 +33,10 @@ func TestHubDisconnectSubjectClosesOnlyMatchingSessions(t *testing.T) {
 
 func TestClientSessionValidRequiresSubjectVersionAndExpiry(t *testing.T) {
 	hub := NewHub()
-	hub.SetSessionValidator(func(subjectID uint, version int64) bool {
-		return subjectID == 7 && version == 3
+	hub.SetSessionValidator(func(sessionID string, subjectID uint, version int64) bool {
+		return sessionID == "sid-valid" && subjectID == 7 && version == 3
 	})
-	valid := &Client{hub: hub, SubjectID: 7, SessionVersion: 3, ExpiresAt: time.Now().Add(time.Minute)}
+	valid := &Client{hub: hub, SubjectID: 7, SessionID: "sid-valid", SessionVersion: 3, ExpiresAt: time.Now().Add(time.Minute)}
 	if !valid.SessionValid() {
 		t.Fatal("valid session rejected")
 	}

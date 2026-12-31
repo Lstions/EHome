@@ -40,8 +40,8 @@ vi.mock('@/stores/ui', () => ({
 vi.mock('@/stores/websocket', () => ({
   useWebSocketStore: () => ({
     connected: false, connect: vi.fn(), disconnect: vi.fn(), isAuthenticated: true,
-    sessionInvalidated: false, isCurrentTokenInvalidated: () => false, authInvalidationNonce: 0,
-    reconnectWithFreshToken: vi.fn(), subscribe: vi.fn(() => vi.fn()), onConnected: vi.fn(() => vi.fn()),
+    sessionInvalidated: false, isCurrentSessionInvalidated: () => false, authInvalidationNonce: 0,
+    reconnectWithFreshSession: vi.fn(), subscribe: vi.fn(() => vi.fn()), onConnected: vi.fn(() => vi.fn()),
   }),
 }))
 vi.mock('@/stores/node', () => ({ useNodeStore: () => ({ fetchNodes: vi.fn(() => Promise.resolve()) }) }))

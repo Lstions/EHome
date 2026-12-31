@@ -21,13 +21,16 @@ vi.mock('@/utils/loginLockout', () => ({
 // Mock user store
 const mockLogin = vi.fn()
 const mockRecordLoginFailure = vi.fn(() => ({ locked: false, attempts: 1, remainingSeconds: 0 }))
+const mockVerifyMfa = vi.fn()
+const mockCancelMfa = vi.fn()
 vi.mock('@/stores/user', () => ({
   useUserStore: () => ({
     login: mockLogin,
+    verifyMfa: mockVerifyMfa,
+    cancelMfa: mockCancelMfa,
     recordLoginFailure: mockRecordLoginFailure,
     isLoggedIn: false,
     userInfo: null,
-    token: '',
   }),
 }))
 
@@ -70,11 +73,17 @@ vi.mock('@/utils/prefetch', () => ({
 }))
 
 describe('Login.vue', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     localStorage.clear()
     sessionStorage.clear()
+    // 前序用例（锁定提示）会把 getRemainingLockSeconds 改成 300 且 clearAllMocks 不复位实现；
+    // 这里恢复 0，避免后续登录/2FA 用例被残留锁定状态拦截。
+    const { getRemainingLockSeconds } = await import('@/utils/loginLockout')
+    vi.mocked(getRemainingLockSeconds).mockReturnValue(0)
+    // P0-B 用例会覆盖 mockPush 的 implementation（挂起/拒绝），同样需要复位。
+    mockPush.mockReset()
   })
 
   // 必须先于本文件中任何其他 mount(Login) 执行：mock 工厂在本文件内每个模块
@@ -255,5 +264,151 @@ describe('Login.vue', () => {
     const version = wrapper.find('.version')
     expect(version.exists()).toBe(true)
     expect(version.text()).toMatch(/^v/)
+  })
+
+  // ── 2FA 登录步骤（2026-12-31 鉴权增强）────────────────────────
+
+  it('2FA：login 返回 mfaRequired 时同页进入验证码步骤，提交验证码后进入系统', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    mockVerifyMfa.mockResolvedValue(undefined)
+    const wrapper = mount(Login)
+    await flushPromises()
+
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', true)
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="mfa-step"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('两步验证')
+    expect(wrapper.text()).toContain('验证有效期剩余 05:00')
+    expect(mockPush).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="mfa-code"]').setValue('123456')
+    await wrapper.find('[data-testid="mfa-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(mockVerifyMfa).toHaveBeenCalledWith('123456')
+    expect(mockPush).toHaveBeenCalledWith('/dashboard')
+    wrapper.unmount()
+  })
+
+  it('2FA：验证码错误时停留在验证步骤并显示服务端错误', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    mockVerifyMfa.mockRejectedValue(Object.assign(new Error('验证码错误'), { errorCode: 'MFA_INVALID_CODE', status: 401 }))
+    const wrapper = mount(Login)
+    await flushPromises()
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', false)
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.find('[data-testid="mfa-code"]').setValue('000000')
+    await wrapper.find('[data-testid="mfa-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="mfa-step"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('验证码错误')
+    expect(mockPush).not.toHaveBeenCalled()
+    expect(mockCancelMfa).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('2FA：挑战过期时给出明确文案并回到密码步骤（cancelMfa + 关闭验证步骤）', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    mockVerifyMfa.mockRejectedValue(Object.assign(new Error('expired'), { errorCode: 'MFA_CHALLENGE_EXPIRED', status: 410 }))
+    const wrapper = mount(Login)
+    await flushPromises()
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', false)
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.find('[data-testid="mfa-code"]').setValue('123456')
+    await wrapper.find('[data-testid="mfa-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(mockCancelMfa).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="mfa-step"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('验证已过期')
+    expect(wrapper.text()).toContain('重新输入用户名和密码')
+    wrapper.unmount()
+  })
+
+  it('2FA：挑战锁定（MFA_CHALLENGE_LOCKED）时给出明确文案并回到密码步骤', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    mockVerifyMfa.mockRejectedValue(Object.assign(new Error('locked'), { errorCode: 'MFA_CHALLENGE_LOCKED', status: 429 }))
+    const wrapper = mount(Login)
+    await flushPromises()
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', false)
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.find('[data-testid="mfa-code"]').setValue('123456')
+    await wrapper.find('[data-testid="mfa-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(mockCancelMfa).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="mfa-step"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('验证码错误次数过多')
+    wrapper.unmount()
+  })
+
+  it('2FA：切换到恢复码模式后接受恢复码格式（非 6 位数字）', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    mockVerifyMfa.mockResolvedValue(undefined)
+    const wrapper = mount(Login)
+    await flushPromises()
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', false)
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.find('[data-testid="mfa-mode-toggle"]').trigger('click')
+    await nextTick()
+    expect(wrapper.text()).toContain('请输入一个恢复码')
+    await wrapper.find('[data-testid="mfa-code"]').setValue('AAAAA-BBBBB')
+    await wrapper.find('[data-testid="mfa-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(mockVerifyMfa).toHaveBeenCalledWith('AAAAA-BBBBB')
+    expect(mockPush).toHaveBeenCalledWith('/dashboard')
+    wrapper.unmount()
+  })
+
+  it('2FA：TOTP 模式下非 6 位数字不发起验证请求', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    const wrapper = mount(Login)
+    await flushPromises()
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', false)
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.find('[data-testid="mfa-code"]').setValue('12ab')
+    await wrapper.find('[data-testid="mfa-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(mockVerifyMfa).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('请输入 6 位数字验证码')
+    wrapper.unmount()
+  })
+
+  it('2FA：点击返回密码登录清理挑战并回到表单', async () => {
+    mockLogin.mockResolvedValue({ mfaRequired: true, expiresIn: 300 })
+    const wrapper = mount(Login)
+    await flushPromises()
+    wrapper.findComponent({ name: 'LoginForm' }).vm.$emit('success', 'admin', 'pass', false)
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.find('[data-testid="mfa-back"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(mockCancelMfa).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="mfa-step"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

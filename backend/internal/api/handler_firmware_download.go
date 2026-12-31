@@ -40,11 +40,8 @@ type FirmwareDownloadTicket struct {
 // X-Forwarded-Proto 补齐 scheme）。
 func requestBaseURL(c *gin.Context) string {
 	scheme := "http"
-	if c.Request.TLS != nil {
+	if requestIsHTTPS(c) {
 		scheme = "https"
-	}
-	if proto := c.GetHeader("X-Forwarded-Proto"); proto == "http" || proto == "https" {
-		scheme = proto
 	}
 	return scheme + "://" + c.Request.Host
 }

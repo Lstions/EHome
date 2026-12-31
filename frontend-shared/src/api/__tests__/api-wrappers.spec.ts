@@ -23,11 +23,28 @@ describe('authApi', () => {
     sessionStorage.clear()
   })
 
-  it('login posts to /api/v1/auth/login and unwraps .data', async () => {
-    const loginData = { token: 'jwt-1', user: { id: 1, username: 'admin', email: 'a@b', role: 'admin' } }
+  it('login posts keepLogin to /api/v1/auth/login and unwraps .data', async () => {
+    const loginData = {
+      token: 'jwt-1',
+      user: { id: 1, username: 'admin', email: 'a@b' },
+      session: { kind: 'keep_login', trusted: false, expires_at: '2027-01-30T08:00:00Z' },
+    }
     mockClient.post.mockResolvedValue({ data: loginData })
-    const result = await authApi.login({ username: 'admin', password: '123' })
-    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/auth/login', { username: 'admin', password: '123' })
+    const result = await authApi.login({ username: 'admin', password: 'secret', keepLogin: true })
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/auth/login', { username: 'admin', password: 'secret', keepLogin: true })
+    expect(result).toEqual(loginData)
+  })
+
+  it('login2fa posts {mfa_token, code} to /api/v1/auth/login/2fa and unwraps .data', async () => {
+    const challenge = 'challenge-value'
+    const loginData = {
+      token: 'jwt-2',
+      user: { id: 1, username: 'admin', email: 'a@b' },
+      session: { kind: 'trusted', trusted: true, expires_at: null },
+    }
+    mockClient.post.mockResolvedValue({ data: loginData })
+    const result = await authApi.login2fa(challenge, '123456')
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/auth/login/2fa', { mfa_token: challenge, code: '123456' })
     expect(result).toEqual(loginData)
   })
 
@@ -37,24 +54,70 @@ describe('authApi', () => {
     expect(mockClient.post).toHaveBeenCalledWith('/api/v1/auth/logout', {})
   })
 
+  it('logoutAll posts to /api/v1/account/logout-all', async () => {
+    mockClient.post.mockResolvedValue(undefined)
+    await authApi.logoutAll()
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/account/logout-all', {})
+  })
+
+  it('sessions gets /api/v1/account/sessions and unwraps items', async () => {
+    const items = [{ id: 's1', current: true, kind: 'trusted', login_method: 'password_2fa', ip: '1.2.3.4', user_agent: 'UA', created_at: 't0', last_seen_at: 't1', expires_at: null }]
+    mockClient.get.mockResolvedValue({ data: { items } })
+    const result = await authApi.sessions()
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/account/sessions')
+    expect(result).toEqual(items)
+  })
+
+  it('revokeSession deletes the encoded session id', async () => {
+    mockClient.delete.mockResolvedValue(undefined)
+    await authApi.revokeSession('a/b+c')
+    expect(mockClient.delete).toHaveBeenCalledWith('/api/v1/account/sessions/a%2Fb%2Bc')
+  })
+
+  it('mfaStatus gets /api/v1/account/2fa', async () => {
+    const status = { enabled: true, confirmed_at: '2026-12-31T00:00:00Z', recovery_codes_remaining: 9 }
+    mockClient.get.mockResolvedValue({ data: status })
+    const result = await authApi.mfaStatus()
+    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/account/2fa')
+    expect(result).toEqual(status)
+  })
+
+  it('mfaSetup posts {password} to /api/v1/account/2fa/setup', async () => {
+    const setup = { secret: 'BASE32SECRET', otpauth_uri: 'otpauth://totp/EHomeSystem:admin?secret=BASE32SECRET', expires_at: '2026-12-31T00:10:00Z' }
+    mockClient.post.mockResolvedValue({ data: setup })
+    const result = await authApi.mfaSetup('current-pass')
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/account/2fa/setup', { password: 'current-pass' })
+    expect(result).toEqual(setup)
+  })
+
+  it('mfaEnable posts {code} and returns recovery_codes', async () => {
+    mockClient.post.mockResolvedValue({ data: { recovery_codes: ['AAAAA-BBBBB', 'CCCCC-DDDDD'] } })
+    const codes = await authApi.mfaEnable('123456')
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/account/2fa/enable', { code: '123456' })
+    expect(codes).toEqual(['AAAAA-BBBBB', 'CCCCC-DDDDD'])
+  })
+
+  it('mfaDisable posts {password, code}', async () => {
+    mockClient.post.mockResolvedValue(undefined)
+    await authApi.mfaDisable({ password: 'pw', code: '123456' })
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/account/2fa/disable', { password: 'pw', code: '123456' })
+  })
+
+  it('mfaRegenerateRecoveryCodes posts {password, code} and returns recovery_codes', async () => {
+    mockClient.post.mockResolvedValue({ data: { recovery_codes: ['EEEEE-FFFFF'] } })
+    const codes = await authApi.mfaRegenerateRecoveryCodes({ password: 'pw', code: '654321' })
+    expect(mockClient.post).toHaveBeenCalledWith('/api/v1/account/2fa/recovery-codes/regenerate', { password: 'pw', code: '654321' })
+    expect(codes).toEqual(['EEEEE-FFFFF'])
+  })
+
   it('不再暴露 reauthenticate 包装（2026-11-15 用户裁定：危险操作只保留二次点击确认）', () => {
     // 反向判据：整个应用不再有「输入密码后重验证再重跑」的 API 入口。
     // 身份类接口（login / logout / changePassword）不受影响，仍在下面各自用例里钉住。
     expect('reauthenticate' in authApi, '密码二次确认接口又被加回来了').toBe(false)
   })
 
-  it('getToken reads from localStorage first', () => {
-    localStorage.setItem('token', 'local-token')
-    expect(authApi.getToken()).toBe('local-token')
-  })
-
-  it('getToken falls back to sessionStorage', () => {
-    sessionStorage.setItem('token', 'session-token')
-    expect(authApi.getToken()).toBe('session-token')
-  })
-
-  it('getToken returns empty string when no token', () => {
-    expect(authApi.getToken()).toBe('')
+  it('不再暴露 getToken（令牌仅存在 HttpOnly Cookie，前端不可见）', () => {
+    expect('getToken' in authApi, 'token 读取接口不应保留').toBe(false)
   })
 })
 

@@ -22,7 +22,7 @@ func TestSessionTokenRoundTripAndDatabaseValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	token, err := SignSessionToken(user, []byte("test-secret-at-least-32-bytes-long"), time.Hour)
+	token, err := SignSessionToken(user, "session-test-1", []byte("test-secret-at-least-32-bytes-long"), time.Hour, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestSessionTokenRoundTripAndDatabaseValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claims.Subject != "1" || claims.SessionVersion != 3 || claims.ID == "" {
+	if claims.Subject != "1" || claims.SessionVersion != 3 || claims.SessionID != "session-test-1" || claims.ID == "" {
 		t.Fatalf("unexpected claims: %+v", claims)
 	}
 	validated, err := ValidateSessionClaims(db, claims)

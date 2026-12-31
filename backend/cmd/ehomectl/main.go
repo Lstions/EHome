@@ -65,7 +65,7 @@ func main() {
 }
 
 func usage() {
-	fatal("usage: ehomectl auth <bootstrap-database|create-initialization-token|reset-password>\n" +
+	fatal("usage: ehomectl auth <bootstrap-database|create-initialization-token|reset-2fa|reset-password>\n" +
 		"       ehomectl retire-logical-device\n" +
 		retireUsageLine() +
 		firmwareUsage + "\n" +
@@ -167,6 +167,12 @@ func runAuth() {
 			fatal(err.Error())
 		}
 		fmt.Println(credential)
+	case "reset-2fa":
+		updated, err := authservice.Reset2FAHostLocal(db)
+		if err != nil {
+			fatal(err.Error())
+		}
+		fmt.Printf("2fa reset for system administrator id=%d username=%q; all sessions revoked\n", updated.ID, updated.Username)
 	case "reset-password":
 		password := os.Getenv("EHOME_NEW_ADMIN_PASSWORD")
 		_ = os.Unsetenv("EHOME_NEW_ADMIN_PASSWORD")

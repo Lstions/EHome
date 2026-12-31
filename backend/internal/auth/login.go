@@ -13,6 +13,14 @@ import (
 
 var ErrInvalidCredentials = errors.New("invalid credentials")
 
+// VerifyPassword 校验给定用户的密码（2FA 管理操作等需要当前密码确认时使用）。
+func VerifyPassword(user models.User, password string) error {
+	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
+		return ErrInvalidCredentials
+	}
+	return nil
+}
+
 func AuthenticateSingleUser(db *gorm.DB, username, password string) (models.User, error) {
 	state, err := models.LoadAuthState(db)
 	if err != nil || state.State != models.AuthStateInitialized {

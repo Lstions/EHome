@@ -139,9 +139,10 @@ func seedSessionForHTTPOp(t *testing.T, db *gorm.DB) string {
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
-	token, err := authservice.SignSessionToken(user, e2eJWTSecret(), time.Hour)
+	sessionSvc := authservice.NewSessionService(db, e2eJWTSecret())
+	token, _, err := sessionSvc.Issue(user, authservice.SessionCreateOptions{Kind: models.SessionKindStandard, LoginMethod: "password"})
 	if err != nil {
-		t.Fatalf("sign session token: %v", err)
+		t.Fatalf("issue session token: %v", err)
 	}
 	return token
 }

@@ -9,10 +9,10 @@
     <!--
       autocomplete 必须显式声明（Element Plus 默认给 el-input 下发 autocomplete="off"）：
       登录表单是浏览器密码管理器的**主战场**，"off" 会让浏览器既不保存也不回填，
-      与「记住我」的语义直接冲突。这里按 HTML 规范给语义值：
+      与「保持登录」的语义直接冲突。这里按 HTML 规范给语义值：
         · username        → 浏览器识别为账号字段
         · current-password→ 登录场景（而非 new-password 的注册/改密场景）
-      这两项与下面的应用内「记住我」互补：应用内记住的是"勾选+用户名"，
+      这两项与下面的应用内「保持登录」互补：应用内记住的是"勾选+用户名"，
       浏览器记住的是"凭据"，任一侧生效都能减少重复输入。
     -->
     <el-form-item label="用户名" prop="username">
@@ -46,13 +46,17 @@
     </el-form-item>
 
     <el-form-item>
-      <div style="display: flex; justify-content: space-between; width: 100%; align-items: center;">
+      <div class="login-options">
         <!--
-          ⚠ 不要写 label="记住我"：Element Plus 2.6+ 起 label 作**显示文本**已弃用
+          ⚠ 不要写 label="保持登录"：Element Plus 2.6+ 起 label 作**显示文本**已弃用
           （它的语义变成了"选中值"），控制台会报弃用告警且未来版本会改变行为。
           显示文本走默认插槽。
+          2026-12-31 鉴权增强：原「记住我」改为「保持登录」（keepLogin，30 天绝对过期）。
         -->
-        <el-checkbox v-model="form.rememberMe" name="rememberMe" :disabled="disabled">记住我</el-checkbox>
+        <div class="login-options__keep">
+          <el-checkbox v-model="form.keepLogin" name="keepLogin" :disabled="disabled">保持登录</el-checkbox>
+          <span class="keep-login-hint">勾选后 30 天内无需重新登录</span>
+        </div>
         <!-- 忘记密码入口（占位，指向管理员联系提示） -->
         <!-- Element Plus 2.14.3：underline 的布尔形态已弃用（触发 ElementPlusError 告警）。
              `:underline="false"` 与 `underline="never"` 语义等价（link.vue:34-36 的
@@ -90,14 +94,14 @@
 import { ref, reactive, onMounted } from 'vue'
 import { User, Lock } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
-import { isRemembered, getRememberedUsername } from '@/utils/loginPreference'
+import { isKeepLogin, getRememberedUsername } from '@/utils/loginPreference'
 
 defineProps<{
   disabled?: boolean
 }>()
 
 const emit = defineEmits<{
-  (e: 'success', username: string, password: string, rememberMe: boolean): void
+  (e: 'success', username: string, password: string, keepLogin: boolean): void
   (e: 'error', error: any): void
 }>()
 
@@ -113,7 +117,7 @@ const showForgotTip = ref(false)
 const form = reactive({
   username: getRememberedUsername(),
   password: '',
-  rememberMe: isRemembered(),
+  keepLogin: isKeepLogin(),
 })
 
 // 保持与 localStorage 的最终一致性：组件挂载时再对齐一次。
@@ -122,16 +126,16 @@ const form = reactive({
 // 这一步只兜"外部改过偏好"的边界，不覆盖用户已输入的密码。
 onMounted(() => {
   if (!form.username) form.username = getRememberedUsername()
-  form.rememberMe = isRemembered()
+  form.keepLogin = isKeepLogin()
 })
 
 const rules: FormRules = {
   username: [
     { required: true, message: '请输入用户名', trigger: 'blur' },
   ],
+  // 登录校验只保留必填：不再要求最小长度，避免阻塞存量短密码（密码策略由服务端统一执行）
   password: [
     { required: true, message: '请输入密码', trigger: 'blur' },
-    { min: 6, message: '密码长度至少6位', trigger: 'blur' },
   ],
 }
 
@@ -141,7 +145,7 @@ const handleSubmit = async () => {
   await formRef.value.validate((valid) => {
     if (valid) {
       loading.value = true
-      emit('success', form.username, form.password, form.rememberMe)
+      emit('success', form.username, form.password, form.keepLogin)
     }
   })
 }
@@ -157,3 +161,24 @@ defineExpose({
   },
 })
 </script>
+
+<style scoped>
+.login-options {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.login-options__keep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.keep-login-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+</style>

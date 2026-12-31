@@ -41,7 +41,7 @@
       <el-input
         v-model="form.password"
         type="password"
-        placeholder="至少 8 位"
+        placeholder="请输入管理员密码"
         :prefix-icon="Lock"
         autocomplete="new-password"
         show-password
@@ -49,6 +49,7 @@
         size="large"
         :disabled="disabled"
       />
+      <div class="field-help">密码长度需为 12–72 字节，且不能与用户名相同。</div>
     </el-form-item>
 
     <el-form-item label="确认密码" prop="confirmPassword">
@@ -98,6 +99,7 @@ import { reactive, ref } from 'vue'
 import { Key, Lock, Message, User } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
 import type { InitializeRequest } from '@/api/auth'
+import { validateNewPassword } from '@/utils/passwordPolicy'
 
 defineProps<{
   disabled?: boolean
@@ -130,7 +132,17 @@ const rules: FormRules = {
   username: [{ required: true, message: '请输入管理员用户名', trigger: 'blur' }],
   password: [
     { required: true, message: '请输入管理员密码', trigger: 'blur' },
-    { min: 8, message: '管理员密码至少 8 位', trigger: 'blur' },
+    {
+      validator: (_rule: unknown, value: string, callback: (error?: Error) => void) => {
+        const policyError = validateNewPassword(String(value ?? ''), form.username)
+        if (policyError) {
+          callback(new Error(policyError))
+          return
+        }
+        callback()
+      },
+      trigger: 'blur',
+    },
   ],
   confirmPassword: [
     { required: true, message: '请确认管理员密码', trigger: 'blur' },

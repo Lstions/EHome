@@ -134,14 +134,20 @@ func main() {
 	maintenanceEngine := api.NewMaintenanceEngine(api.MaintenanceSourceFunc(func() api.MaintenanceSnapshot {
 		return maintenanceSnapshotFromTracker(startupTracker)
 	}), staticDir)
+	if err := api.ConfigureTrustedProxiesFromEnv(maintenanceEngine); err != nil {
+		logger.Fatalf("invalid EHOME_TRUSTED_PROXIES: %v", err)
+	}
 
 	// rootHandler: nil 全量引擎 ⇒ 维护引擎；SetEngine 一次原子写入 ⇒ 全量引擎。
 	// 绝不在 Serve 期间 AddRoute（gin 的路由树没有读锁，那是数据竞争）。
 	rootHandler := api.NewRootHandler(maintenanceEngine)
 
 	srv := &http.Server{
-		Addr:    cfg.APIAddr(),
-		Handler: rootHandler,
+		Addr:              cfg.APIAddr(),
+		Handler:           rootHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	// 2026-11-14：维护页**恒开**（删除 EHOME_STARTUP_MAINTENANCE_PAGE 与「先做完再监听」
@@ -531,14 +537,7 @@ func main() {
 	}
 
 	wsHub := websocket.NewHub()
-	wsHub.SetSessionValidator(func(subjectID uint, version int64) bool {
-		var user models.User
-		if err := db.Where("id = ? AND subject_key = ? AND retired_at IS NULL AND enabled = ?", subjectID, models.SystemAdminSubjectKey, true).First(&user).Error; err != nil {
-			return false
-		}
-		state, err := models.LoadAuthState(db)
-		return err == nil && state.State == models.AuthStateInitialized && user.SessionVersion == version
-	})
+	wsHub.SetSessionValidator(api.NewSessionValidator(db))
 	go wsHub.Run()
 
 	// 边缘设备 1Hz 状态快照通道（internal/livedevices）：
@@ -557,6 +556,20 @@ func main() {
 		wsHub.DisconnectSubject(subjectID)
 	})
 	go outboxProcessor.Run(outboxContext, time.Second)
+
+	// 每小时清理过期会话/挑战（trusted 会话不过期；仅清理很久以前已过期/已撤销的行）。
+	go func() {
+		sessionSvc := api.NewSessionService(db)
+		mfaSvc := api.NewMFAService(db)
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			now := time.Now()
+			_ = sessionSvc.Prune(now)
+			_ = mfaSvc.Prune(now)
+			<-ticker.C
+		}
+	}()
 
 	// M-1（方案 T-1.2）：固件下载票据在 OtaCmd 发送时刻现签 —— 上传时写死的票
 	// 只有 30 分钟寿命，比任务寿命短，隔天再升级必然 401（DEF-2）。
@@ -1036,6 +1049,9 @@ func main() {
 	// 维护引擎应答；装配完成后 rootHandler.SetEngine(r) 一次性原子切到本引擎。
 	r := gin.New()
 	r.Use(gin.Recovery())
+	if err := api.ConfigureTrustedProxiesFromEnv(r); err != nil {
+		logger.Fatalf("invalid EHOME_TRUSTED_PROXIES: %v", err)
+	}
 	// Gzip compression for API responses (20MB JSON → ~3MB).
 	// /metrics and /api/v1/metrics/prometheus are excluded: promhttp.Handler()
 	// performs its own gzip negotiation and emits its own gzip framing, so
@@ -1064,6 +1080,13 @@ func main() {
 	// 既允许任何来源的浏览器访问，也保留凭据（Cookie/Authorization）传递。
 	// 跨源部署时浏览器默认**不把自定义响应头暴露给 JS**：ExposeHeaders 不列
 	// X-EHome-Build，前端 axios 就永远读不到它，秒级更新通道只在同源部署下有效（§6.4）。
+	if len(allowedOrigins) > 0 && !api.IsDevelopmentMode() {
+		for _, origin := range allowedOrigins {
+			if origin == "*" {
+				logger.Fatalf("EHOME_ALLOWED_ORIGINS must not contain * outside development mode")
+			}
+		}
+	}
 	if len(allowedOrigins) > 0 {
 		r.Use(cors.New(cors.Config{
 			AllowOrigins:     allowedOrigins,

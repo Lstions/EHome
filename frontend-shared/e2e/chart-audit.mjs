@@ -68,8 +68,8 @@ const run = async () => {
   page.on('pageerror', (e) => errors.push(String(e).slice(0, 200)))
 
   await page.addInitScript(() => {
-    localStorage.setItem('token', 'audit-token')
-    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'audit', role: 'admin', nickname: '审计' }))
+    // 仅缓存非敏感用户信息（key 与 src/utils/authSession.ts 一致）；会话由 HttpOnly Cookie 承载
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'audit', email: '' }))
   })
 
   // catch-all 必须先注册：Playwright 路由按**注册逆序**匹配，后注册的优先。
@@ -123,7 +123,7 @@ const run = async () => {
     r.fulfill({ status: 200, contentType: 'application/json', body: envelope(devicePayload) }),
   )
   await page.route('**/api/v1/account', (r) =>
-    r.fulfill({ status: 200, contentType: 'application/json', body: envelope({ id: 1, username: 'audit', role: 'admin', nickname: '审计' }) }),
+    r.fulfill({ status: 200, contentType: 'application/json', body: envelope({ id: 1, username: 'audit', email: '' }) }),
   )
 
   await page.goto(BASE + '/edge-device/' + DEVICE_ID, { waitUntil: 'domcontentloaded', timeout: 60000 })

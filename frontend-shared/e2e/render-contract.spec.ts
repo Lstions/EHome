@@ -103,11 +103,11 @@ const SENSOR_FIELDS = {
   truncated: false,
 }
 
-/** 注入已登录会话（token 只是字符串标记；本门禁所有 API 都被 route 拦截）。 */
+/** 注入已登录会话的非敏感 user 缓存（Cookie 会话由同源 route 拦截的 /account 确认）。 */
 async function seedSession(page: Page) {
   await page.addInitScript(() => {
-    localStorage.setItem('token', 'uiux-render-token')
-    localStorage.setItem('username', 'admin')
+    // 与 src/utils/authSession.ts 的 CACHED_USER_KEY 保持一致；前端不再存储任何令牌
+    localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin', email: '' }))
   })
 }
 
@@ -116,6 +116,8 @@ async function mockAPI(page: Page) {
     const url = route.request().url()
     const json = (data: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: ENVELOPE(data) })
 
+    // 路由守卫冷启动会话探测（GET /api/v1/account）：模拟服务端返回当前管理员
+    if (url.endsWith('/api/v1/account')) return json({ id: 1, username: 'admin', email: '' })
     if (/\/api\/v1\/source-groups\/\d+\/(health|failover-logs)/.test(url)) return json([])
     if (url.includes('/api/v1/source-groups')) return json(SOURCE_GROUPS)
     if (url.includes('/api/v1/data-sources/failover-logs')) return json([])

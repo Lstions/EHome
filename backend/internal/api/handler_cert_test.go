@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	authservice "ehome/backend/internal/auth"
 	"ehome/backend/internal/certmgr"
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/nodemgr"
@@ -93,16 +92,14 @@ func newCertAPIEnvWithOptions(t *testing.T, withManager bool, opts certmgr.Optio
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
-	token, err := authservice.SignSessionToken(user, jwtSecret, time.Hour)
-	if err != nil {
-		t.Fatalf("sign token: %v", err)
-	}
+	token := issueSessionForTest(t, db, user)
 	node := models.Node{NodeID: "cert-api-node", Name: "cert api node", Status: "online"}
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatalf("seed node: %v", err)
 	}
 	pub := &certAPIPublisher{}
 	var mgr *certmgr.Manager
+	var err error
 	if withManager {
 		mgr, err = certmgr.NewManager(db, pub, opts)
 		if err != nil {

@@ -139,11 +139,11 @@ func All() []Scenario {
 
 // simLoginAttempt 发一次登录请求并原样返回响应（不做任何断言）：
 // 有些场景恰恰要证明"这次登录必须失败"。
-func simLoginAttempt(e *harness.Env, username, password string, rememberMe bool) *harness.Response {
+func simLoginAttempt(e *harness.Env, username, password string, keepLogin bool) *harness.Response {
 	return e.NewSession().Post("/api/v1/auth/login", map[string]any{
-		"username":   username,
-		"password":   password,
-		"rememberMe": rememberMe,
+		"username":  username,
+		"password":  password,
+		"keepLogin": keepLogin,
 	})
 }
 

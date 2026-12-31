@@ -15,7 +15,7 @@ import (
 
 var ErrSystemNotUninitialized = errors.New("system is not available for initialization")
 
-const minimumPasswordLength = 8
+const minimumPasswordLength = PasswordMinLength
 
 type InitializeRequest struct {
 	Credential string
@@ -102,8 +102,11 @@ func InitializeSystem(db *gorm.DB, request InitializeRequest) (models.User, erro
 }
 
 func validateInitializationInput(username, password string) error {
-	if strings.TrimSpace(username) == "" || len(password) < minimumPasswordLength {
-		return errors.New("username and a password of at least 8 characters are required")
+	if strings.TrimSpace(username) == "" {
+		return errors.New("username is required")
+	}
+	if err := ValidatePassword(strings.TrimSpace(username), password); err != nil {
+		return err
 	}
 	return nil
 }

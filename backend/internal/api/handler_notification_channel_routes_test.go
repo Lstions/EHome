@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	authservice "ehome/backend/internal/auth"
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/nodemgr"
 	"ehome/backend/internal/notify"
@@ -41,11 +40,7 @@ func seedInitializedAdminSession(t *testing.T, db *gorm.DB) string {
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatalf("造 user 失败: %v", err)
 	}
-	token, err := authservice.SignSessionToken(user, jwtSecret, time.Hour)
-	if err != nil {
-		t.Fatalf("签发会话令牌失败: %v", err)
-	}
-	return token
+	return issueSessionForTest(t, db, user)
 }
 
 func bodyReader(body string) io.Reader {

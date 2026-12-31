@@ -39,13 +39,13 @@ test.describe('SN-3001 开发实机控制', () => {
     expect(commandID).toMatch(/^[0-9a-f-]{36}$/)
     expect(createRequests).toHaveLength(1)
 
-    const token = await page.evaluate(() => localStorage.getItem('token') || sessionStorage.getItem('token') || '')
+    // 会话由 HttpOnly Cookie 承载：页面内同源 fetch 自动携带，不再读取/拼接 token
     await expect.poll(async () => {
-      return page.evaluate(async ({ id, authToken }) => {
-        const response = await fetch(`/api/v1/device-operations/${id}`, { headers: { Authorization: `Bearer ${authToken}` } })
+      return page.evaluate(async ({ id }) => {
+        const response = await fetch(`/api/v1/device-operations/${id}`)
         const body = await response.json()
         return { http: response.status, status: body?.data?.status, result: body?.data?.verified_result }
-      }, { id: commandID, authToken: token })
+      }, { id: commandID })
     }, { timeout: 20_000 }).toMatchObject({
       http: 200,
       status: 'SUCCEEDED',
@@ -78,7 +78,6 @@ test.describe('SN-3001 开发实机控制', () => {
       { button: '读取设备波特率', action: 'read_baud_rate', name: 'baud_rate', value: 4800, unit: 'bit/s' },
     ]
 
-    const token = await page.evaluate(() => localStorage.getItem('token') || sessionStorage.getItem('token') || '')
     for (const check of checks) {
       const button = page.getByRole('button', { name: check.button, exact: true })
       await expect(button).toBeVisible({ timeout: 20_000 })
@@ -90,11 +89,11 @@ test.describe('SN-3001 开发实机控制', () => {
       const createResponse = await createResponsePromise
       expect(createResponse.status()).toBe(202)
       const commandID = (await createResponse.json())?.data?.execution?.command_id as string
-      await expect.poll(async () => page.evaluate(async ({ id, authToken }) => {
-        const response = await fetch(`/api/v1/device-operations/${id}`, { headers: { Authorization: `Bearer ${authToken}` } })
+      await expect.poll(async () => page.evaluate(async ({ id }) => {
+        const response = await fetch(`/api/v1/device-operations/${id}`)
         const body = await response.json()
         return { status: body?.data?.status, result: body?.data?.verified_result }
-      }, { id: commandID, authToken: token }), { timeout: 20_000 }).toEqual({
+      }, { id: commandID }), { timeout: 20_000 }).toEqual({
         status: 'SUCCEEDED',
         result: [{ name: check.name, value: check.value, unit: check.unit }],
       })

@@ -52,6 +52,8 @@ var allowedEnvVars = map[string]bool{
 	"EHOME_ALLOWED_ORIGINS": true,
 	"EHOME_STATIC_DIR":      true,
 	"EHOME_EXTERNAL_HOST":   true,
+	"EHOME_TRUSTED_PROXIES": true, // 部署身份：受信反向代理 IP/CIDR
+	"EHOME_METRICS_TOKEN":   true, // 部署凭据：/metrics 访问令牌
 	// 设备 mTLS 连接材料（是否监听由材料齐全度推导，没有 enabled 开关）
 	"EHOME_DEVICE_ADDR":           true,
 	"EHOME_DEVICE_CERT_FILE":      true,

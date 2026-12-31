@@ -1,70 +1,98 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import {
-  isRemembered,
+  isKeepLogin,
   getRememberedUsername,
   persistLoginPreference,
   clearLoginPreference,
 } from '@/utils/loginPreference'
 
 /**
- * 「记住我」偏好持久化契约（2026-10-20）
- *
- * 用户报障原文：「登录页面记住我的功能……一堆问题」。
- * 实测根因：勾选状态与用户名**从未持久化**，刷新即丢 → 勾了等于没勾。
- * 本文件锁死四条语义，任何一条被改都会当场红：
- *   ① 勾选后能读回（跨"刷新"= 跨 localStorage 生命周期）
- *   ② 用户名一并记住（下次预填，用户只需输密码）
- *   ③ 取消勾选必须**连带清掉用户名**（PII 不能残留）
- *   ④ 存储不可用（隐私模式）时不得抛错 —— 记住我绝不能阻塞登录
+ * 「保持登录」偏好持久化契约（2026-12-31 鉴权增强）。
+ *  ① 新 key `keep_login` 存勾选；首次读取兼容旧 key `login_remember_me` 并迁移一次
+ *  ② 勾选时一并记住用户名（下次预填）；取消勾选必须连带清掉用户名（PII 不能残留）
+ *  ③ 存储不可用（隐私模式）时不得抛错
  */
-describe('登录偏好：记住我', () => {
+describe('登录偏好：保持登录', () => {
   beforeEach(() => {
     localStorage.clear()
   })
 
-  it('默认：未记住、无用户名', () => {
-    expect(isRemembered()).toBe(false)
+  it('默认：未保持、无用户名', () => {
+    expect(isKeepLogin()).toBe(false)
     expect(getRememberedUsername()).toBe('')
   })
 
-  it('勾选后能读回勾选状态与用户名（相当于刷新页面后）', () => {
+  it('勾选后写入新 key `keep_login` 并能读回勾选状态与用户名（相当于刷新页面后）', () => {
     persistLoginPreference(true, 'lstions')
-    expect(isRemembered()).toBe(true)
+    expect(localStorage.getItem('keep_login')).toBe('1')
+    expect(isKeepLogin()).toBe(true)
     expect(getRememberedUsername()).toBe('lstions')
+    // 不再写旧 key
+    expect(localStorage.getItem('login_remember_me')).toBeNull()
   })
 
-  it('取消勾选时连带清除用户名（不残留 PII）', () => {
+  it('取消勾选时连带清除用户名与旧 key（不残留 PII）', () => {
+    localStorage.setItem('login_remember_me', '1')
     persistLoginPreference(true, 'lstions')
     expect(getRememberedUsername()).toBe('lstions')
 
     persistLoginPreference(false)
-    expect(isRemembered()).toBe(false)
+    expect(isKeepLogin()).toBe(false)
     expect(getRememberedUsername()).toBe('')
-    expect(localStorage.getItem('login_remember_me')).toBeNull()
+    expect(localStorage.getItem('keep_login')).toBeNull()
     expect(localStorage.getItem('login_remembered_username')).toBeNull()
+    expect(localStorage.getItem('login_remember_me')).toBeNull()
   })
 
   it('勾选但未传用户名：保留勾选、不改动既有用户名', () => {
     persistLoginPreference(true, 'alice')
     persistLoginPreference(true)
-    expect(isRemembered()).toBe(true)
+    expect(isKeepLogin()).toBe(true)
     expect(getRememberedUsername()).toBe('alice')
   })
 
-  it('clearLoginPreference 能单独清除', () => {
+  it('clearLoginPreference 能单独清除（含旧 key）', () => {
     persistLoginPreference(true, 'bob')
+    localStorage.setItem('login_remember_me', '1')
     clearLoginPreference()
-    expect(isRemembered()).toBe(false)
+    expect(isKeepLogin()).toBe(false)
     expect(getRememberedUsername()).toBe('')
+    expect(localStorage.getItem('login_remember_me')).toBeNull()
+  })
+
+  describe('旧 key `login_remember_me` 兼容迁移', () => {
+    it('旧 key=1 且新 key 缺失：迁移为 keep_login=1 并移除旧 key', () => {
+      localStorage.setItem('login_remember_me', '1')
+      expect(isKeepLogin()).toBe(true)
+      expect(localStorage.getItem('keep_login')).toBe('1')
+      expect(localStorage.getItem('login_remember_me')).toBeNull()
+      // 再读一次走新 key
+      expect(isKeepLogin()).toBe(true)
+    })
+
+    it('旧 key=0 或缺失：不视为保持登录', () => {
+      localStorage.setItem('login_remember_me', '0')
+      expect(isKeepLogin()).toBe(false)
+      expect(localStorage.getItem('keep_login')).toBeNull()
+      expect(localStorage.getItem('login_remember_me')).toBeNull()
+    })
+
+    it('新旧 key 并存时以新 key 为准并清理旧 key', () => {
+      localStorage.setItem('keep_login', '0')
+      localStorage.setItem('login_remember_me', '1')
+      expect(isKeepLogin()).toBe(false)
+      expect(localStorage.getItem('login_remember_me')).toBeNull()
+
+      localStorage.setItem('keep_login', '1')
+      localStorage.setItem('login_remember_me', '0')
+      expect(isKeepLogin()).toBe(true)
+      expect(localStorage.getItem('login_remember_me')).toBeNull()
+    })
   })
 
   /**
    * 存储不可用（Safari 无痕 / 配额耗尽 / 被策略禁用）时，读写都必须静默降级。
-   *
-   * ⚠ 为什么用 vi.stubGlobal 整块替换 localStorage，而不是 spyOn(Storage.prototype)：
-   *   vitest 在同一文件内**复用同一个模块实例**，模块内的 `localStorage.setItem`
-   *   在首次调用时就被绑定；对原型打桩对后续用例无效（实测会假绿）。
-   *   整体替换全局对象才能真实模拟"存储不可用"。
+   * 整块替换全局对象才能真实模拟"存储不可用"（见旧版说明）。
    */
   it('存储不可用（读写都抛错）时不崩溃、不写入', () => {
     localStorage.clear()
@@ -75,16 +103,16 @@ describe('登录偏好：记住我', () => {
     })
     try {
       expect(() => persistLoginPreference(true, 'x')).not.toThrow()
-      expect(() => isRemembered()).not.toThrow()
+      expect(() => isKeepLogin()).not.toThrow()
       expect(() => getRememberedUsername()).not.toThrow()
       expect(() => clearLoginPreference()).not.toThrow()
-      expect(isRemembered()).toBe(false)
+      expect(isKeepLogin()).toBe(false)
       expect(getRememberedUsername()).toBe('')
     } finally {
       vi.unstubAllGlobals()
     }
     // 恢复后仍能正常工作（降级不污染真实存储）
-    expect(isRemembered()).toBe(false)
+    expect(isKeepLogin()).toBe(false)
     persistLoginPreference(true, 'ok')
     expect(getRememberedUsername()).toBe('ok')
   })

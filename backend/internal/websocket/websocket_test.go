@@ -183,9 +183,11 @@ func TestHubBroadcastNoSubscribers(t *testing.T) {
 
 func TestHubBroadcastAuthenticatedEventSendsOnlyToValidSessions(t *testing.T) {
 	hub := NewHub()
-	hub.SetSessionValidator(func(subjectID uint, version int64) bool { return subjectID == 1 && version == 1 })
-	valid := &Client{hub: hub, SubjectID: 1, SessionVersion: 1, ExpiresAt: time.Now().Add(time.Minute), send: make(chan []byte, 1)}
-	invalid := &Client{hub: hub, SubjectID: 2, SessionVersion: 1, ExpiresAt: time.Now().Add(time.Minute), send: make(chan []byte, 1)}
+	hub.SetSessionValidator(func(sessionID string, subjectID uint, version int64) bool {
+		return sessionID == "sid-1" && subjectID == 1 && version == 1
+	})
+	valid := &Client{hub: hub, SubjectID: 1, SessionID: "sid-1", SessionVersion: 1, ExpiresAt: time.Now().Add(time.Minute), send: make(chan []byte, 1)}
+	invalid := &Client{hub: hub, SubjectID: 2, SessionID: "sid-2", SessionVersion: 1, ExpiresAt: time.Now().Add(time.Minute), send: make(chan []byte, 1)}
 	hub.clients[valid] = true
 	hub.clients[invalid] = true
 	subscriber := hub.Subscribe()
@@ -208,13 +210,16 @@ func TestHubBroadcastAuthenticatedEventSendsOnlyToValidSessions(t *testing.T) {
 func TestHandleWebSocketCopiesAuthenticatedSubjectFromContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	hub := NewHub()
-	hub.SetSessionValidator(func(subjectID uint, version int64) bool { return subjectID == 7 && version == 3 })
+	hub.SetSessionValidator(func(sessionID string, subjectID uint, version int64) bool {
+		return sessionID == "sid-7" && subjectID == 7 && version == 3
+	})
 	received := make(chan uint, 1)
 	hub.SetOnMessage(func(client *Client, _ Event) { received <- client.SubjectID })
 	go hub.Run()
 	router := gin.New()
 	router.GET("/ws", func(c *gin.Context) {
 		c.Set("subject_id", uint(7))
+		c.Set("session_id", "sid-7")
 		c.Set("session_version", int64(3))
 		c.Set("token_expires_at", time.Now().Add(time.Minute))
 		c.Set("token_jti", "jti")

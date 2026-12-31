@@ -1,23 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useWebSocketStore } from '../websocket'
+import { beginAuthSession, endAuthSession, resetAuthSessionState } from '@/utils/authSession'
 
 /**
- * WS 握手 401 的会话自愈门禁（B1 / B2）。
+ * WS 握手 401 的会话自愈门禁（Cookie 会话 + 代际版）。
  *
- * 缺陷形态（用户可见症状：登录后徽标一直是「离线」，怎么刷新都出不来）：
- *   浏览器里残留清库前的旧 JWT → API 走 axios 拦截器会被 401 清掉，
- *   但 **WS 握手 401 不是 axios 请求**，走不到 client.ts 的那段逻辑
- *   ⇒ token 永驻 storage、apiClient 一直带着这个死 token、
- *     徽标死锁在「离线」，用户没有任何自愈路径。
+ * 浏览器原生 WebSocket 的 error/close 不暴露 HTTP 状态码，因此关闭后必须另发一次
+ * 带 Cookie 的权威 HTTP 探测（/api/v1/account，credentials: include）区分「会话被拒」
+ * 与「网络抖动」。
  *
- * 修复后的判定链（本文件逐条钉死）：
- *   连接关闭 → ① 关闭时的 token 是否仍是本次连接用的那个？（who-am-I）
- *              ② 另发一次带凭证的 HTTP 探测，只有 401/403 才算「已被服务端拒绝」
- *   两问都过 → 与 client.ts 同一条清理路径清 token + 置失效标记 + 停止重连。
- *
- * ⚠️ 红线（本文件里最关键的一条断言）：网络抖动 / 探测超时 / 5xx
- * **绝不能**被当成认证失效 —— 那会把正在正常使用的用户直接踢下线。
+ * ⚠️ 红线：网络抖动 / 探测超时 / 5xx **绝不能**被当成认证失效 —— 那会把正在正常
+ * 使用的用户直接踢下线。
  */
 
 vi.mock('@/utils/logger', () => ({
@@ -56,6 +50,11 @@ class MockWebSocket {
     this.readyState = MockWebSocket.CLOSED
     this.onclose?.()
   }
+
+  simulateOpen() {
+    this.readyState = MockWebSocket.OPEN
+    this.onopen?.()
+  }
 }
 
 vi.stubGlobal('WebSocket', MockWebSocket)
@@ -68,15 +67,19 @@ const jsonResponse = (status: number, body: unknown = { code: status, message: '
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
 const flush = async () => {
-  // 探测是 fetch().then() 链，跑完需要几轮微任务
-  for (let i = 0; i < 6; i++) await Promise.resolve()
+  for (let i = 0; i < 10; i++) await Promise.resolve()
 }
 
-describe('WS 会话自愈（B1/B2）', () => {
+const loginSession = () => {
+  localStorage.setItem('user', JSON.stringify({ id: 1, username: 'admin', email: 'admin@example.com' }))
+}
+
+describe('WS 会话自愈（Cookie 会话 + sessionEpoch）', () => {
   let store: ReturnType<typeof useWebSocketStore>
 
   beforeEach(() => {
     setActivePinia(createPinia())
+    resetAuthSessionState()
     MockWebSocket.instances = []
     localStorage.clear()
     sessionStorage.clear()
@@ -91,64 +94,71 @@ describe('WS 会话自愈（B1/B2）', () => {
     vi.unstubAllEnvs()
   })
 
-  const connectWith = (token: string, remember = false) => {
-    ;(remember ? localStorage : sessionStorage).setItem('token', token)
+  const connectWith = () => {
+    loginSession()
     store.connect()
     return MockWebSocket.instances[MockWebSocket.instances.length - 1]
   }
 
-  // ── 主路径：401 → 清 token → 会话失效 ──────────────────────
+  // ── 主路径：401 → 清本地会话 → 失效 ──────────────────────
 
-  it('B1：探测到 401 时清除两个 storage 的 token 并置会话失效', async () => {
-    fetchMock.mockResolvedValue(jsonResponse(401, { code: 401, message: 'invalid token' }))
-    const sock = connectWith('stale-token')
-    // 连接关闭前 storage 里**仍是**本次连接用的那个 token（who-am-I 通过）
+  it('B1：探测到 401 时清除缓存用户与旧 token 残留，并置当前会话失效', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, { code: 401, message: 'invalid session' }))
+    localStorage.setItem('token', 'legacy-token')
+    sessionStorage.setItem('token', 'legacy-session-token')
+    const sock = connectWith()
+    const nonceBefore = store.authInvalidationNonce
     sock.simulateClose()
     await flush()
 
+    expect(localStorage.getItem('user')).toBeNull()
     expect(localStorage.getItem('token')).toBeNull()
     expect(sessionStorage.getItem('token')).toBeNull()
     expect(store.sessionInvalidated).toBe(true)
-    expect(store.invalidatedToken).toBe('stale-token')
-    expect(store.isCurrentTokenInvalidated()).toBe(true)
+    expect(store.isCurrentSessionInvalidated()).toBe(true)
     expect(store.isAuthenticated).toBe(false)
     expect(store.authFailureReason).toBe('session_expired')
+    expect(store.authInvalidationNonce).toBe(nonceBefore + 1)
   })
 
-  it('B1：403 同样判定为凭证被拒', async () => {
+  it('B1：403 同样判定为会话被拒', async () => {
     fetchMock.mockResolvedValue(jsonResponse(403, { code: 403, message: 'forbidden' }))
-    const sock = connectWith('stale-token')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
     expect(store.sessionInvalidated).toBe(true)
-    expect(sessionStorage.getItem('token')).toBeNull()
+    expect(localStorage.getItem('user')).toBeNull()
   })
 
-  it('B1：探测用的是带 Bearer 凭证的 /api/v1/account（权威判定，不猜）', async () => {
+  it('B1：探测用 credentials: include 的 /api/v1/account（Cookie 自动携带，无 Authorization 头）', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401))
-    const sock = connectWith('probe-me')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('/api/v1/account')
-    expect((init as RequestInit).headers).toMatchObject({ Authorization: 'Bearer probe-me' })
+    expect((init as RequestInit).method).toBe('GET')
+    expect((init as RequestInit).credentials).toBe('include')
+    const headers = (init as RequestInit).headers as Record<string, string>
+    expect(headers.Accept).toBe('application/json')
+    expect(headers.Authorization).toBeUndefined()
   })
 
-  it('B1：失效后不再安排重连（清 token ⇒ connect() 自身 early-return，退避必须停）', async () => {
+  it('B1：失效后不再安排重连（connect() 早退，退避必须停）', async () => {
     vi.useFakeTimers()
     try {
       fetchMock.mockResolvedValue(jsonResponse(401))
-      const sock = connectWith('stale-token')
+      const sock = connectWith()
       sock.simulateClose()
       await vi.advanceTimersByTimeAsync(0)
       const instancesAfterClose = MockWebSocket.instances.length
 
-      // 退避 5s→10s→20s→40s→60s 全跑一遍，一条新连接都不该出现
       await vi.advanceTimersByTimeAsync(200000)
       expect(MockWebSocket.instances.length).toBe(instancesAfterClose)
-      expect(store.getToken()).toBeNull()
+      expect(localStorage.getItem('user')).toBeNull()
+      expect(store.isAuthenticated).toBe(false)
     } finally {
       vi.useRealTimers()
     }
@@ -156,7 +166,7 @@ describe('WS 会话自愈（B1/B2）', () => {
 
   it('B1：会话失效后再调 connect() 不再发起连接', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401))
-    const sock = connectWith('stale-token')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
     const before = MockWebSocket.instances.length
@@ -166,9 +176,9 @@ describe('WS 会话自愈（B1/B2）', () => {
     expect(store.isAuthenticated).toBe(false)
   })
 
-  it('B1：失效是幂等的（重复触发只广播一次）', async () => {
+  it('B1：失效是幂等的（同一会话代际内重复触发只广播一次）', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401))
-    const sock = connectWith('stale-token')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
     const nonce = store.authInvalidationNonce
@@ -178,22 +188,35 @@ describe('WS 会话自愈（B1/B2）', () => {
     expect(store.authInvalidationNonce).toBe(nonce)
   })
 
+  it('已被裁定失效的会话连接再次关闭 ⇒ 直接收敛，不再重复探测', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401))
+    const sock = connectWith()
+    sock.simulateClose()
+    await flush()
+    expect(store.sessionInvalidated).toBe(true)
+    fetchMock.mockClear()
+
+    sock.simulateClose()
+    await flush()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   // ── 红线：网络问题绝不能被判成认证失效 ───────────────────
 
-  it('红线：探测网络不可达时**保留** token、不置失效、照常退避重连', async () => {
+  it('红线：探测网络不可达时**保留**缓存用户、不置失效、照常退避重连', async () => {
     vi.useFakeTimers()
     try {
       fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
-      const sock = connectWith('good-token')
+      const sock = connectWith()
       sock.simulateClose()
       await vi.advanceTimersByTimeAsync(0)
 
       expect(store.sessionInvalidated).toBe(false)
-      expect(store.isCurrentTokenInvalidated()).toBe(false)
+      expect(store.isCurrentSessionInvalidated()).toBe(false)
       expect(store.isAuthenticated).toBe(true)
-      expect(sessionStorage.getItem('token')).toBe('good-token')
+      expect(localStorage.getItem('user')).not.toBeNull()
 
-      // 5s 后重连：确实开了一条新连接（网络抖动的正确处置是重试，不是踢人）
+      // 5s 后重连：网络抖动的正确处置是重试，不是踢人
       await vi.advanceTimersByTimeAsync(5100)
       expect(MockWebSocket.instances.length).toBe(2)
     } finally {
@@ -201,34 +224,34 @@ describe('WS 会话自愈（B1/B2）', () => {
     }
   })
 
-  it('红线：服务端 5xx 时保留 token，不判失效', async () => {
+  it('红线：服务端 5xx 时保留缓存用户，不判失效', async () => {
     fetchMock.mockResolvedValue(jsonResponse(503, { code: 503, message: 'unavailable' }))
-    const sock = connectWith('good-token')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
 
     expect(store.sessionInvalidated).toBe(false)
-    expect(sessionStorage.getItem('token')).toBe('good-token')
+    expect(localStorage.getItem('user')).not.toBeNull()
   })
 
-  it('红线：探测抛超时（AbortError）时保留 token', async () => {
+  it('红线：探测抛超时（AbortError/TimeoutError）时保留缓存用户', async () => {
     fetchMock.mockRejectedValue(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))
-    const sock = connectWith('good-token')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
     expect(store.sessionInvalidated).toBe(false)
-    expect(sessionStorage.getItem('token')).toBe('good-token')
+    expect(localStorage.getItem('user')).not.toBeNull()
   })
 
-  it('红线：会话有效（200 JSON）时保留 token 并继续重连', async () => {
+  it('红线：会话有效（200 JSON）时保留缓存用户并继续重连', async () => {
     vi.useFakeTimers()
     try {
       fetchMock.mockResolvedValue(jsonResponse(200, { code: 200, message: 'ok', data: { id: 1 } }))
-      const sock = connectWith('good-token')
+      const sock = connectWith()
       sock.simulateClose()
       await vi.advanceTimersByTimeAsync(0)
       expect(store.sessionInvalidated).toBe(false)
-      expect(sessionStorage.getItem('token')).toBe('good-token')
+      expect(localStorage.getItem('user')).not.toBeNull()
 
       await vi.advanceTimersByTimeAsync(5100)
       expect(MockWebSocket.instances.length).toBe(2)
@@ -241,173 +264,123 @@ describe('WS 会话自愈（B1/B2）', () => {
     fetchMock.mockResolvedValue(
       new Response('<!doctype html><html>login</html>', { status: 200, headers: { 'content-type': 'text/html' } }),
     )
-    const sock = connectWith('maybe-stale')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
     expect(store.sessionInvalidated).toBe(false)
-    expect(sessionStorage.getItem('token')).toBe('maybe-stale')
+    expect(localStorage.getItem('user')).not.toBeNull()
   })
 
-  // ── who-am-I：别拿旧连接的关闭事件误杀新会话 ───────────────
+  // ── who-am-I（代际版）：别拿旧连接的关闭事件误杀新会话 ───────
 
-  it('红线：关闭时 token 已换成新值 ⇒ 不探测、不清 token、不动新会话', async () => {
-    const sock = connectWith('old-token')
-    // 用户重新登录：storage 换了新 token 之后，旧连接才关闭
-    sessionStorage.setItem('token', 'new-token')
-    sock.simulateClose()
-    await flush()
-
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(sessionStorage.getItem('token')).toBe('new-token')
-    expect(store.sessionInvalidated).toBe(false)
-  })
-
-  it('红线：关闭时 token 已被清空（别处已处理）⇒ 不重复动作、不误报失效', async () => {
-    const sock = connectWith('old-token')
-    sessionStorage.removeItem('token')
+  it('红线：关闭时会话代际已变化（重新登录）⇒ 不探测旧连接、不误杀新会话', async () => {
+    const sock = connectWith()
+    // 用户重新登录：会话代际推进（登录成功流程 saveCachedUser + beginAuthSession）
+    loginSession()
+    beginAuthSession()
     sock.simulateClose()
     await flush()
 
     expect(fetchMock).not.toHaveBeenCalled()
+    expect(localStorage.getItem('user')).not.toBeNull()
     expect(store.sessionInvalidated).toBe(false)
   })
 
-  it('已被裁定失效的凭证再次关闭 ⇒ 直接收敛，不再重复探测', async () => {
-    // 先让 401 路径完成一次裁定
-    fetchMock.mockResolvedValue(jsonResponse(401))
-    const first = connectWith('doomed')
-    first.simulateClose()
-    await flush()
-    expect(store.sessionInvalidated).toBe(true)
-    fetchMock.mockClear()
-
-    // 模拟 storage 里又被写回同一个已死 token（例如多标签页/别的代码路径）
-    sessionStorage.setItem('token', 'doomed')
-    store.connect()
-    const second = MockWebSocket.instances[MockWebSocket.instances.length - 1]
-    second.simulateClose()
+  it('红线：关闭时用户已主动登出（代际推进 + 缓存清理）⇒ 不探测、不误报失效', async () => {
+    const sock = connectWith()
+    localStorage.removeItem('user')
+    endAuthSession()
+    sock.simulateClose()
     await flush()
 
     expect(fetchMock).not.toHaveBeenCalled()
-    expect(sessionStorage.getItem('token')).toBeNull()
-    expect(store.isCurrentTokenInvalidated()).toBe(true)
+    expect(store.sessionInvalidated).toBe(false)
+    expect(store.isAuthenticated).toBe(false)
   })
 
   // ── B2：重新登录后必须恢复 ─────────────────────────────
 
-  it('B2：重新登录（storage 换新 token）后，失效结论立刻作废、可重建连接', async () => {
+  it('B2：重新登录（新会话代际）后，失效结论立刻作废、可重建连接且 URL 不带 token', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401))
-    const sock = connectWith('stale-token')
+    const sock = connectWith()
     sock.simulateClose()
     await flush()
     expect(store.isAuthenticated).toBe(false)
 
-    // 登录成功：新 token 落到 storage，MainLayout 用新凭证换连接
-    sessionStorage.setItem('token', 'fresh-token')
-    store.reconnectWithFreshToken()
+    // 登录成功：恢复缓存用户并推进会话代际，MainLayout 触发换连接
+    loginSession()
+    beginAuthSession()
+    store.reconnectWithFreshSession()
 
-    expect(store.isCurrentTokenInvalidated()).toBe(false)
+    expect(store.isCurrentSessionInvalidated()).toBe(false)
     expect(store.sessionInvalidated).toBe(false)
     expect(store.isAuthenticated).toBe(true)
     expect(MockWebSocket.instances.length).toBe(2)
-    expect(MockWebSocket.instances[1].url).toContain('token=fresh-token')
+    expect(MockWebSocket.instances[1].url).toBe(`ws://${window.location.host}/api/v1/ws`)
+    expect(MockWebSocket.instances[1].url).not.toContain('token')
   })
 
-  it('B2：旧 token 仍在 storage 时 isAuthenticated 为 true（未失效前不误伤正常会话）', () => {
-    sessionStorage.setItem('token', 'still-good')
+  it('B2：会话失效时 reconnectWithFreshSession 被拒绝（不建连接）', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401))
+    const sock = connectWith()
+    sock.simulateClose()
+    await flush()
+    const before = MockWebSocket.instances.length
+    store.reconnectWithFreshSession()
+    expect(MockWebSocket.instances.length).toBe(before)
+  })
+
+  it('B2：未失效且缓存用户存在时 isAuthenticated 为 true（不误伤正常会话）', () => {
+    loginSession()
     expect(store.isAuthenticated).toBe(true)
-    expect(store.isCurrentTokenInvalidated()).toBe(false)
-  })
-
-  it('B2：HTTP 拦截器清 token 后，store 的失效标记自愈（否则重新登录会被自己挡住）', () => {
-    sessionStorage.setItem('token', 'x')
-    store.invalidateSession()
-    expect(store.isAuthenticated).toBe(false)
-
-    // 用户重新登录 → 新 token；此时 store 仍持有旧结论
-    sessionStorage.setItem('token', 'y')
-    store.resetAuthStateAfterStaleToken()
-
-    expect(store.sessionInvalidated).toBe(false)
-    expect(store.isAuthenticated).toBe(true)
-    expect(store.invalidatedToken).toBeNull()
-  })
-
-  it('B2：resetAuthStateAfterStaleToken 在 storage 为空时不得抹掉刚生效的失效结论', () => {
-    sessionStorage.setItem('token', 'x')
-    store.invalidateSession()
-    expect(store.sessionInvalidated).toBe(true)
-
-    store.resetAuthStateAfterStaleToken()
-    expect(store.sessionInvalidated).toBe(true)
-    expect(store.isCurrentTokenInvalidated()).toBe(true)
-  })
-
-  it('B2：同一 token 仍被判失效时，resetAuthStateAfterStaleToken 不作废结论', () => {
-    sessionStorage.setItem('token', 'x')
-    store.invalidateSession()
-    sessionStorage.setItem('token', 'x') // 又写回同一个死 token
-    store.resetAuthStateAfterStaleToken()
-    expect(store.isCurrentTokenInvalidated()).toBe(true)
-    expect(store.isAuthenticated).toBe(false)
+    expect(store.isCurrentSessionInvalidated()).toBe(false)
   })
 
   // ── 换连接的既有行为不得回归 ───────────────────────────
 
   it('用手动退出后的 connect() 不得因早退而偷偷打开重连链', () => {
-    sessionStorage.setItem('token', 't')
+    loginSession()
     store.connect()
     store.disconnect()
     const before = MockWebSocket.instances.length
     store.connect()
-    // disconnect() 后 connect() 是显式行为，允许新建连接；这里只确认没有崩/没有重复
     expect(MockWebSocket.instances.length).toBe(before + 1)
   })
 
-  // ── 重连风暴门禁（真实浏览器验证时发现的形态）─────────────
-  //
-  // 换连接时，新连接在本次 connect() 结束时仍处于 CONNECTING。任何「观察到
-  // 凭证/状态变化就再换一次」的消费方（哪怕判据是 connected===false）都会把
-  // 刚建好的连接又关掉，如此往复 —— 表现为徽标永远连不上、控制台刷屏重连。
-  // 判据：连续多次「凭证变更 + 调用换连接」后，连接数必须线性增长而不是爆炸。
-
-  it('红线：连续换凭证不会引发重连风暴（每个新凭证只建一条连接）', () => {
-    sessionStorage.setItem('token', 't0')
+  it('红线：连续换会话不会引发重连风暴（每个新会话只建一条连接，URL 无 token）', () => {
+    loginSession()
     store.connect()
     for (let i = 1; i <= 5; i++) {
-      sessionStorage.setItem('token', 't' + i)
-      store.reconnectWithFreshToken()
+      beginAuthSession()
+      store.reconnectWithFreshSession()
     }
-    // 首次 connect + 5 次换连接 = 6 条，绝不允许出现「被自己的事件反复关闭」
     expect(MockWebSocket.instances.length).toBe(6)
-    // 且最后一条连接携带的是最后一个凭证（没有退回到旧连接状态）
-    expect(MockWebSocket.instances[5].url).toContain('token=t5')
+    expect(MockWebSocket.instances[5].url).not.toContain('token')
   })
 
   it('红线：换连接后不得再被自己触发一次（store 无「连接已变更」自反馈事件）', () => {
-    sessionStorage.setItem('token', 'a')
+    loginSession()
     store.connect()
     const before = MockWebSocket.instances.length
-    sessionStorage.setItem('token', 'b')
-    store.reconnectWithFreshToken()
+    beginAuthSession()
+    store.reconnectWithFreshSession()
     expect(MockWebSocket.instances.length).toBe(before + 1)
-    // 让所有微任务/定时器机会跑完，仍不得冒出额外连接
     return Promise.resolve().then(() => Promise.resolve()).then(() => {
       expect(MockWebSocket.instances.length).toBe(before + 1)
     })
   })
 
-  it('换连接：旧连接处于 CONNECTING 时被静默放弃，新连接带新凭证', () => {
-    sessionStorage.setItem('token', 'old')
+  it('换连接：旧连接处于 CONNECTING 时被静默放弃，新连接使用当前 Cookie 会话', () => {
+    loginSession()
     store.connect()
     const first = MockWebSocket.instances[0]
     expect(first.readyState).toBe(MockWebSocket.CONNECTING)
 
-    sessionStorage.setItem('token', 'new')
-    store.reconnectWithFreshToken()
+    beginAuthSession()
+    store.reconnectWithFreshSession()
 
     expect(MockWebSocket.instances.length).toBe(2)
-    expect(MockWebSocket.instances[1].url).toContain('token=new')
     expect(first.closedByClient).toBe(true)
+    expect(MockWebSocket.instances[1].url).toBe(`ws://${window.location.host}/api/v1/ws`)
   })
 })

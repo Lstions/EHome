@@ -133,6 +133,7 @@ func maintenancePhase(s MaintenanceSnapshot) string {
 func NewMaintenanceEngine(src MaintenanceSource, staticDir string) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
+	r.Use(SecurityHeadersMiddleware())
 
 	// /health 向后兼容（Lead 2026-11-06 裁决）：status / commit 两个既有 key 的
 	// 名字与取值都不得改变（运维脚本与探针依赖它们），只能**新增**
@@ -182,7 +183,7 @@ func NewMaintenanceEngine(src MaintenanceSource, staticDir string) *gin.Engine {
 	r.GET("/ping", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "version": buildinfo.Version()})
 	})
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	r.GET("/metrics", metricsAuthMiddleware(), gin.WrapH(promhttp.Handler()))
 
 	if staticDir != "" {
 		immutable := r.Group("/", func(c *gin.Context) {

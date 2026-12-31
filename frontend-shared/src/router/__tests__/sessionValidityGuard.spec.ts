@@ -1,34 +1,43 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { useUserStore } from '@/stores/user'
-import { useWebSocketStore } from '@/stores/websocket'
 import type { Router } from 'vue-router'
+import { ApiError } from '@/api/client'
+import { beginAuthSession, resetAuthSessionState } from '@/utils/authSession'
 
 /**
- * 导航守卫的会话有效性判定（B2）—— 真的走**生产路由**。
+ * 导航守卫的会话有效性判定（Cookie 会话版，真的走**生产路由**）。
  *
- * 缺陷形态（用户被弹来弹去 / 被死锁）：
- *   守卫原来判的是 `userStore.isLoggedIn`，而它只是「token 字符串存在」。
- *   浏览器里残留清库前的旧 JWT 时它恒为 true，于是
- *     /dashboard → WS 握手 401 / HTTP 401 → 踢回 /login
- *     → 守卫认为「已登录」→ 又跳 /dashboard → 再 401 …
- *   在 WS 永久 401（B1 未修）时这条链是**活锁**：用户既进不去也登不了。
- *
- * ⚠️ 为什么不用 guards.spec.ts 里那套「复制一份守卫逻辑」的测试路由：
- * 复制出来的守卫与 src/router/index.ts 会各自演化 —— 改生产守卫而测试仍绿，
- * 正是本仓反复出现的假绿形态。这里直接 import 生产路由单例。
- *
- * ⚠️ 为什么每次断言前要先落到 /403 再出发：vue-router 对「导航到当前所在路由」
- * 会以 duplicated navigation 中止且**不跑守卫**，直接连续 push 同一个目标会让
- * 断言因为「没发生导航」而意外通过/失败（本文件第一版就被咬过）。
- * /403 不要求鉴权，是唯一在所有会话状态下都可达的中性落点。
+ * 令牌在 HttpOnly Cookie 中，前端不可见；登录态 = 非敏感用户缓存 + 服务端探测/失效状态：
+ *  · 冷启动/刷新后首次导航：带缓存用户时调用 /account 确认一次；
+ *  · /account 401/403（或任意 API 401）→ 权威失效：清用户缓存、当前代际标记失效；
+ *  · 失效态下 /login 必须放行（否则形成「踢回 /login → 又弹回 /dashboard」活锁）；
+ *  · 重新登录（新会话代际）后 /login 恢复弹回 /dashboard。
  */
 
 vi.mock('@/stores/routeProgress', () => ({
   useRouteProgress: () => ({ start: vi.fn(), done: vi.fn(), fail: vi.fn() }),
 }))
 
+const { mockAccount } = vi.hoisted(() => ({ mockAccount: vi.fn() }))
+vi.mock('@/api/auth', () => ({
+  authApi: {
+    account: mockAccount,
+    initialization: vi.fn().mockResolvedValue({ state: 'initialized' }),
+    login: vi.fn(),
+    login2fa: vi.fn(),
+    logout: vi.fn(),
+    logoutAll: vi.fn(),
+  },
+  isMfaChallenge: (response: any) => response?.mfa_required === true,
+}))
+
+import { useUserStore } from '@/stores/user'
+import { useWebSocketStore } from '@/stores/websocket'
+
 let router: Router
+
+const account = { id: 1, username: 'admin', email: 'admin@example.com' }
+const cacheUser = () => localStorage.setItem('user', JSON.stringify(account))
 
 /** 导航并吞掉重定向/重复导航的 abort；返回最终落点 */
 async function go(path: string) {
@@ -40,94 +49,111 @@ async function go(path: string) {
 /** 落到中性路由，保证下一次 push 一定是**真实导航**（守卫真的会跑） */
 const neutral = () => go('/403')
 
-describe('路由守卫：会话有效性（B2，生产路由）', () => {
+describe('路由守卫：Cookie 会话有效性（生产路由）', () => {
   beforeEach(async () => {
     setActivePinia(createPinia())
     localStorage.clear()
     sessionStorage.clear()
+    resetAuthSessionState()
+    mockAccount.mockReset()
+    mockAccount.mockResolvedValue(account)
+
     const mod = await import('@/router')
     router = mod.default
     await neutral()
   })
 
-  it('无 token 时 /dashboard 落到 /login（既有行为不回归）', async () => {
+  it('无缓存用户时 /dashboard 落到 /login（不触发 /account 探测）', async () => {
     const route = await go('/dashboard')
     expect(route.path).toBe('/login')
     expect(route.query.redirect).toBe('/dashboard')
+    expect(mockAccount).not.toHaveBeenCalled()
   })
 
-  /*
-   * 显式超时 15000ms（默认 5000ms）—— 2026-10-23 修 CI 偶发红。
-   *
-   * 慢的不是断言，是**首次 await import('@/router') 的模块图求值**：
-   *   本用例是全文件第一个真正触发导航的用例（上一个 /dashboard→/login 只走重定向快速路径），
-   *   它会一次性求值生产路由 + 全部懒加载 loader 的同步部分。
-   * 实测（本机，--coverage，本文件单独跑）：本用例 2200ms，其余 4 条各 2~129ms；
-   * 全量 190 文件并发 + v8 插桩时被放大到 >5000ms ⇒ CI 红（run 39731819925）。
-   * 同批还有 FixedColumnOcclusion 的 automation@1440（2744ms）与 LoginAuthState 一条，
-   * 形态相同：**首次动态 import 大型 SFC**。
-   *
-   * 为什么不把全局 testTimeout 调大：那会掩盖真正的死循环/挂起（本仓踩过"永远等不到"的坑）。
-   * 只给这三个已知的重模块首次 import 用例放宽预算，断言一字未改。
-   */
-  it('正常 token（未被判定失效）时 /login 弹回 /dashboard（既有行为不回归）', { timeout: 15000 }, async () => {
-    // 全新 pinia = 模拟「带着残留 token 的一次全新页面加载」：
-    // user store 的初始 state 在创建时从 storage 读一次，复用旧实例读不到新值。
-    localStorage.setItem('token', 'good-token')
+  it('缓存用户首次导航用 /account 确认会话；有效时 /login 弹回 /dashboard', { timeout: 15000 }, async () => {
+    cacheUser()
     setActivePinia(createPinia())
     const userStore = useUserStore()
     expect(userStore.isLoggedIn).toBe(true)
+    expect(userStore.needsSessionProbe).toBe(true)
 
     const route = await go('/login')
+    expect(mockAccount).toHaveBeenCalledTimes(1)
     expect(route.path).toBe('/dashboard')
+    expect(userStore.sessionVerified).toBe(true)
   })
 
-  it('残留旧 token 且已被权威判定失效 ⇒ /dashboard 落到 /login', async () => {
-    localStorage.setItem('token', 'stale-token')
+  it('缓存用户 + /account 有效时 /dashboard 可进入', { timeout: 15000 }, async () => {
+    cacheUser()
     setActivePinia(createPinia())
-    const userStore = useUserStore()
-    const wsStore = useWebSocketStore()
-    wsStore.invalidateSession()
+    const route = await go('/dashboard')
+    expect(route.path).toBe('/dashboard')
+    expect(mockAccount).toHaveBeenCalledTimes(1)
+  })
 
-    expect(userStore.isLoggedIn).toBe(true) // 关键分母：user store 仍认为「已登录」
+  it('缓存用户 + /account 返回 401：清会话并带着 session_expired 原因回 /login', async () => {
+    cacheUser()
+    setActivePinia(createPinia())
+    mockAccount.mockRejectedValue(new ApiError('unauthorized', { status: 401 } as any))
+    const userStore = useUserStore()
+
     const route = await go('/dashboard')
     expect(route.path).toBe('/login')
+    expect(route.query.redirect).toBe('/dashboard')
+    expect(route.query.reason).toBe('session_expired')
+    expect(userStore.isLoggedIn).toBe(false)
+    expect(userStore.userInfo).toBeNull()
+    expect(localStorage.getItem('user')).toBeNull()
   })
 
-  it('失效态下 /login 不再被弹回 /dashboard（这是活锁的关键一环）', async () => {
-    localStorage.setItem('token', 'stale-token')
+  it('WS 探测权威判定失效后：/dashboard 落到 /login 且 /login 不再被弹回（活锁修复）', async () => {
+    cacheUser()
     setActivePinia(createPinia())
     const userStore = useUserStore()
     const wsStore = useWebSocketStore()
     wsStore.invalidateSession()
 
-    // 服务端拒绝后 storage 里可能又被写回同一个死 token（多标签页/旧代码路径）；
-    // 此时「token 存在」仍然成立，唯一能拦住弹回的判据就是会话有效性。
-    localStorage.setItem('token', 'stale-token')
-    expect(userStore.isLoggedIn).toBe(true)
-
+    expect(userStore.isLoggedIn).toBe(false)
     expect((await go('/dashboard')).path).toBe('/login')
 
-    // 从 /403 出发是**真实导航**：守卫必须真的放过 /login
+    // 从 /403 出发是真实导航：守卫必须真的放过 /login
     await neutral()
     expect((await go('/login')).path).toBe('/login')
+    // 失效态不重复探测 /account
+    expect(mockAccount).not.toHaveBeenCalled()
   })
 
-  it('重新登录（换新 token）后 /login 恢复弹回 /dashboard', async () => {
-    localStorage.setItem('token', 'stale-token')
+  it('网络错误时 fail-open 保留缓存用户，且不会每次导航都重复探测', { timeout: 15000 }, async () => {
+    cacheUser()
     setActivePinia(createPinia())
+    mockAccount.mockRejectedValue(new TypeError('Failed to fetch'))
+    const userStore = useUserStore()
+
+    expect((await go('/dashboard')).path).toBe('/dashboard')
+    expect(userStore.isLoggedIn).toBe(true)
+    expect(mockAccount).toHaveBeenCalledTimes(1)
+
+    await neutral()
+    expect((await go('/dashboard')).path).toBe('/dashboard')
+    expect(mockAccount).toHaveBeenCalledTimes(1)
+  })
+
+  it('重新登录（新会话代际）后 /login 恢复弹回 /dashboard', async () => {
+    cacheUser()
+    setActivePinia(createPinia())
+    const userStore = useUserStore()
     const wsStore = useWebSocketStore()
     wsStore.invalidateSession()
     await neutral()
     expect((await go('/login')).path).toBe('/login')
 
-    // 登录成功：新 token 落到 storage（user store 随之恢复已登录）
-    localStorage.setItem('token', 'fresh-token')
-    const userStore = useUserStore()
-    userStore.token = 'fresh-token'
-    userStore.isLoggedIn = true
+    // 登录成功流程：写入用户缓存 + sessionVerified + 推进会话代际
+    cacheUser()
+    userStore.userInfo = account
+    userStore.sessionVerified = true
+    beginAuthSession()
 
-    expect(wsStore.isCurrentTokenInvalidated()).toBe(false)
+    expect(wsStore.isCurrentSessionInvalidated()).toBe(false)
     await neutral()
     expect((await go('/login')).path).toBe('/dashboard')
   })

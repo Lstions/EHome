@@ -24,10 +24,10 @@
               <el-input v-model="form.old_password" type="password" show-password placeholder="请输入当前密码" />
             </el-form-item>
             <el-form-item label="新密码" prop="new_password">
-              <!-- 2026-10-21 审计 C-ops P2：placeholder 改前与下方 .form-tip 文案重复（「至少 8 位字符」
-               同时出现在两处）。规则说明统一留给 form-tip，placeholder 只提示"要填什么"。 -->
+              <!-- 2026-10-21 审计 C-ops P2：placeholder 与下方 .form-tip 文案不重复，规则说明统一留给 form-tip。
+                  2026-12-31 鉴权增强：密码策略统一为 12–72 字节、不得与用户名相同（方案 D-6）。 -->
               <el-input v-model="form.new_password" type="password" show-password placeholder="请输入新密码" />
-              <div class="form-tip">至少 8 位字符，且不能与当前密码相同</div>
+              <div class="form-tip">密码长度需为 12–72 字节，且不能与用户名或当前密码相同</div>
             </el-form-item>
             <el-form-item label="确认新密码" prop="confirm_password">
               <el-input v-model="form.confirm_password" type="password" show-password placeholder="请再次输入新密码" />
@@ -40,6 +40,15 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <el-row :gutter="20" class="security-row">
+      <el-col :xs="24" :md="12">
+        <TwoFactorSetupPanel @changed="handleSecurityChanged" />
+      </el-col>
+      <el-col :xs="24" :md="12">
+        <SessionList ref="sessionListRef" />
+      </el-col>
+    </el-row>
   </div>
 </template>
 
@@ -48,18 +57,21 @@ import { ref, reactive, computed } from 'vue'
 import { UserFilled } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
 import PageHeader from '@/components/common/PageHeader.vue'
+import TwoFactorSetupPanel from '@/components/profile/TwoFactorSetupPanel.vue'
+import SessionList from '@/components/profile/SessionList.vue'
 import { useUserStore } from '@/stores/user'
 import { authApi } from '@/api/auth'
 import { useResponsive } from '@/composables/useResponsive'
 import feedback from '@/utils/feedback'
 import { loginPath } from '@/utils/basePath'
+import { validateNewPassword } from '@/utils/passwordPolicy'
 
 const userStore = useUserStore()
 const userInfo = computed(() => userStore.userInfo)
 const { isMobile } = useResponsive()
 
-
 const formRef = ref<FormInstance>()
+const sessionListRef = ref<{ reload?: () => void } | null>(null)
 const submitting = ref(false)
 const form = reactive({
   old_password: '',
@@ -71,7 +83,22 @@ const rules: FormRules = {
   old_password: [{ required: true, message: '请输入当前密码', trigger: 'blur' }],
   new_password: [
     { required: true, message: '请输入新密码', trigger: 'blur' },
-    { min: 8, message: '至少 8 位', trigger: 'blur' },
+    {
+      validator: (_rule, value, callback) => {
+        const password = String(value ?? '')
+        const policyError = validateNewPassword(password, userInfo.value?.username)
+        if (policyError) {
+          callback(new Error(policyError))
+          return
+        }
+        if (password === form.old_password) {
+          callback(new Error('新密码不能与当前密码相同'))
+          return
+        }
+        callback()
+      },
+      trigger: 'blur',
+    },
   ],
   confirm_password: [
     { required: true, message: '请再次输入新密码', trigger: 'blur' },
@@ -88,6 +115,11 @@ const rules: FormRules = {
   ],
 }
 
+const handleSecurityChanged = () => {
+  // 开启/关闭 2FA 会升级或降级当前会话并撤销其他会话，刷新设备列表
+  sessionListRef.value?.reload?.()
+}
+
 const handleChangePassword = async () => {
   if (!formRef.value) return
   const valid = await formRef.value.validate().catch(() => false)
@@ -98,9 +130,10 @@ const handleChangePassword = async () => {
       old_password: form.old_password,
       new_password: form.new_password,
     })
+    // 服务端在改密后已撤销全部会话并清 Cookie：本地只清状态，不再调用 logout（旧会话已无效）
     feedback.success('密码修改成功，请重新登录')
-    setTimeout(async () => {
-      await userStore.logout()
+    setTimeout(() => {
+      userStore.clearLocalSession()
       window.location.href = loginPath()
     }, 1500)
   } catch (err) {
@@ -136,6 +169,9 @@ const handleChangePassword = async () => {
   font-size: 12px;
   line-height: 1.4;
   color: var(--text-color-secondary);
+}
+.security-row {
+  margin-top: 20px;
 }
 
 /* 2026-10-21 审计 C-ops P2：桌面下信息卡 235px / 改密卡 323.8px（差 89px）参差。

@@ -252,38 +252,44 @@ export async function assertBackendReachable(): Promise<void> {
 }
 
 /**
- * 用真实登录 API 换 token，再注入 localStorage 打开受保护页面。
+ * 用真实登录 API 建立 Cookie 会话，再注入非敏感 user 缓存/主题打开受保护页面。
  *
  * 为什么不用 UI 填表登录：每个 project × 每条用例都走一遍登录表单会让门禁慢一个量级，
  * 且登录页自身的变化会污染无关断言。这里只把"已登录"当作前置条件。
- * token 仍来自**真实** `/api/v1/auth/login`，不是伪造字符串。
+ * 会话仍来自**真实** `/api/v1/auth/login`，不是伪造字符串。
+ *
+ * 2026-12-31 鉴权增强（HttpOnly Cookie 会话）：
+ *   · 登录必须通过**浏览器同页面上下文**发起（page.request 与浏览器共享 Cookie 存储），
+ *     不能再像旧实现那样用独立 request context 登录后把 token 写进 localStorage；
+ *   · 前端不再存储令牌：localStorage 只缓存非敏感 user（key 与 src/utils/authSession.ts 一致）
+ *     与主题，真正的会话由 HttpOnly Cookie 承载；
+ *   · 路由守卫冷启动会用 /account 探测确认会话，Cookie 已由上下文自动携带，无需额外注入。
  */
 export async function loginViaApi(page: Page, theme: 'light' | 'dark' = 'light'): Promise<void> {
-  const ctx = await request.newContext({ baseURL: UIUX_BASE, timeout: 10000 })
-  try {
-    const res = await ctx.post('/api/v1/auth/login', {
-      data: { username: UIUX_USER, password: UIUX_PASS },
-    })
-    if (!res.ok()) {
-      throw new Error(
-        `登录失败：HTTP ${res.status()}（用户 ${UIUX_USER}）—— 凭据或库 ehome_uiux 可能未就绪`
-      )
-    }
-    const body = (await res.json()) as { data?: { token?: string; user?: unknown } }
-    const token = body.data?.token
-    if (!token) throw new Error('登录响应里没有 token，无法注入会话')
-    const user = JSON.stringify(body.data?.user ?? { id: 1, username: UIUX_USER })
-    await page.addInitScript(
-      ([t, u, th]) => {
-        localStorage.setItem('token', t)
-        localStorage.setItem('user', u)
-        localStorage.setItem('theme', th)
-      },
-      [token, user, theme] as const
+  // page.request 与当前浏览器上下文共享 Cookie 存储：登录响应的 Set-Cookie 会写入上下文，
+  // 后续页面导航与 API 请求自动携带 ehome_session（HttpOnly，JS 不可见）。
+  const res = await page.request.post(`${UIUX_BASE}/api/v1/auth/login`, {
+    data: { username: UIUX_USER, password: UIUX_PASS },
+  })
+  if (!res.ok()) {
+    throw new Error(
+      `登录失败：HTTP ${res.status()}（用户 ${UIUX_USER}）—— 凭据或库 ehome_uiux 可能未就绪`
     )
-  } finally {
-    await ctx.dispose()
   }
+  const body = (await res.json()) as { data?: { user?: unknown; mfa_required?: boolean } }
+  const data = body.data
+  if (!data || data.mfa_required) {
+    throw new Error('登录返回 2FA 挑战：loginViaApi 需要未开启 2FA 的审计账号，或先补 2FA 挑战流程')
+  }
+  const user = JSON.stringify(data.user ?? { id: 1, username: UIUX_USER, email: '' })
+  await page.addInitScript(
+    ([u, th]) => {
+      // 只缓存非敏感用户信息（与 src/utils/authSession.ts 的 CACHED_USER_KEY 一致）；不写任何令牌
+      localStorage.setItem('user', u)
+      localStorage.setItem('theme', th)
+    },
+    [user, theme] as const
+  )
 }
 
 /** 打开路由并等到"应用外壳已挂载"（不依赖数据是否返回；数据就绪见 waitForRouteReady） */

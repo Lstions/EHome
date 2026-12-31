@@ -35,7 +35,7 @@ describe('MainLayout route navigation UX', () => {
  */
 describe('MainLayout WS 徽标三态（B3）', () => {
   it('模板绑定的是「当前 token 是否失效」而不是裸布尔（重新登录后必须自动回正常态）', () => {
-    expect(layoutSource).toContain('wsStore.isCurrentTokenInvalidated()')
+    expect(layoutSource).toContain('wsStore.isCurrentSessionInvalidated()')
   })
 
   it('三态文案齐全：在线 / 离线 / 登录已失效', () => {

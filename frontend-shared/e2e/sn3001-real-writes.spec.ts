@@ -52,13 +52,13 @@ test.describe('SN-3001 开发实机写入与读回', () => {
     expect(createResponse.status()).toBe(202)
     const commandID = (await createResponse.json())?.data?.execution?.command_id as string
     expect(commandID).toMatch(/^[0-9a-f-]{36}$/)
-    const token = await page.evaluate(() => localStorage.getItem('token') || sessionStorage.getItem('token') || '')
     const expectedResult = Array.isArray(result) ? result : [result]
-    await expect.poll(async () => page.evaluate(async ({ id, authToken }) => {
-      const response = await fetch(`/api/v1/device-operations/${id}`, { headers: { Authorization: `Bearer ${authToken}` } })
+    // 会话由 HttpOnly Cookie 承载：页面内同源 fetch 自动携带，不再读取/拼接 token
+    await expect.poll(async () => page.evaluate(async ({ id }) => {
+      const response = await fetch(`/api/v1/device-operations/${id}`)
       const body = await response.json()
       return { status: body?.data?.status, result: body?.data?.verified_result }
-    }, { id: commandID, authToken: token }), { timeout: 30_000 }).toEqual({ status: 'SUCCEEDED', result: expectedResult })
+    }, { id: commandID }), { timeout: 30_000 }).toEqual({ status: 'SUCCEEDED', result: expectedResult })
     await expect.poll(async () => {
       const timeline = page.locator('.el-timeline-item').first()
       return await timeline.textContent()
@@ -71,21 +71,19 @@ test.describe('SN-3001 开发实机写入与读回', () => {
 
     // Return the command id through the REST view as an additional durable
     // assertion; the visible timeline is the browser-facing evidence.
-    const history = await page.evaluate(async authToken => {
-      const response = await fetch('/api/v1/edge-devices/1/operations', { headers: { Authorization: `Bearer ${authToken}` } })
+    const history = await page.evaluate(async () => {
+      const response = await fetch('/api/v1/edge-devices/1/operations')
       return (await response.json())?.data || []
-    }, token)
+    })
     expect(history[0]?.status).toBe('SUCCEEDED')
     return history[0]
   }
 
   async function waitForChannelBaud(page: Page, expected: number) {
-    const token = await page.evaluate(() => localStorage.getItem('token') || sessionStorage.getItem('token') || '')
-    await expect.poll(async () => page.evaluate(async ({ authToken }) => {
-      const headers = { Authorization: `Bearer ${authToken}` }
+    await expect.poll(async () => page.evaluate(async () => {
       const [channelsResponse, nodeResponse] = await Promise.all([
-        fetch('/api/v1/nodes/1/channels', { headers }),
-        fetch('/api/v1/nodes/1', { headers }),
+        fetch('/api/v1/nodes/1/channels'),
+        fetch('/api/v1/nodes/1'),
       ])
       const channels = await channelsResponse.json()
       const node = await nodeResponse.json()
@@ -93,16 +91,15 @@ test.describe('SN-3001 开发实机写入与读回', () => {
       const text = String(channel?.bus_config || '').replace(/^\\x|^0x/i, '')
       const baud = /^[0-9a-f]+$/i.test(text) && text.length >= 12 ? Number.parseInt(text.slice(4, 12), 16) : 0
       return { baud, sync: node?.data?.config_sync_state }
-    }, { authToken: token }), { timeout: 45_000 }).toEqual({ baud: expected, sync: 'in_sync' })
+    }), { timeout: 45_000 }).toEqual({ baud: expected, sync: 'in_sync' })
   }
 
   async function waitForEdgeAddress(page: Page, expected: number) {
-    const token = await page.evaluate(() => localStorage.getItem('token') || sessionStorage.getItem('token') || '')
-    await expect.poll(async () => page.evaluate(async ({ authToken }) => {
-      const response = await fetch('/api/v1/edge-devices/1', { headers: { Authorization: `Bearer ${authToken}` } })
+    await expect.poll(async () => page.evaluate(async () => {
+      const response = await fetch('/api/v1/edge-devices/1')
       const body = await response.json()
       return { address: String(body?.data?.hardware_id || ''), sync: body?.data?.node?.config_sync_state }
-    }, { authToken: token }), { timeout: 45_000 }).toEqual({ address: String(expected), sync: 'in_sync' })
+    }), { timeout: 45_000 }).toEqual({ address: String(expected), sync: 'in_sync' })
     // ConfigResult can race the first in_sync status report; leave one full
     // status interval before issuing the next physical request.
     await page.waitForTimeout(2_000)

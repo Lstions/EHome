@@ -20,12 +20,11 @@ test('2) ⭐ 代理真的接到 dev 后端（不是生产）', async ({ page, re
   })
   expect(r.status(), '登录应 200（证明代理通到 dev 后端）').toBe(200)
   const j = await r.json()
-  const token = j?.data?.token
-  expect(token, '应拿到 JWT').toBeTruthy()
+  expect(j?.data?.user?.username, '登录响应应包含用户信息').toBeTruthy()
+  expect(j?.data?.mfa_required, 'dev 管理账号不应处于 2FA 挑战状态（否则需先完成 2FA）').toBeFalsy()
 
-  const nodes = await request.get(BASE + '/api/v1/nodes', {
-    headers: { Authorization: 'Bearer ' + token },
-  })
+  // HttpOnly Cookie 会话：登录响应的 Set-Cookie 由同一 request context 自动保存并随请求携带
+  const nodes = await request.get(BASE + '/api/v1/nodes')
   expect(nodes.status()).toBe(200)
   const nj = await nodes.json()
   const ids = (nj?.data?.items ?? []).map((n: any) => n.node_id)

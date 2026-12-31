@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	authservice "ehome/backend/internal/auth"
 	"ehome/backend/internal/models"
 	"ehome/backend/testutil"
 
@@ -21,10 +20,7 @@ func TestJWTAuthWithDBValidatesAuthoritativeSessionVersion(t *testing.T) {
 	subjectKey := models.SystemAdminSubjectKey
 	user := models.User{Username: "admin", PasswordHash: "hash", Role: "admin", Enabled: true, SubjectKey: &subjectKey, SessionVersion: 1, InitializedAt: &now}
 	db.Create(&user)
-	token, err := authservice.SignSessionToken(user, jwtSecret, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueSessionForTest(t, db, user)
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

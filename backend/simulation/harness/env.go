@@ -335,9 +335,15 @@ func (e *Env) startServer(port int) error {
 		return fmt.Errorf("内部错误：数据库管理句柄未初始化")
 	}
 	cfg := e.admin.config
-	// CONFIG_PATH 指向运行目录下一个不存在的文件：使子进程只使用
-	// 代码内默认值 + 本函数注入的环境变量，杜绝仓库里的 config.yaml
+	// CONFIG_PATH 指向运行目录下的仿真配置：除 device.auth_mode=mtls 外
+	// 仍由代码默认值 + 本函数注入的环境变量决定，杜绝仓库里的 config.yaml
 	// （它指向开发库 localhost:5434/ehome）影响仿真确定性。
+	// harness 生成的是 mTLS 证书，而 2026-12-27 起设备链路默认 auth_mode=psk，
+	// 不显式指定 mtls 会因子进程缺少 psk_file 而启动失败。
+	cfgPath := filepath.Join(e.runDir, "sim-config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("device:\n  auth_mode: mtls\n"), 0o600); err != nil {
+		return fmt.Errorf("写入仿真配置失败: %w", err)
+	}
 	childEnv := mergeEnv(os.Environ(), map[string]string{
 		"EHOME_DB_HOST":     cfg.Host,
 		"EHOME_DB_PORT":     fmt.Sprintf("%d", cfg.Port),
@@ -369,7 +375,7 @@ func (e *Env) startServer(port int) error {
 		"EHOME_SIM_WINDOW_TICK": WindowTickInterval.String(),
 		// 命令执行 Deadline：生产恒 2 分钟，仿真 8s（理由见 CommandDeadline）。
 		"EHOME_SIM_COMMAND_DEADLINE": CommandDeadline.String(),
-		"CONFIG_PATH":                filepath.Join(e.runDir, "no-config.yaml"),
+		"CONFIG_PATH":                cfgPath,
 		"SEED_TEST_DATA":             "",
 		"EHOME_STATIC_DIR":           "",
 		// 空字符串 = 不启用 CORS 中间件（与生产同源部署一致）。
