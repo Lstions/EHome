@@ -1,4 +1,4 @@
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { feedback } from '@/utils/feedback'
@@ -47,14 +47,17 @@ export function useChannelList() {
   const hardwareTypeFilter = ref('')
 
   /**
-   * 消费节点页「查看全部」的 `?node=<序列号>` 深链（NodeOverview.navigateToNodeChannels 推的）。
+   * 消费 `?search=` 关键词与节点页「查看全部」的 `?node=<序列号>` 深链（NodeOverview.navigateToNodeChannels 推的）。
    *
    * 改前该 query 全仓无消费者 —— 用户在节点详情点「查看全部」，落到通道列表后
    * 筛选仍是「全部节点」，看到的是**全站**通道而不是刚看的那个节点的，
    * 且 URL 里的 node 参数与页面状态不一致（看起来像点了没反应/落错页）。
-   * 这里与既有 route.query.search 的初始化写法保持一致：初始化即生效，不弹提示。
+   * 初始化先读一次 query 供首屏取数/过滤直接使用（首屏请求由 onMounted(refreshData) 统一发，
+   * 不能在这里调 handleSearch，否则首屏会发两次请求）；同页后续 query 变化由下方 watch 跟进。
    */
   const route = useRoute()
+  const routeSearch = typeof route.query.search === 'string' ? route.query.search : ''
+  if (routeSearch) searchKeyword.value = routeSearch
   const routeNode = typeof route.query.node === 'string' ? route.query.node : ''
   if (routeNode) nodeFilter.value = routeNode
 
@@ -269,6 +272,21 @@ export function useChannelList() {
     loadError.value = ''
     void refreshData()
   }
+
+  // 同页再次深链跳转（组件不重挂载）时响应 query 变化；均非 immediate，
+  // 初值已在 setup 写入，首屏只由 onMounted(refreshData) 取数一次。
+  watch(() => [route?.query?.search, route?.query?.node] as const, ([s, n]) => {
+    const nextSearch = typeof s === 'string' ? s : ''
+    const nextNode = typeof n === 'string' ? n : ''
+    const searchChanged = nextSearch !== searchKeyword.value
+    const nodeChanged = nextNode !== nodeFilter.value
+    if (!searchChanged && !nodeChanged) return
+    if (searchChanged) searchKeyword.value = nextSearch
+    if (nodeChanged) nodeFilter.value = nextNode
+    // search 只在当前页本地过滤，node 走服务端筛选；两者同跳一次到位：
+    // 若只有 search 变，回到第 1 页刷新一次即可（合并后同 tick 不会重复发请求）。
+    handleSearch()
+  })
 
   onMounted(() => {
     refreshData()

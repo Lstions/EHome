@@ -780,9 +780,25 @@ const activeFilterCount = computed(() =>
 
 // 路由参数初始化（必须在 useDebouncedSearch 之后）
 if (routeSearch) searchKeyword.value = routeSearch
+// 同步对齐 debouncedKeyword，让 getListParams 首次请求就带 search，避免首屏双发或未筛选闪烁。
+debouncedKeyword.value = searchKeyword.value
 if (['active', 'online', 'offline', 'warning', 'error', 'disabled', 'pending'].includes(routeStatus)) {
   statusFilter.value = routeStatus
 }
+
+// 同页再次深链跳转（组件不重挂载）时跟随 query 变化；非 immediate 避免首屏重复取数。
+// search 仍走 useDebouncedSearch 的防抖与筛选 watch 收口，不直接调 fetchDevices。
+watch(() => route?.query?.search, (val) => {
+  const next = typeof val === 'string' ? val : ''
+  if (next !== searchKeyword.value) searchKeyword.value = next
+})
+watch(() => route?.query?.status, (val) => {
+  const next = typeof val === 'string' ? val : ''
+  // 空串（URL 清掉 status，如点侧栏回干净 /edge-device）同步清空筛选；其它非法值忽略。
+  if (next === '' || ['active', 'online', 'offline', 'warning', 'error', 'disabled', 'pending'].includes(next)) {
+    if (next !== statusFilter.value) statusFilter.value = next
+  }
+})
 
 // 删除管理 — 由 useDeviceDelete composable 封装
 const {

@@ -69,7 +69,9 @@ export function useNodeList() {
   // 跟随的是 composable 那个(永远为空), 结果是"搜索框能打字、请求里却没有 search",
   // 且在单测里表现为"筛选项看起来生效、实际没下发"。故此处按同一语义 (清空立即生效、
   // 非空延迟 300ms) 直接对页面自己的 ref 做防抖。
-  const debouncedSearch = ref('')
+  // 初值对齐 searchKeyword（已消费 ?search= 深链）：否则首屏请求不带 search 却显示关键词，
+  // 或防抖到期后再补发一次重复请求。
+  const debouncedSearch = ref(searchKeyword.value)
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
   watch(searchKeyword, (val) => {
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
@@ -235,6 +237,31 @@ export function useNodeList() {
     if (!filterReady) return
     currentPage.value = 1
     void fetchNodes()
+  })
+
+  // 同页再次深链跳转（组件不重挂载）时跟随 URL query 更新筛选。
+  // search 只改 searchKeyword，复用上面的 300ms 防抖链，不直接调 fetchNodes。
+  watch(() => route?.query?.search, (val) => {
+    const next = typeof val === 'string' ? val : ''
+    if (next !== searchKeyword.value) searchKeyword.value = next
+  })
+  watch(() => route?.query?.status, (val) => {
+    const next = typeof val === 'string' ? val : ''
+    // 合法值与清空（query 移除/空串）才同步；其它非法字符串忽略，不冲掉当前筛选。
+    if (next !== '' && next !== 'online' && next !== 'offline') return
+    if (next !== statusFilter.value) statusFilter.value = next
+  })
+  // ?action=add 只负责打开弹窗；切到其它 query 时绝不自动关掉用户已打开的弹窗。
+  watch(() => route?.query?.action, (val) => {
+    if (val === 'add') addDialogVisible.value = true
+  })
+  // 弹窗关闭后清掉 URL 里的 ?action=add，否则下次再执行「新建节点」因 URL 不变不会重新打开。
+  watch(addDialogVisible, (visible) => {
+    if (!visible && route?.query?.action === 'add') {
+      const query = { ...route.query }
+      delete query.action
+      router.replace?.({ query })
+    }
   })
 
   // 跳转详情（新版节点总览页）

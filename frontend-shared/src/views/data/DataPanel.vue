@@ -334,7 +334,7 @@ export type { RowData } from './rowData'
  *   · 统计卡的 .stat-* 与移动端 @media 段（DataPanel.spec 的 §4.2.5/§4.3 源码断言）；
  *   · 路由参数解析（?device= / ?range=）与页面级取数入口 handleQuery/fetchData。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { feedback } from '@/utils/feedback'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -687,42 +687,83 @@ onMounted(() => {
     // A5：先等设备列表就绪再消费 `?device=` —— 否则预填的 id 在 deviceList 里找不到，
     // el-select 会因选项缺失而显示空白（看起来像"深链没生效"）。
     await fetchDevices()
-    applyQueryPrefill()
+    // 首屏列表就绪后才允许 query watch 生效，避免 watch 提前插入的占位项被 fetchDevices 整体覆盖。
+    devicesReady = true
+    applyDeviceQuery()
   })()
 })
 
 /**
- * A5：消费 `?device=<device_pk>&range=<24h|7d|30d>` 深链。
+ * A5：消费 `?device=<device_pk>&range=<24h|7d|30d>` 深链（初始化与同页再次跳转共用）。
  *
- * 改前 /data 的 route.query 零消费：从设备详情或图表"查看历史"跳进来，
- * 用户还得手动选设备 + 选时间范围（4 步），URL 上的参数被完全忽略。
- * 非法值一律忽略（不报错、不改成别的设备），保持"无 query 时行为与改前一致"。
+ * deviceId 只要求是合法正整数（不要求落在前 500 条 deviceList 里，超出首屏列表的设备同样可直达）。
+ * 非法值一律忽略（不报错、不改成别的设备）；只有 deviceId / timeRange 实际变化且已选设备时才触发 handleQuery。
  */
-function applyQueryPrefill() {
+// 已拉过详情的深链设备 id：fetchDevices 覆盖列表后补回占位项时不必重复请求详情。
+let devicesReady = false
+const detailRequestedIds = new Set<number>()
+// 已解析出的深链设备名称：fetchDevices 用缓存覆盖列表后再次补入占位项时仍能显示真名。
+const resolvedDeviceNames = new Map<number, string>()
+
+function ensureQueryDeviceOption(deviceId: number) {
+  if (!deviceList.value.some(d => d.id === deviceId)) {
+    // 先同步占位补入并立即触发查询，el-select 立刻能显示 label，也避免异步 getDetail 期间
+    // 用户又改了 query 导致旧响应覆盖新选择；这里只需 id/name 供下拉展示，故用局部断言兜底。
+    deviceList.value.unshift({
+      id: deviceId,
+      name: resolvedDeviceNames.get(deviceId) || `设备 #${deviceId}`,
+    } as EdgeDevice)
+  }
+  if (detailRequestedIds.has(deviceId)) return
+  detailRequestedIds.add(deviceId)
+  void edgeDeviceApi.getDetail(deviceId)
+    .then((detail) => {
+      const name = detail?.name || `设备 #${deviceId}`
+      resolvedDeviceNames.set(deviceId, name)
+      // 只回填名称、按 id 定位当前项：即使期间切走了设备或 fetchDevices 重刷了列表也不串台。
+      const target = deviceList.value.find(d => d.id === deviceId)
+      if (target) target.name = name
+    })
+    .catch(() => {
+      // 详情拉取失败保留「设备 #<id>」占位名，不影响按该 id 查询历史数据。
+      detailRequestedIds.delete(deviceId)
+    })
+}
+
+function applyDeviceQuery() {
   // 深链只是"锦上添花"：route 缺失/异常时绝不能让整页取数挂掉（onMounted 里是异步调用，
   // 抛出去会变成未处理拒绝——测试全绿但 vitest 退出码 1 的那种隐蔽故障）。
   const query = route?.query
   if (!query) return
   const rawDevice = query.device
   const rawRange = query.range
-  let applied = false
+  let deviceChanged = false
+  let rangeChanged = false
 
   if (typeof rawDevice === 'string' && rawDevice.trim() !== '') {
     const parsed = Number(rawDevice)
-    // 只接受**在设备列表里真实存在**的 id：否则 el-select 显示空值，
-    // 用户会以为页面坏了。列表未含该 id 时安静忽略。
-    if (Number.isFinite(parsed) && deviceList.value.some(d => d.id === parsed)) {
-      queryForm.deviceId = parsed
-      applied = true
+    if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed > 0) {
+      if (queryForm.deviceId !== parsed) {
+        queryForm.deviceId = parsed
+        deviceChanged = true
+      }
+      ensureQueryDeviceOption(parsed)
     }
   }
   if (typeof rawRange === 'string' && (TIME_RANGE_VALUES as readonly string[]).includes(rawRange)) {
-    queryForm.timeRange = rawRange
-    applied = true
+    if (queryForm.timeRange !== rawRange) {
+      queryForm.timeRange = rawRange
+      rangeChanged = true
+    }
   }
-  // 有 device 才自动查（复用 handleQuery，一次请求，不另写取数路径）。
-  if (applied && queryForm.deviceId) handleQuery()
+  // 复用 handleQuery（自带 currentPage=1 + fetchData）；只有 range 变化但未选设备时不发空查询。
+  if ((deviceChanged || rangeChanged) && queryForm.deviceId) handleQuery()
 }
+
+// 非 immediate：首屏已由 onMounted 在 fetchDevices 后消费一次；此后同页 query 变化再走这里。
+watch(() => [route?.query?.device, route?.query?.range] as const, () => {
+  if (devicesReady) applyDeviceQuery()
+})
 
 // 订阅解绑与防抖清理在 useDataPanelRealtime 内部的 onUnmounted 完成（同一生命周期）。
 </script>

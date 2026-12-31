@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { reactive } from 'vue'
 import DataPanel from '@/views/data/DataPanel.vue'
 import dataPanelSource from '@/views/data/DataPanel.vue?raw'
 import { edgeDeviceApi } from '@/api/edgeDevice'
@@ -582,8 +583,7 @@ describe('DataPanel', () => {
   //
   // 改前 /data 的 route.query 零消费：从设备详情/图表"查看历史"跳进来，
   // 用户还得手动选设备+时间范围（4 步），URL 参数被完全忽略。
-  // 注意：预填只在**设备列表里真实存在**该 id 时才生效（否则 el-select 显示空白，
-  // 看起来像深链没生效）。本 spec 的设备列表是 [1, 42]。
+  // deviceId 只要是合法正整数即生效；不在首屏列表里的设备会先补占位选项再拉详情回填名称。
   describe('A5 深链预填', () => {
     /**
      * 断言走**行为面**而非 `wrapper.vm`：`<script setup>` 不暴露内部状态
@@ -608,9 +608,64 @@ describe('DataPanel', () => {
       expect(vi.mocked(edgeDeviceApi.getDeviceHistory)).not.toHaveBeenCalled()
     })
 
-    it('?device=999（不在设备列表里）被忽略 —— 避免选中态空白', async () => {
+    it.each(['0', '-1', '12.5'])('?device=%s（非正整数）被忽略，且不发起查询', async (raw) => {
+      mockRouteQuery.value = { device: raw }
+      const wrapper = getMounted()
+      await flushPromises()
+      expect(vi.mocked(edgeDeviceApi.getDeviceHistory)).not.toHaveBeenCalled()
+      expect(wrapper.findAll('select')[0].element.value).toBe('')
+    })
+
+    it('?device=999 不在初始设备列表里也生效并自动查询，getDetail 返回后下拉含远端设备名称', async () => {
+      mockRouteQuery.value = { device: '999', range: '7d' }
+      vi.mocked(edgeDeviceApi.getDetail).mockResolvedValueOnce({ id: 999, name: '远端设备' } as any)
+      const wrapper = getMounted()
+      await flushPromises()
+      await flushPromises()
+
+      expect(lastHistoryCall()).toBeTruthy()
+      expect(deviceIdOf(lastHistoryCall())).toBe(999)
+      const deviceSelect = wrapper.findAll('select')[0]
+      expect(deviceSelect.element.value).toBe('999')
+      const optionLabels = deviceSelect.findAll('option').map(o => o.text())
+      expect(optionLabels).toContain('远端设备')
+    })
+
+    it('?device=999 的 getDetail 失败时兜底占位项仍可展示并已完成查询', async () => {
       mockRouteQuery.value = { device: '999' }
-      getMounted()
+      vi.mocked(edgeDeviceApi.getDetail).mockRejectedValueOnce(new Error('not found'))
+      const wrapper = getMounted()
+      await flushPromises()
+      await flushPromises()
+
+      expect(deviceIdOf(lastHistoryCall())).toBe(999)
+      const optionLabels = wrapper.findAll('select')[0].findAll('option').map(o => o.text())
+      expect(optionLabels).toContain('设备 #999')
+    })
+
+    it('同页 route.query 变化时再次生效；值未实际变化不重复查询', async () => {
+      // useRoute 返回的 query 引用固定，但把 query 本身换成 reactive 对象后，
+      // getter watch 对 route.query.device / range 的属性读取会被追踪。
+      mockRouteQuery.value = reactive({ device: '42', range: '24h' }) as Record<string, unknown>
+      vi.mocked(edgeDeviceApi.getDetail).mockResolvedValue({ id: 999, name: '远端设备' } as any)
+      const wrapper = getMounted()
+      await flushPromises()
+      expect(deviceIdOf(lastHistoryCall())).toBe(42)
+
+      vi.mocked(edgeDeviceApi.getDeviceHistory).mockClear()
+      mockRouteQuery.value.device = '999'
+      mockRouteQuery.value.range = '7d'
+      await flushPromises()
+      await flushPromises()
+
+      expect(vi.mocked(edgeDeviceApi.getDeviceHistory)).toHaveBeenCalledTimes(1)
+      expect(deviceIdOf(lastHistoryCall())).toBe(999)
+      expect(wrapper.findAll('select')[0].element.value).toBe('999')
+      expect(wrapper.findAll('select')[1].element.value).toBe('7d')
+      expect(wrapper.findAll('select')[0].findAll('option').map(o => o.text())).toContain('远端设备')
+
+      vi.mocked(edgeDeviceApi.getDeviceHistory).mockClear()
+      mockRouteQuery.value.range = '7d'
       await flushPromises()
       expect(vi.mocked(edgeDeviceApi.getDeviceHistory)).not.toHaveBeenCalled()
     })
