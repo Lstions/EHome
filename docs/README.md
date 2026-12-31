@@ -1,7 +1,7 @@
 # EHomeSystem 文档中心
 
 > **版本**: v3.4（v3.3 已交付 + v3.4 已落地：时序化 5/5 / 告警引擎 3/4 / Redis 退役 4/4）
-> **更新**: 2026-08-22（文档体系重建 v2.0 规范）
+> **更新**: 2026-12-31（鉴权增强与公网安全方案文档同步）
 > **规范**: [规范/文档规范.md](规范/文档规范.md) — 所有文档的命名/目录/状态强制约束
 > **术语基准**: [设计/术语表.md](设计/术语表.md)
 
@@ -26,6 +26,13 @@
 | [archive/](archive/) | 历史归档（已取代/已实施，不再更新） | 已过时 |
 
 ## 变更清单
+
+### 2026-12-31（**鉴权增强与公网安全方案** —— 已实施，待验收）
+
+- **实施能力**：服务端会话 `auth_sessions` + JWT `sid`（standard 24h / keep_login 30d 绝对 / trusted 永不过期 + 400d Cookie 自动续签）；HttpOnly Cookie（`ehome_session`，Secure 基于可信代理判定）+ Bearer 兼容 + CSRF；`logout` 仅当前 / `logout-all` / 改密全量撤销；登录设备列表与单设备撤销；TOTP 2FA（RFC 6238、防重放）+ 10 个一次性恢复码（仅 HMAC 哈希）+ 挑战/限流 + HKDF/AES-256-GCM 密钥派生（`EHOME_JWT_SECRET` 轮换需 `ehomectl auth reset-2fa`）；密码策略 12–72 字节且≠用户名；公网加固（`EHOME_TRUSTED_PROXIES`、`EHOME_METRICS_TOKEN`、安全头/CSP/HSTS、CSRF、1 MiB body 上限、HTTP Server 超时、非开发模式 CORS 禁 `*`）；审计扩展；前端 Cookie 会话、2FA 登录与账户安全页；WS 去 query token、会话复核与断连。
+- **文档同步**：[计划/鉴权增强与公网安全方案-2026-12-31.md](计划/鉴权增强与公网安全方案-2026-12-31.md) 状态改为「已实施（待验收）」并追加 §12 实施记录与差异；[设计/认证授权.md](设计/认证授权.md) 升级 v3.5（数据模型/流程/端点/错误码/限流/审计/WS/CSRF/密码策略/验收）；[操作/认证与账户运维指南.md](操作/认证与账户运维指南.md) 升级 v2.0（2FA/恢复码/reset-2fa/会话/JWT 轮换/排障/两种部署命令）；新增 [操作/部署-容器与非容器-2026-12-31.md](操作/部署-容器与非容器-2026-12-31.md)（容器 compose 与非容器二进制/systemd/nginx 双部署、HTTPS 反代头/HSTS、可信代理对照、8443 PSK/mTLS 禁 tls、证书与恢复手段一致）；[操作/部署3.0到生产服务器-2026-10-18.md](操作/部署3.0到生产服务器-2026-10-18.md) 追加 2026-12-31 安全基线更新；[设计/系统监控.md](设计/系统监控.md)、[操作/环境变量收敛-2026-11-14.md](操作/环境变量收敛-2026-11-14.md)、[设计/数据库表清单与数据字典.md](设计/数据库表清单与数据字典.md)、[操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md](操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md) 同步；部署资产：`.env.example`、`docker-compose.yml`、`docker-compose.example.yml`、`deploy/prod/docker-compose.30.yml`（Web 端口绑定 127.0.0.1、新增两变量）、`deploy/monitoring/prometheus.yml` + `README.md`（Bearer `credentials_file` 可选挂载）、`deploy/blackbox/probes/04-health.sh`（按 `EHOME_METRICS_TOKEN` 分支：无令牌 401 对照 + 带 Bearer 200）；`Dockerfile` 未改非 root（列为部署建议，条件/步骤见部署指南 §11）。
+- **部署变更**：Web 端口仅绑定 `127.0.0.1`（根/镜像 compose `${HOME_PORT:-18090}`、生产 compose `${EHOME_HTTP_PORT:-18090}`）；公网仅暴露 nginx 443；容器经 docker bridge 网关/子网配置可信代理、非容器配 `127.0.0.1,::1`；设备 8443 保持可配置并须防火墙限源且 `auth_mode` 仅 psk/mtls；`.env.example` 更新 JWT/Origin/初始管理员/新增变量注释。
+- **验收**：后端 `go vet` + 全量 Go 测试（含新增 49 个测试函数）、PostgreSQL 模式 auth/websocket 测试、SIM-AUTH 仿真（8 场景）、前端 `pnpm typecheck`/`pnpm build`/vitest（253 文件 3240 passed；2 个既有无关失败）通过；**沙箱部署验证通过**：[验证/鉴权增强-沙箱部署验证-2026-12-31.md](验证/鉴权增强-沙箱部署验证-2026-12-31.md)（容器部署 90/90、非容器部署 44/44：保持登录/2FA/恢复码/可信设备/CSRF/安全头/可信代理/metrics/WS/重启持久化/审计落库；同时修复 `.dockerignore` 未排除本机缓存导致 build 上下文 >8GB 的问题）。未执行：真实浏览器 E2E、正常网络下的完整 Dockerfile 多阶段构建、生产公网演练；已知差异与未纳入项见方案 §12.3/§12.4。
 
 ### 2026-12-22（**ESP32 固件编译与 CI/CD 产出规范 + 三端版本管理** —— 已实现）
 
