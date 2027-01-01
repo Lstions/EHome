@@ -4,6 +4,8 @@
  */
 #include "device_op.h"
 
+#include "factory_reset_namespaces.h"
+
 static const char *const s_result_names[] = {
     [DEVOP_OK]                    = "OK",
     [DEVOP_ERR_UNKNOWN_OP]        = "UNKNOWN_OP",
@@ -24,18 +26,15 @@ const char *device_op_name(device_op_t op)
     switch (op) {
     case DEVICE_OP_REBOOT:                  return "REBOOT";
     case DEVICE_OP_FACTORY_RESET_KEEP_CONN: return "FACTORY_RESET_KEEP_CONN";
+    case DEVICE_OP_FACTORY_RESET_FULL:      return "FACTORY_RESET_FULL";
     default:                                return "UNKNOWN";
     }
 }
 
 /**
- * 远程"恢复出厂"擦除清单 —— **单一事实来源**。
- *
- * 只有 config：擦掉它迫使设备重启后重新 Hello + 拉取完整配置。
- *
- * 刻意【不在】这里的两项（改动前请读 device_op.h 的理由）：
- *   - wifi_cfg : 擦掉就再也连不回来（远程变砖）
- *   - ota      : 固件/回滚状态，不是"配置"；擦它可能触发非预期回滚
+ * op2（保留连通性恢复出厂）擦除清单：仅 config。
+ * op3（完整恢复出厂）直接复用 factory_reset_namespaces.h 的
+ * FACTORY_RESET_NAMESPACES（单一来源），不在此另抄一份 6 项名单。
  */
 static const char *const s_factory_ns[] = {
     "config",
@@ -82,6 +81,12 @@ const char *const *device_op_factory_namespaces(size_t *count_out)
     return s_factory_ns;
 }
 
+const char *const *device_op_full_factory_namespaces(size_t *count_out)
+{
+    if (count_out != NULL) *count_out = FACTORY_RESET_NAMESPACE_COUNT;
+    return FACTORY_RESET_NAMESPACES;
+}
+
 device_op_result_t device_op_execute(const device_op_io_t *io, void *io_ctx,
                                      device_op_t op,
                                      bool *restarted_out)
@@ -90,7 +95,8 @@ device_op_result_t device_op_execute(const device_op_io_t *io, void *io_ctx,
     if (io == NULL) return DEVOP_ERR_BAD_ARG;
 
     /* 操作码不认识：什么都不做（版本不匹配时不要把设备弄成半执行状态） */
-    if (op != DEVICE_OP_REBOOT && op != DEVICE_OP_FACTORY_RESET_KEEP_CONN) {
+    if (op != DEVICE_OP_REBOOT && op != DEVICE_OP_FACTORY_RESET_KEEP_CONN &&
+        op != DEVICE_OP_FACTORY_RESET_FULL) {
         return DEVOP_ERR_UNKNOWN_OP;
     }
 
@@ -103,14 +109,23 @@ device_op_result_t device_op_execute(const device_op_io_t *io, void *io_ctx,
         return DEVOP_ERR_BUSY;
     }
 
-    /* ---- 步骤 1：恢复出厂先擦 B 档（仅 config）----
+    /* ---- 步骤 1：恢复出厂先擦 NVS（op2 仅 config；op3 完整出厂白名单）----
      * 重启操作不擦任何东西。 */
+    const char *const *erase_list = NULL;
+    size_t erase_count = 0;
     if (op == DEVICE_OP_FACTORY_RESET_KEEP_CONN) {
-        for (size_t i = 0; i < FACTORY_NS_COUNT; i++) {
+        erase_list = s_factory_ns;
+        erase_count = FACTORY_NS_COUNT;
+    } else if (op == DEVICE_OP_FACTORY_RESET_FULL) {
+        erase_list = FACTORY_RESET_NAMESPACES;
+        erase_count = FACTORY_RESET_NAMESPACE_COUNT;
+    }
+    if (erase_count > 0) {
+        for (size_t i = 0; i < erase_count; i++) {
             /* 任何一项擦不掉都算失败：不继续、不重启，把结果如实报给前端。
              * 注意：此处 **不** 因为某项失败就跳过 ACK —— 失败也要让前端知道。 */
             if (io->erase_namespace == NULL ||
-                io->erase_namespace(io_ctx, s_factory_ns[i]) != 0) {
+                io->erase_namespace(io_ctx, erase_list[i]) != 0) {
                 if (io->flush_ack != NULL) {
                     /* 报【真实结果】而不是笼统失败：前端据此区分
                      * "擦不掉"（ERASE_FAILED，可重试）与其它原因。 */
@@ -128,6 +143,13 @@ device_op_result_t device_op_execute(const device_op_io_t *io, void *io_ctx,
     /* ---- 步骤 2：把 ACK 送出去（必须在重启之前）----
      * 顺序不能反：先重启就断链，前端永远拿不到结果。 */
     if (io->flush_ack == NULL || io->flush_ack(io_ctx, DEVOP_OK) != 0) {
+        /* op3 已擦除全部 6 项：NVS 已空，不能让 RAM 旧配置继续运行。
+         * 即使 ACK 送不出去，只要 io->restart 存在也必须重启（尽量让设备回到干净状态）。 */
+        if (op == DEVICE_OP_FACTORY_RESET_FULL && io->restart != NULL) {
+            if (restarted_out != NULL) *restarted_out = true;
+            io->restart(io_ctx);   /* 设备上不返回 */
+            return DEVOP_ERR_ACK_FLUSH_FAILED;
+        }
         /* ACK 送不出去也【不重启】—— 否则操作员看到的是"点了没反应"，
          * 而设备其实重启了。宁可保持现状让操作员重试。
          * 同理解除单飞，让重试可行。 */

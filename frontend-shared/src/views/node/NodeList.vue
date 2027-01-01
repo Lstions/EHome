@@ -87,7 +87,7 @@
           </el-button>
         </el-button-group>
         
-        <el-button type="primary" @click="openAddDialog">
+        <el-button type="primary" data-test="node-add-node" @click="openAddDialog">
           <el-icon><Plus /></el-icon>
           添加节点
         </el-button>
@@ -157,39 +157,15 @@
 
     </template>
 
-    <!-- 两个对话框挂在页面级、**不进 `v-else` 分支**：加载骨架屏期间组件同样存在，
+    <!-- 弹窗挂在页面级、**不进 `v-else` 分支**：加载骨架屏期间组件同样存在，
          深链 ?action=add 一进来就能弹（放进 v-else 会等到骨架屏消失才出现）。 -->
 
-    <!-- 添加节点（手动注册）：POST /api/v1/nodes 的真实入口。
-         改前工具栏按钮 push('/node?action=add')、空态快捷动作只弹一句
-         ElMessage.info('跳转添加页面'), 两者全仓都没有消费者 —— 有按钮、没落点。 -->
-    <el-dialog
+    <!-- 添加节点（蓝牙配网）：主入口弹窗；成功后节点上线即成为节点并刷新列表 -->
+    <NodeProvisioningDialog
       v-model="addDialogVisible"
-      title="添加节点"
-      width="480px"
-      :close-on-click-modal="false"
-      @closed="resetAddForm"
-    >
-      <el-form label-width="96px" @submit.prevent>
-        <el-form-item label="设备 ID" required>
-          <el-input
-            v-model="addForm.node_id"
-            placeholder="F0F5BD02F35C"
-            maxlength="12"
-            clearable
-            @keyup.enter="submitAddNode"
-          />
-          <div class="form-hint">12 位十六进制 MAC，例：F0F5BD02F35C</div>
-        </el-form-item>
-        <el-form-item label="名称">
-          <el-input v-model="addForm.name" placeholder="可选，留空用设备 ID" @keyup.enter="submitAddNode" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="addDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="addSubmitting" @click="submitAddNode">确定</el-button>
-      </template>
-    </el-dialog>
+      mode="add"
+      @added="handleProvisioningAdded"
+    />
 
     <!-- OTA 升级对话框：复用生产组件 OTAForm（与 NodeOverview 同一契约），
          改前这里 push('/firmware?node=X')，而 FirmwareManage.vue 0 命中
@@ -218,12 +194,13 @@ import StatCard from '@/components/common/StatCard.vue'
 import OTAForm from '@/components/forms/OTAForm.vue'
 import NodeGridCard from './components/NodeGridCard.vue'
 import NodeTable from './components/NodeTable.vue'
+import NodeProvisioningDialog from '@/components/node/NodeProvisioningDialog.vue'
 import { useNodeList } from './composables/useNodeList'
 
 /**
  * 本页只做编排：列表状态与动作在 composables/useNodeList.ts；卡片/宽表两个自包含
  * 模板片段在 components/（通过事件回传动作，不各自持有列表状态）。
- * 骨架屏、统计卡、工具栏、筛选标签、分页器与两个对话框必须留在**页面文件**里 ——
+ * 骨架屏、统计卡、工具栏、筛选标签、分页器与弹窗（NodeProvisioningDialog/OTAForm）必须留在**页面文件**里 ——
  * DashboardSkeletonGeometry / FillContrastContract / listPageConventions 等源码门禁
  * 直接读 NodeList.vue 定位它们（含「页面模板必须有 el-pagination」的列表页口径）。
  */
@@ -234,11 +211,10 @@ const {
   selectedProfileLabel, retryProfileCatalog,
   hasActiveFilters, filteredNodes, stats,
   loading, refreshing,
-  addDialogVisible, addForm, addSubmitting,
+  addDialogVisible, openAddDialog, handleProvisioningAdded,
   otaDialogVisible, otaNode,
   fetchNodes, refreshData,
   handleSearch, handlePageSizeChange, clearFilters, handleStatClick,
-  openAddDialog, resetAddForm, submitAddNode,
   handleOTASuccess, handleQuickAction, handleDelete, goToDetail,
 } = useNodeList()
 </script>

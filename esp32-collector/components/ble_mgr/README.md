@@ -31,7 +31,7 @@ esp_timer/esp_log）；其可判定逻辑（分片、鉴权门控、命令分发
 
 - `ble_mgr.c`：GATT 写回调只 `memcpy` + 非阻塞入队 `ble_worker`，立即返回，让
   ATT Write Response 先发出；不调用 `ble_proto_*`。
-- `ble_worker.c`：独立任务（栈 4096、队列 4，均可 Kconfig 配置），单 FIFO 顺序处理
+- `ble_worker.c`：独立任务（栈 8192、队列 4，均可 Kconfig 配置；栈已为配网 PSA/NVS 路径提高），单 FIFO 顺序处理
   `FRAGMENT` / `CONNECT` / `DISCONNECT` / `RESET`；所有 `ble_proto_*` 运行时调用只在
   此任务。事件与响应帧携带连接代号（generation），丢弃旧连接的分片/响应。
 - 响应 TX：worker 的 emit 把完整响应帧拷入 TX 队列（深度 4），用 `ble_npl_event`
@@ -57,7 +57,7 @@ BLE/NimBLE Kconfig 的单一来源是上述片段，不在本 README 重复维�
 - `CONFIG_EHOME_BLE_MGR_ADV_INTERVAL_MAX_MS` = 150
 - `CONFIG_EHOME_BLE_MGR_PREFERRED_MTU` = 256
 - `CONFIG_EHOME_BLE_MGR_DEVICE_NAME_PREFIX` = "EHome-"
-- `CONFIG_EHOME_BLE_MGR_WORKER_STACK_SIZE` = 4096
+- `CONFIG_EHOME_BLE_MGR_WORKER_STACK_SIZE` = 8192
 - `CONFIG_EHOME_BLE_MGR_WORKER_QUEUE_DEPTH` = 4
 - `CONFIG_EHOME_BLE_MGR_WORKER_PRIORITY` = 5
 - `CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH` = 4
@@ -77,13 +77,14 @@ BLE/NimBLE Kconfig 的单一来源是上述片段，不在本 README 重复维�
 
 ### 鉴权密钥 provider
 
-`cfg.key_provider` 从构建期 `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX`（32 位 hex =
-16 字节，必须与后端该设备的 BLE auth key 一致）解析提供密钥（见 `ble_auth_key.c`）；
+`cfg.key_provider` 每次从加密 NVS（命名空间 `ble_auth` / key `key`，
+24 B 单 blob，见 `ble_auth_key_store.c` 的 `ble_auth_key_load/store/clear`）读取 16 字节
+ble_auth_key（由蓝牙配网 PROVISION 写入，必须与后端该设备的 BLE auth key 一致）；
 未配置/非法时 `has_key_out=false`，BLE 鉴权 fail-closed：
 
 ```c
-/* main.c 的 provider：解析编译期配置；空/非法 => has_key_out=false */
-if (ble_auth_key_parse_hex(CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX, s_key) != ESP_OK) {
+/* main.c 的 provider：每次从加密 NVS 读取；未配置 => has_key_out=false */
+if (ble_auth_key_load(s_key) != ESP_OK) {
     *has_key_out = false;
     return ESP_OK;
 }
@@ -93,7 +94,8 @@ return ESP_OK;
 ```
 
 （`ble_auth.h` 约定 `has_key_out=false` ⇒ 拒绝握手，不静默放行；设备未配置
-与后端一致的 BLE key 时 BLE 会回 `no_key`，不读 cert_store/certs 分区/NVS。）
+ble_auth_key 时 BLE 会回 `no_key`，且 `device_unprovisioned` 回调为 true，
+协议层仅开放待配网白名单 GET_INFO/WIFI_SCAN/PROVISION/PROV_KEY_EXCHANGE。）
 
 也可注入外部创建的 `ble_auth_t *auth`（替换 `ble_auth_simple` 实现时使用）；
 此时 `key_provider` 被忽略，本组件不释放外部 auth。

@@ -25,6 +25,27 @@ extern "C" {
  */
 bool tls_esp_psk_config_valid(const uint8_t *psk, size_t psk_len, const char *identity);
 
+/** 配网服务器 TLS-PSK 探针失败分类（用于映射 server_unreachable / server_tls_failed）。 */
+typedef enum {
+    TLS_ESP_PROBE_OK = 0,
+    TLS_ESP_PROBE_UNREACHABLE,  /* DNS 解析失败 / socket/TCP 连接失败 / 连接超时 */
+    TLS_ESP_PROBE_TLS_FAILED,   /* TLS/PSK 握手失败/被拒绝/握手超时/TCP 握手中关闭 */
+    TLS_ESP_PROBE_LOCAL_CONFIG, /* 本地 PSK/identity 配置非法或分配失败等本地问题 */
+    TLS_ESP_PROBE_OTHER,        /* 无法归类的其它错误（调用方按服务器 TLS 失败处理） */
+} tls_esp_probe_result_t;
+
+const char *tls_esp_probe_result_name(tls_esp_probe_result_t r);
+
+/**
+ * @brief 把 esp_tls 失败三样（last_error/esp_tls_code/cert_flags）归约为探针失败分类。
+ *
+ * 判据：DNS/socket/TCP 连接失败/连接超时 → UNREACHABLE；
+ *       证书 flags、TLS/PSK 握手失败、对端 alert、握手超时、TCP 在握手中关闭、
+ *       mbedtls 层错误 → TLS_FAILED；SE/config/alloc 类 → LOCAL_CONFIG/OTHER。
+ */
+tls_esp_probe_result_t tls_esp_probe_classify(unsigned last_error,
+                                              int esp_tls_code, int cert_flags);
+
 #ifdef __cplusplus
 }
 #endif

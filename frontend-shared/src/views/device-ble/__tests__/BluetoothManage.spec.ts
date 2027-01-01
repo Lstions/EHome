@@ -14,11 +14,12 @@ import { fromHex, type BleDiagnostic } from '@/services/ble'
  * 协议编解码/分片/HMAC 由 services/ble/__tests__ 逐字节覆盖。
  */
 
-const { mockGet, mockDetectEnvironment, mockCreateBleClient, mockFeedback, mockClientRef, mockRoute } = vi.hoisted(() => {
+const { mockGet, mockNodeDetail, mockDetectEnvironment, mockCreateBleClient, mockFeedback, mockClientRef, mockRoute, mockPush } = vi.hoisted(() => {
   const ref: { current: any } = { current: null }
   const route = { params: { id: 'node-1' }, query: {}, path: '/node/node-1/ble' }
   return {
     mockGet: vi.fn(),
+    mockNodeDetail: vi.fn(),
     mockDetectEnvironment: vi.fn(),
     mockCreateBleClient: vi.fn((options: unknown) => {
       const client = ref.current
@@ -27,6 +28,7 @@ const { mockGet, mockDetectEnvironment, mockCreateBleClient, mockFeedback, mockC
     }),
     mockClientRef: ref,
     mockRoute: route,
+    mockPush: vi.fn(),
     mockFeedback: {
       success: vi.fn(),
       error: vi.fn(),
@@ -39,12 +41,15 @@ const { mockGet, mockDetectEnvironment, mockCreateBleClient, mockFeedback, mockC
 
 vi.mock('vue-router', () => ({
   useRoute: () => mockRoute,
+  useRouter: () => ({ push: mockPush }),
 }))
 
 vi.mock('@/api/nodeBleAuthKey', () => ({
   nodeBleAuthKeyApi: { get: mockGet },
   isBleAuthKeyHex: (value: unknown) => typeof value === 'string' && /^[0-9a-f]{32}$/i.test(value),
 }))
+// 数字 DB id 解析真实 node_id 用节点详情接口（openReprovisionDialog）。
+vi.mock('@/api/node', () => ({ nodeApi: { getDetail: mockNodeDetail } }))
 
 vi.mock('@/utils/feedback', () => ({ default: mockFeedback }))
 
@@ -140,7 +145,15 @@ function createFakeClient(): any {
 function mountPage() {
   return mount(BluetoothManage, {
     global: {
-      stubs: { PageHeader: { template: '<div class="page-header-stub" />' } },
+      stubs: {
+        PageHeader: { template: '<div class="page-header-stub" />' },
+        NodeProvisioningDialog: {
+          name: 'NodeProvisioningDialog',
+          props: ['modelValue', 'mode', 'nodeId'],
+          emits: ['update:modelValue', 'reprovisioned'],
+          template: '<div data-test="np-dialog-stub" />',
+        },
+      },
     },
   })
 }
@@ -155,6 +168,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockGet.mockReset()
   mockGet.mockResolvedValue({ node_id: 'node-1', ble_auth_key: KEY_HEX })
+  mockNodeDetail.mockReset()
+  mockNodeDetail.mockResolvedValue({ node_id: 'node-1' })
   mockRoute.params.id = 'node-1'
   mockRoute.path = '/node/node-1/ble'
   mockDetectEnvironment.mockReturnValue(SUPPORTED_ENV)
@@ -312,13 +327,121 @@ describe('蓝牙本地管理页 — 管理操作', () => {
     await wrapper.find('[data-test="ble-factory-reset"]').trigger('click')
     await flushPromises()
     expect(mockFeedback.confirmDanger).toHaveBeenCalledTimes(1)
-    expect(mockFeedback.confirmDanger.mock.calls[0][0]).toContain('保留 BLE 鉴权密钥')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).toContain('BLE 鉴权密钥')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).toContain('重新配网')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).toContain('链路 PSK')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).not.toContain('待蓝牙配网')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).not.toContain('设备接入')
+    expect(mockFeedback.confirmDanger.mock.calls[0][0]).not.toContain('保留 BLE 鉴权密钥')
     expect(client.factoryReset).toHaveBeenCalledTimes(1)
 
     mockFeedback.confirmDanger.mockResolvedValueOnce(false)
     await wrapper.find('[data-test="ble-factory-reset"]').trigger('click')
     await flushPromises()
     expect(client.factoryReset).toHaveBeenCalledTimes(1)
+  })
+
+  it('提供已配置节点「重新配网」入口：在本页打开 NodeProvisioningDialog(reprovision) 并传入解析后的 node_id', async () => {
+    const wrapper = mountPage()
+    const button = wrapper.find('[data-test="ble-reprovision-entry"]')
+    expect(button.exists()).toBe(true)
+    expect(button.text()).toContain('重新配网')
+    expect(wrapper.findComponent({ name: 'NodeProvisioningDialog' }).props('modelValue')).toBe(false)
+    await button.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(dialog.props('modelValue')).toBe(true)
+    expect(dialog.props('mode')).toBe('reprovision')
+    expect(dialog.props('nodeId')).toBe('node-1')
+    expect(mockPush).not.toHaveBeenCalled()
+  })
+
+  it('打开「重新配网」弹窗前静默断开并复位本页已有 BLE 连接（不弹 info）', async () => {
+    const wrapper = mountPage()
+    const client = await connectPage(wrapper)
+    expect(wrapper.find('[data-test="ble-state"]').text()).toBe('已连接')
+    expect(wrapper.find('[data-test="ble-info-card"]').text()).toContain('c6-n8')
+    expect(wrapper.find('[data-test="ble-link-source"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="ble-reprovision-entry"]').trigger('click')
+    await flushPromises()
+
+    expect(client.disconnect).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="ble-state"]').text()).toBe('已断开')
+    expect(wrapper.find('[data-test="ble-info-card"]').text()).not.toContain('c6-n8')
+    expect(wrapper.find('[data-test="ble-link-source"]').exists()).toBe(false)
+    expect(mockFeedback.info).not.toHaveBeenCalled()
+    const dialog = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(dialog.props('modelValue')).toBe(true)
+    expect(dialog.props('mode')).toBe('reprovision')
+    expect(dialog.props('nodeId')).toBe('node-1')
+  })
+
+  it('其它 BLE 操作进行中时「重新配网」按钮禁用且不打开弹窗', async () => {
+    const wrapper = mountPage()
+    const client = await connectPage(wrapper)
+    let releaseSave!: () => void
+    client.wifiSet = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseSave = resolve
+        }),
+    )
+    await wrapper.find('#ble-wifi-ssid').setValue('MyWiFi')
+    await wrapper.find('[data-test="ble-wifi-save"]').trigger('click')
+    await flushPromises()
+    const entry = wrapper.find('[data-test="ble-reprovision-entry"]')
+    expect(entry.attributes('disabled')).toBeDefined()
+    await entry.trigger('click')
+    await flushPromises()
+    expect(mockNodeDetail).not.toHaveBeenCalled()
+    expect(wrapper.findComponent({ name: 'NodeProvisioningDialog' }).props('modelValue')).toBe(false)
+    releaseSave()
+    await flushPromises()
+    expect(entry.attributes('disabled')).toBeUndefined()
+  })
+
+  it('数字 DB id 打开重新配网弹窗：通过节点详情解析真实 node_id，不把数字 id 当 node_id', async () => {
+    mockRoute.params.id = '12'
+    mockRoute.path = '/node/12/ble'
+    mockNodeDetail.mockResolvedValueOnce({ node_id: 'F0F5BD02F35C' })
+    const wrapper = mountPage()
+    await wrapper.find('[data-test="ble-reprovision-entry"]').trigger('click')
+    await flushPromises()
+    expect(mockNodeDetail).toHaveBeenCalledWith('12')
+    const dialog = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(dialog.props('modelValue')).toBe(true)
+    expect(dialog.props('mode')).toBe('reprovision')
+    expect(dialog.props('nodeId')).toBe('F0F5BD02F35C')
+  })
+
+  it('已连接设备优先用握手/设备信息里的真实 node_id（数字路由参数不会透传）', async () => {
+    mockRoute.params.id = '12'
+    mockRoute.path = '/node/12/ble'
+    mockGet.mockResolvedValue({ node_id: 'node-real-abc', ble_auth_key: KEY_HEX })
+    const client = createFakeClient()
+    client.nodeId = 'node-real-abc'
+    mockClientRef.current = client
+    const wrapper = mountPage()
+    await connectPage(wrapper)
+    await wrapper.find('[data-test="ble-reprovision-entry"]').trigger('click')
+    await flushPromises()
+    expect(mockNodeDetail).not.toHaveBeenCalled()
+    const dialog = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(dialog.props('modelValue')).toBe(true)
+    expect(dialog.props('nodeId')).toBe('node-real-abc')
+  })
+
+  it('无法解析真实 node_id（节点详情失败/缺 node_id）：禁止打开弹窗并提示', async () => {
+    mockRoute.params.id = '12'
+    mockRoute.path = '/node/12/ble'
+    mockNodeDetail.mockRejectedValueOnce(new Error('404'))
+    const wrapper = mountPage()
+    await wrapper.find('[data-test="ble-reprovision-entry"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(dialog.props('modelValue')).toBe(false)
+    expect(mockFeedback.warning).toHaveBeenCalledWith(expect.stringContaining('无法解析真实 node_id'))
   })
 
   it('断开连接会清空已展示的数据', async () => {
@@ -358,6 +481,7 @@ describe('蓝牙本地管理页 — BLE OTA 入口与升级锁', () => {
       'ble-push-cert',
       'ble-reboot',
       'ble-factory-reset',
+      'ble-reprovision-entry',
     ]) {
       expect(wrapper.find(`[data-test="${selector}"]`).attributes('disabled')).toBeDefined()
     }

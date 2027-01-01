@@ -22,10 +22,18 @@ control:
 # 也可显式 tls（单向证书、不认证设备）或 mtls（双向证书，需 client CA）。
 # 旧 mTLS 配置升级必须显式写 auth_mode: mtls；缺省按 psk 且缺 psk_file 会启动失败。
 # psk_file 仅从 config.yaml 配置（文件 0600，每行 node_id=<64 位 hex>，不含 key 打印）。
+# 启动加载允许空文件/仅注释（新部署动态生成 PSK）；缺失/不可读/非法仍拒绝启动。
+# 运行期 KeyManager 会按需 EnsureKey/RotateKey 原子写盘并热切换，所以文件所在目录必须可写
+#（容器部署见 deploy/prod/docker-compose.30.yml 的 ./certs/psk 可写挂载）。
+# device.public_host / device.public_port 是写给设备的 3.0 链路可达地址（BLE 配网材料）；
+# public_host 只接受 IPv4 或域名（1..63 字节，不接受 IPv6，规则与固件 link_cfg_validate 对齐）。
+# 两者必须成对配置，缺失时配网材料接口 503；device_claim_ttl_seconds（顶层，默认 1800，60..86400）。
 # device:
 #   addr: ":8443"
 #   auth_mode: psk
-#   psk_file: /certs/link-psk.keys
+#   psk_file: /certs/psk/link-psk.keys
+#   public_host: ehome.example.com
+#   public_port: 8443
 #   cert_file: /certs/server.crt   # tls/mtls 必填（保留）
 #   key_file: /certs/server.key    # tls/mtls 必填（保留）
 #   client_ca_file: /certs/ca.pem  # mtls 必填（client_ca_files 仍合并）

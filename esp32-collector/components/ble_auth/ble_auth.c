@@ -50,3 +50,16 @@ void ble_auth_reset(ble_auth_t *auth)
     }
     auth->ops->reset(auth->ctx);
 }
+
+esp_err_t ble_auth_get_session_key(ble_auth_t *auth,
+                                   uint8_t key_out[BLE_AUTH_SESSION_KEY_LEN])
+{
+    if (key_out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (auth == NULL || auth->ops == NULL || auth->ops->session_key == NULL) {
+        /* 实现未提供会话密钥能力 ⇒ 拒绝（不会返回全零"密钥"）。 */
+        return ESP_ERR_INVALID_STATE;
+    }
+    return auth->ops->session_key(auth->ctx, key_out);
+}

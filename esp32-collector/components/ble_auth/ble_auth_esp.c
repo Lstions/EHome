@@ -13,8 +13,7 @@
  * 独立实现交叉验证（不是自己比自己）。
  *
  * ## 为什么 `ble_auth_key` 不在这里
- * 密钥由 main.c 的 provider 从编译期配置
- * `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX` 提供（见 ble_auth_key.c）。
+ * 密钥由 main.c 的 provider 每次从加密 NVS 读取（ble_auth_key_store.c）提供；
  * 本文件**只做密码学原语**，不持有、不缓存密钥材料。
  */
 

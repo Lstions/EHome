@@ -104,6 +104,7 @@ describe('Phase 0.3 菜单门禁工具自证', () => {
   it('模型自身：14 个导航目标、路径唯一', () => {
     // 14 → 13（2026-10-23）：/logical-device 随逻辑设备概念移除（见
     // .contract/logical-device-removal.md）。分母如实缩小，断言仍然 fail-closed。
+    // 14 → 13（2027-01-01）：/device-provisioning 随认领 UI 移除（添加节点并入节点页弹窗）。
     expect(NAV_DESTINATIONS).toHaveLength(13)
     expect(new Set(ALL).size).toBe(13)
     expect(expectedNavPathsInOrder()).toEqual(ALL)

@@ -33,6 +33,7 @@ import (
 	"ehome/backend/internal/notify"
 	"ehome/backend/internal/offlinedetector"
 	"ehome/backend/internal/ota"
+	"ehome/backend/internal/provisioning"
 	"ehome/backend/internal/seed"
 	"ehome/backend/internal/sourceref"
 	"ehome/backend/internal/telemetry"
@@ -472,7 +473,7 @@ func main() {
 	// 2026-11-14：监听由「证书三件套齐全」推导（config.Load 的派生），不再有
 	// EHOME_DEVICE_ENABLED / device.enabled 开关。半配置（例如有 cert/key 但没 CA）
 	// 在这里被 Validate 拒绝 —— 「我配了」与「设备连不上」否则长得一模一样。
-	if err := cfg.Device.Validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		logger.Fatalf("Invalid device transport configuration: %v", err)
 	}
 
@@ -590,11 +591,40 @@ func main() {
 	logger.Infof("Certificate service ready: trusted_ca=%d device_trust_ca=%d issuing_ca=%v private_key_encrypted=%v",
 		len(certMgr.TrustedCAs()), len(certMgr.DeviceTrustPEM()) > 0,
 		certMgr.HasIssuingCA(), certMgr.EncryptsPrivateKeys())
+	// 待配网认领与配网材料：KeyManager 在 auth_mode=psk 时打开（允许空/仅注释 key 文件，
+	// 运行期按需 EnsureKey/RotateKey 原子写盘并热切换）。必须在 ClaimManager 与设备监听之前。
+	keyMgr, err := openDeviceKeyManager(cfg)
+	if err != nil {
+		logger.Fatalf("Device PSK key manager startup failed: %v", err)
+	}
+	if keyMgr != nil {
+		defer keyMgr.Close()
+		logger.Infof("Device PSK key manager ready: entries=%d", keyMgr.Authenticator().KeyCount())
+	}
+	claimMgr := provisioning.NewClaimManager(db, certMgr, keyMgr, provisioning.ClaimManagerOptions{
+		TTL:        cfg.DeviceClaimTTL(),
+		PublicHost: cfg.Device.PublicHost,
+		PublicPort: cfg.Device.PublicPort,
+	})
+	// Hello 转正消费认领：必须在设备监听启动前注入，否则首批 Hello 看不到认领。
+	nodeMgr.SetDeviceClaimConsumer(claimMgr)
+	if cfg.Device.PublicHost == "" || cfg.Device.PublicPort == 0 {
+		logger.Warnf("Device provisioning: device.public_host/device.public_port is not configured; " +
+			"provisioning-bundle endpoints will fail closed with 503")
+	}
+	claimCleanupCtx, claimCleanupStop := context.WithCancel(context.Background())
+	defer claimCleanupStop()
+	if removed, err := claimMgr.CleanupExpired(claimCleanupCtx, time.Now()); err != nil {
+		logger.Warnf("Device claim startup cleanup failed: %v", err)
+	} else if removed > 0 {
+		logger.Infof("Device claim startup cleanup removed %d expired/stale claim(s)", removed)
+	}
+	go claimMgr.RunCleanup(claimCleanupCtx, time.Minute)
 	// 数据层时序化 (v3.4 §3.2.4): 最新值缓存回调接线 (api 包函数, 避免包依赖环)。
 	// Bring up the 3.0 listener now that FrameHandler exists. It uses the SAME
 	// registry the bridge above holds, so a device that authenticates becomes
 	// immediately addressable over TCP.
-	devTransport, err := startDeviceTransport(cfg, nodeMgr.FrameHandler(), deviceRegistry)
+	devTransport, err := startDeviceTransport(cfg, nodeMgr.FrameHandler(), deviceRegistry, keyMgr)
 	if err != nil {
 		logger.Fatalf("Device transport: %v", err)
 	}
@@ -1113,7 +1143,7 @@ func main() {
 	// RawDiagnosticsEnabled 是**代码字面量**，不是环境变量（2026-11-14）：
 	// 生产的取值从未被切换过；保留策略字段只是为了让「未审计的 raw 读写面」
 	// 在源码里显式可见。要关掉它，改这一行并随代码评审。
-	api.SetupRoutes(r, db, wsHub, nodeMgr, otaMgr, driverRegistry, commandService, alertEvaluator, automationEvaluator, automationPlanner, datasourceSvc, sourceGroupSvc, notifyDispatcher, fieldResolver.registry, certMgr, api.ControlPolicy{
+	api.SetupRoutes(r, db, wsHub, nodeMgr, otaMgr, driverRegistry, commandService, alertEvaluator, automationEvaluator, automationPlanner, datasourceSvc, sourceGroupSvc, notifyDispatcher, fieldResolver.registry, certMgr, claimMgr, api.ControlPolicy{
 		RawDiagnosticsEnabled: true,
 	},
 		// 上传身份块策略：P1 起强制（缺块 → FW_IDENTITY_MISSING）；P0 过渡窗口如需

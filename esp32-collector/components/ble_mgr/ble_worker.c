@@ -54,6 +54,15 @@ static uint16_t s_active_handle = BLE_WORKER_CONN_HANDLE_NONE;
 /* 队列                                                                  */
 /* ==================================================================== */
 
+/* 用 volatile 逐字节清零，避免栈上敏感副本被编译器优化掉。 */
+static void secure_zero_stack(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+}
+
 static bool queue_push(const ble_worker_evt_t *evt, bool is_control)
 {
     bool ok = false;
@@ -126,6 +135,9 @@ static bool queue_pop(ble_worker_evt_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_count > 0) {
         *out = s_events[s_head];
+        /* 出队即清零槽位：分片可能含 PROVISION 密文 / WIFI_SET 明文密码，
+         * 不能留在队列缓冲里。 */
+        memset(&s_events[s_head], 0, sizeof s_events[s_head]);
         s_head = (s_head + 1) % s_cap;
         s_count--;
         got = true;
@@ -236,6 +248,8 @@ static void ble_worker_task(void *arg)
                 break;
             }
             worker_process(&evt);
+            /* 处理完立即清零本地副本（含命令载荷）。 */
+            memset(&evt, 0, sizeof evt);
             if (s_stop) {
                 break;
             }
@@ -280,14 +294,16 @@ bool ble_worker_post_fragment(const uint8_t *data, uint16_t len)
     evt.conn_handle = __atomic_load_n(&s_post_handle, __ATOMIC_ACQUIRE);
     evt.len = len;
     memcpy(evt.data, data, len);
-    if (!queue_push(&evt, false)) {
+    bool ok = queue_push(&evt, false);
+    if (!ok) {
         ESP_LOGW(BLE_WORKER_TAG,
                  "queue full: drop fragment op=0x%02x len=%u gen=%u",
                  (len >= 2) ? data[1] : 0, (unsigned)len,
                  (unsigned)evt.generation);
-        return false;
     }
-    return true;
+    /* 成功/失败路径都在返回前清零栈上副本（可能含 PROVISION 密文/WIFI_SET 明文密码）。 */
+    secure_zero_stack(&evt, sizeof evt);
+    return ok;
 }
 
 void ble_worker_post_event(ble_worker_evt_type_t type, uint16_t conn_handle)

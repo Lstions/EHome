@@ -202,3 +202,19 @@ if(NOT "${CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE}" STREQUAL "y")
         "  3) 或把上面 SDKCONFIG 文件里的该行改成 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y\n"
         "本断言不提供关闭开关：它保护的是『升级失败能不能自动回退』——现场最需要、也最难从日志里发现的能力。\n")
 endif()
+
+# ============================================================================
+# 配置期断言：NVS 加密（HMAC 方案）必须开启（2026-12-31 凭据加密存储方案）
+# ============================================================================
+# 凭据（WiFi/PSK/ble_auth）落加密 NVS 的前提，对 build_firmware.sh 与裸
+# `idf.py build` 都生效；缺任一配置直接失败，避免“看起来配了、其实明文落盘”。
+if(NOT "${CONFIG_NVS_ENCRYPTION}" STREQUAL "y"
+   OR NOT "${CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC}" STREQUAL "y"
+   OR NOT "${CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID}" STREQUAL "0")
+    message(FATAL_ERROR
+        "NVS 加密（HMAC 方案）配置缺失：CONFIG_NVS_ENCRYPTION='${CONFIG_NVS_ENCRYPTION}'，"
+        "CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC='${CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC}'，"
+        "CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID='${CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID}'；"
+        "要求分别为 y / y / 0。凭据必须以加密 NVS 落盘；请从 sdkconfig.defaults 重新生成配置"
+        "（rm -f sdkconfig sdkconfig.old 后重试）或走 ./build_firmware.sh <profile>。\n")
+endif()

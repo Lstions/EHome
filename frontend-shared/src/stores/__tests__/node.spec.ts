@@ -14,7 +14,7 @@ vi.mock('@/api/node', () => ({
     getList: vi.fn(() => Promise.resolve({ items: mockNodes, total: mockNodes.length })),
     getDetail: vi.fn((id: number | string) => Promise.resolve(mockNodes.find(n => n.id === id || n.node_id === String(id)) || mockNodes[0])),
     update: vi.fn(() => Promise.resolve()),
-    delete: vi.fn(() => Promise.resolve()),
+    delete: vi.fn(() => Promise.resolve({ deleted: true })),
   },
 }))
 
@@ -302,11 +302,11 @@ describe('useNodeStore', () => {
     await expect(update).rejects.toThrow('会话已变更')
     expect(store.nodes).toEqual([])
 
-    let resolveDelete!: () => void
-    vi.mocked(nodeApi.delete).mockImplementationOnce(() => new Promise<void>(resolve => { resolveDelete = resolve }))
+    let resolveDelete!: (value: { deleted: boolean }) => void
+    vi.mocked(nodeApi.delete).mockImplementationOnce(() => new Promise<{ deleted: boolean }>(resolve => { resolveDelete = resolve }))
     const deletion = store.deleteNode(1)
     store.clearCache()
-    resolveDelete()
+    resolveDelete({ deleted: true })
     await expect(deletion).rejects.toThrow('会话已变更')
     expect(store.nodes).toEqual([])
     expect(store.loading).toBe(false)
@@ -321,6 +321,39 @@ describe('useNodeStore', () => {
     expect(store.nodes.length).toBe(1)
     expect(store.nodes.find(n => n.id === 1)).toBeUndefined()
     expect(store.total).toBe(1)
+  })
+
+  it('deleteNode 透传 factoryReset 选项并返回恢复出厂结果', async () => {
+    await store.fetchNodes()
+    const { nodeApi } = await import('@/api/node')
+    vi.mocked(nodeApi.delete).mockResolvedValueOnce({ deleted: true, factory_reset: 'performed' })
+    const result = await store.deleteNode(1, { factoryReset: true })
+    expect(nodeApi.delete).toHaveBeenCalledWith(1, { factoryReset: true })
+    expect(result).toEqual({ deleted: true, factory_reset: 'performed' })
+    expect(store.nodes.find(n => n.id === 1)).toBeUndefined()
+    expect(store.total).toBe(1)
+  })
+
+  it('deleteNode 离线跳过恢复出厂时仍返回结果并乐观移除', async () => {
+    await store.fetchNodes()
+    const { nodeApi } = await import('@/api/node')
+    vi.mocked(nodeApi.delete).mockResolvedValueOnce({ deleted: true, factory_reset: 'skipped_offline' })
+    const result = await store.deleteNode(2, { factoryReset: true })
+    expect(result).toEqual({ deleted: true, factory_reset: 'skipped_offline' })
+    expect(store.nodes.find(n => n.id === 2)).toBeUndefined()
+    expect(store.total).toBe(1)
+  })
+
+  it('deleteNode 失败时不删除节点', async () => {
+    await store.fetchNodes()
+    const { nodeApi } = await import('@/api/node')
+    vi.mocked(nodeApi.delete).mockRejectedValueOnce(
+      Object.assign(new Error('device rejected'), { status: 409 }),
+    )
+    await expect(store.deleteNode(1, { factoryReset: true })).rejects.toThrow('device rejected')
+    expect(store.nodes.find(n => n.id === 1)).toBeDefined()
+    expect(store.nodes).toHaveLength(2)
+    expect(store.total).toBe(2)
   })
 
   // ── clearCache ────────────────────────────────────

@@ -86,10 +86,22 @@ describe('hex / nonce / 比较工具', () => {
     expect(fromHex('AB')).toEqual(Uint8Array.of(0xab))
   })
 
-  it('fromHex 拒绝空串 / 奇数长度 / 非 hex 字符', () => {
+  it('fromHex 拒绝空串 / 奇数长度 / 非 hex 字符，错误消息不泄露原始输入片段', () => {
     expect(() => fromHex('')).toThrow(BleError)
     expect(() => fromHex('abc')).toThrow(/十六进制/)
     expect(() => fromHex('zz')).toThrow(/十六进制/)
+    const secretFragment = 'deadbeefcafebabe1234'
+    let message = ''
+    try {
+      fromHex(secretFragment + 'zz')
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toMatch(/十六进制/)
+    expect(message).toMatch(/偶数长度/)
+    expect(message).not.toContain(secretFragment)
+    expect(message).not.toContain('deadbeef')
+    expect(message).not.toContain('zz')
   })
 
   it('randomNonce 产生 16 字节且两次不同', () => {

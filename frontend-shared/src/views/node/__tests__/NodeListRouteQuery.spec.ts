@@ -56,6 +56,7 @@ function mountList() {
         SkeletonCard: { template: '<div />' },
         EmptyState: { template: '<div />' },
         CountUp: { template: '<span />' },
+        NodeProvisioningDialog: { name: 'NodeProvisioningDialog', props: ['modelValue', 'mode'], template: '<div data-test="np-stub" />' },
       },
     },
   })

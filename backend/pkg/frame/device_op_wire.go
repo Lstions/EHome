@@ -10,7 +10,7 @@ import (
 // # Why this file exists at all
 //
 // The firmware defined the operation CODES (device_op.h: DEVICE_OP_REBOOT=1,
-// DEVICE_OP_FACTORY_RESET_KEEP_CONN=2) but neither end ever defined the PAYLOAD
+// DEVICE_OP_FACTORY_RESET_KEEP_CONN=2, DEVICE_OP_FACTORY_RESET_FULL=3) but neither end ever defined the PAYLOAD
 // FORMAT, and neither end had a decoder. A message type with no agreed body is
 // not a protocol, so this file defines it -- in pkg/frame, which design §2.5.2
 // designates as the single definition site for wire contracts, so there is one
@@ -61,6 +61,17 @@ type DeviceOpRequest struct {
 	RequestID string
 }
 
+// validDeviceOp reports whether op is a known wire operation code.
+// 值 append-only：新增 op 时必须同步扩展这里（编码与解码共用同一份白名单）。
+func validDeviceOp(op DeviceOp) bool {
+	switch op {
+	case DeviceOpReboot, DeviceOpFactoryResetKeepConn, DeviceOpFactoryResetFull:
+		return true
+	default:
+		return false
+	}
+}
+
 // EncodeDeviceOp builds the payload for a downlink MsgDeviceOp.
 //
 // The payload's FIRST BYTE is the message type (2.x convention, and what the
@@ -74,7 +85,7 @@ func EncodeDeviceOp(op DeviceOp, requestID string) ([]byte, error) {
 		return nil, fmt.Errorf("device op request_id is %d bytes, limit %d",
 			len(requestID), MaxDeviceOpRequestIDBytes)
 	}
-	if op != DeviceOpReboot && op != DeviceOpFactoryResetKeepConn {
+	if !validDeviceOp(op) {
 		return nil, fmt.Errorf("unknown device op %d", uint8(op))
 	}
 	enc := NewEncoder(MsgDeviceOp)
@@ -120,6 +131,9 @@ func DecodeDeviceOp(payload []byte) (DeviceOpRequest, error) {
 	}
 	if !seenOp {
 		return out, fmt.Errorf("device op: missing op_code")
+	}
+	if !validDeviceOp(out.Op) {
+		return out, fmt.Errorf("device op: unknown op %d", uint8(out.Op))
 	}
 	if !seenReq || out.RequestID == "" {
 		return out, fmt.Errorf("device op: missing request_id")

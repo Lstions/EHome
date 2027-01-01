@@ -19,6 +19,8 @@ import {
   decodeDeviceInfo,
   decodeDeviceStatus,
   decodeLinkConfig,
+  decodeProvKeyExchange,
+  decodeProvisionResult,
   decodeSetLinkConfig,
   decodeWifiScan,
   encodeAuthHello,
@@ -27,6 +29,8 @@ import {
   encodeCertCommit,
   encodeCertData,
   encodeFactoryReset,
+  encodeProvision,
+  encodeProvKeyExchange,
   encodeRequest,
   encodeSetLinkConfig,
   encodeWifiSet,
@@ -42,13 +46,16 @@ import {
 import { BleError, isBleError } from './errors'
 import { FragmentAssembler, encodeFragments } from './fragment'
 import { computeAuthProofs, constantTimeEqual, fromHex, randomNonce, sha256Hex } from './hmac'
+import { encryptProvisionPayload } from './session'
 import type { TlvReader, TlvWriter } from './tlv'
 import {
   BLE_AUTH_KEY_BYTES,
   BLE_AUTH_PROOF_BYTES,
   BLE_DEVICE_NAME_PREFIX,
+  BLE_ECDH_PUBLIC_KEY_BYTES,
   BLE_FRAGMENT,
   BLE_OPCODES,
+  BLE_PROVISION_KEY_BYTES,
   BLE_STATUS,
   CERT_DATA_CHUNK_BYTES,
   type BleDiagnostic,
@@ -68,6 +75,7 @@ import {
   type OtaStatus,
   type OtaUploadCallbacks,
   type OtaUploadResult,
+  type ProvisionResult,
   type SetLinkConfigResult,
   type WifiScanResult,
 } from './types'
@@ -110,6 +118,18 @@ export const OTA_ABORT_TIMEOUT_MS = 8000
 export const MAX_CONNECT_ATTEMPTS = 3
 /** 连接重试退避：第 1 次失败后 500ms，第 2 次失败后 1000ms。 */
 export const CONNECT_RETRY_DELAYS_MS = [500, 1000]
+/** PROV_KEY_EXCHANGE 超时（8s，与普通管理命令一致）。 */
+export const PROV_KEY_EXCHANGE_TIMEOUT_MS = 8000
+/** PROVISION 总超时：设备顺序校验 WiFi(20s)+服务器 TLS-PSK(8s)+写入余量（§13.3: 45s）。 */
+export const PROVISION_TIMEOUT_MS = 45000
+
+/** 未配置配网模式（authMode='provision'）无需 HMAC 握手即可发送的命令白名单（§5.4）。 */
+const PROVISION_PREAUTH_OPCODES = new Set<BleOpcode>([
+  BLE_OPCODES.GET_INFO,
+  BLE_OPCODES.WIFI_SCAN,
+  BLE_OPCODES.PROV_KEY_EXCHANGE,
+  BLE_OPCODES.PROVISION,
+])
 
 export interface BleClientOptions {
   /** 传输层；默认 WebBluetoothTransport（测试注入假实现） */
@@ -122,6 +142,13 @@ export interface BleClientOptions {
    * 用于握手 HMAC 身份）。入参只是 API 查询用的节点标识（路由参数/广播名）。
    */
   authKeyProvider: (nodeId: string) => Promise<BleAuthKeyProviderResult>
+  /**
+   * 鉴权模式：
+   *   · 'hmac'（默认）：连接后自动 AUTH_HELLO/AUTH_PROOF 双向握手，仅管理命令可用；
+   *   · 'provision'：未配置配网模式，不握手，仅允许 GET_INFO/WIFI_SCAN/PROV_KEY_EXCHANGE/PROVISION
+   *     （见方案 §5.4 未配置白名单），其余管理命令本地拒绝。
+   */
+  authMode?: 'hmac' | 'provision'
   /** 已知节点 ID（路由参数/手填）；省略时从广播名 `EHome-<node_id>` 解析 */
   nodeId?: string
   /** 普通命令超时，默认 8s */
@@ -155,6 +182,12 @@ export interface BleAuthKeyMaterial {
 }
 
 export type BleAuthKeyProviderResult = Uint8Array | string | BleAuthKeyMaterial
+
+/** 同连接升级 HMAC 握手的参数（bundle 里的 ble_auth_key + 设备真实 node_id）。 */
+export interface BleAuthenticateOptions {
+  bleAuthKey: Uint8Array | string
+  nodeId: string
+}
 
 export interface RequestOptions {
   timeoutMs?: number
@@ -200,6 +233,7 @@ export function parseNodeIdFromDeviceName(name: string | null | undefined): stri
 export class BleClient {
   private readonly transport: BleTransport
   private readonly authKeyProvider: (nodeId: string) => Promise<BleAuthKeyProviderResult>
+  private readonly authMode: 'hmac' | 'provision'
   private readonly configuredNodeId: string | null
   private readonly requestTimeoutMs: number
   private readonly handshakeTimeoutMs: number
@@ -226,6 +260,9 @@ export class BleClient {
   private deviceIdValue: string | null = null
   private nodeIdValue: string | null = null
   private authenticated = false
+  /** 最近一次成功 HMAC 握手的双方 nonce（已配置模式配网会话密钥 K_sess 的派生输入）。 */
+  private handshakeClientNonce: Uint8Array | null = null
+  private handshakeDeviceNonce: Uint8Array | null = null
   /** 固件升级进行中：其它非 OTA 管理命令本地拒绝，避免与 OTA 数据/状态交错。 */
   private otaUploading = false
   /** 最近一次 OTA_BEGIN 的固件信息（OTA_END 未显式给 sha256 时沿用）。 */
@@ -241,6 +278,7 @@ export class BleClient {
   constructor(options: BleClientOptions) {
     this.transport = options.transport ?? new WebBluetoothTransport()
     this.authKeyProvider = options.authKeyProvider
+    this.authMode = options.authMode ?? 'hmac'
     this.configuredNodeId = options.nodeId?.trim() || null
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
@@ -268,6 +306,69 @@ export class BleClient {
     return this.authenticated
   }
 
+  /** 是否处于未配置配网模式（免 HMAC 握手，仅配网命令）。 */
+  get isProvisionMode(): boolean {
+    return this.authMode === 'provision'
+  }
+
+  /**
+   * 最近一次成功 HMAC 握手的 nonce（AUTH_HELLO 发出的 client_nonce 与设备返回的 device_nonce）。
+   * 已配置模式配网：K_sess = HMAC-SHA256(ble_auth_key, 域 || node_id || 0x00 || client_nonce || server_nonce)。
+   * 未握手 / 已断开时为 null。
+   */
+  get handshakeNonces(): { clientNonce: Uint8Array; deviceNonce: Uint8Array } | null {
+    if (!this.handshakeClientNonce || !this.handshakeDeviceNonce) return null
+    return {
+      clientNonce: this.handshakeClientNonce.slice(),
+      deviceNonce: this.handshakeDeviceNonce.slice(),
+    }
+  }
+
+  /**
+   * 在同一 GATT 连接内执行 HMAC 握手（§13.2：已配置设备先用 provision 模式预检 GET_INFO，
+   * 若 unauthorized 或 caps bit1=0，不断开重连，直接在本连接内用 bundle 的 ble_auth_key 握手）。
+   * 复用 AUTH_HELLO/AUTH_PROOF 与 handshakeNonces；已握手时幂等返回。
+   */
+  async authenticate(
+    input: BleAuthenticateOptions | Uint8Array | string,
+    nodeIdArg?: string,
+  ): Promise<void> {
+    if (!this.transport.connected) {
+      throw new BleError('disconnected', '蓝牙未连接：无法执行握手鉴权')
+    }
+    let rawKey: Uint8Array | string
+    let rawNodeId: string
+    if (input && typeof input === 'object' && !(input instanceof Uint8Array)) {
+      rawKey = input.bleAuthKey
+      rawNodeId = input.nodeId
+    } else {
+      rawKey = input
+      rawNodeId = nodeIdArg ?? ''
+    }
+    const nodeId = rawNodeId.trim()
+    if (!nodeId) {
+      throw new BleError('node-id-required', '蓝牙握手鉴权缺少 node_id')
+    }
+    let key: Uint8Array
+    try {
+      key = typeof rawKey === 'string' ? fromHex(rawKey) : rawKey
+    } catch (error) {
+      throw new BleError('invalid-argument', `BLE 鉴权密钥格式非法：${bleErrorMessage(error)}`, {
+        cause: error,
+      })
+    }
+    if (key.length !== BLE_AUTH_KEY_BYTES) {
+      throw new BleError(
+        'invalid-argument',
+        `BLE 鉴权密钥长度非法：期望 ${BLE_AUTH_KEY_BYTES} 字节，实际 ${key.length} 字节`,
+      )
+    }
+    if (this.authenticated) return
+    const clientNonce = randomNonce()
+    const deviceNonce = await this.requestDeviceNonce(clientNonce)
+    await this.finishHandshake(key, nodeId, clientNonce, deviceNonce)
+  }
+
   get deviceName(): string | null {
     return this.deviceNameValue
   }
@@ -289,7 +390,11 @@ export class BleClient {
    * 连接设备并完成自动双向握手。
    * 必须在用户手势（按钮点击）中调用：requestDevice() 需要用户激活。
    */
-  async connect(): Promise<void> {
+  /**
+   * 连接设备。hmac 模式自动完成双向握手；provision 模式只建连接（要由调用方先 pickDevice）。
+   * reuseDevice=true 时复用已选设备，不重新弹 requestDevice（配网流程在点击手势里先选设备）。
+   */
+  async connect(options: { reuseDevice?: boolean } = {}): Promise<void> {
     if (
       this.currentState === 'connected' ||
       this.currentState === 'connecting' ||
@@ -304,8 +409,10 @@ export class BleClient {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       this.currentAttempt = attempt
       this.authenticated = false
+      this.handshakeClientNonce = null
+      this.handshakeDeviceNonce = null
       this.assembler.reset()
-      const reuseDevice = attempt > 1
+      const reuseDevice = options.reuseDevice === true || attempt > 1
       try {
         if (reuseDevice) {
           this.setState('connecting', `第 ${attempt}/${maxAttempts} 次尝试…`)
@@ -314,14 +421,27 @@ export class BleClient {
         if (!this.transportReportsStages) {
           this.reportDiagnostic(reuseDevice ? 'gatt-connect' : 'request-device')
         }
+        // 支持提前登记通知处理器的传输层会在 startNotifications() 前挂好监听，
+        // 避免通知早于监听注册的竞态；旧/假传输层仍在 connect 后调用 subscribe。
+        const packetHandler = (packet: Uint8Array) => this.handlePacket(packet)
+        if (this.transport.setNotificationHandler) {
+          this.transport.setNotificationHandler(packetHandler)
+        }
         const connection = await this.transport.connect(
           reuseDevice ? { reuseDevice: true } : undefined,
         )
         this.deviceNameValue = connection.deviceName
         this.deviceIdValue = connection.deviceId || null
         this.transport.onDisconnect = () => this.handleTransportDisconnect()
-        this.transport.subscribe((packet) => this.handlePacket(packet))
+        if (!this.transport.setNotificationHandler) {
+          this.transport.subscribe(packetHandler)
+        }
         this.setState('discovering')
+        if (this.authMode === 'provision') {
+          // 未配置模式不握手：设备无 ble_auth_key，仅开放配网命令白名单（§5.4）。
+          this.setState('connected')
+          return
+        }
         this.setState('authenticating')
         this.reportDiagnostic('handshake')
         // 每次尝试都重新握手（新的 client_nonce，不复用上次握手状态）。
@@ -364,8 +484,61 @@ export class BleClient {
     if (wasConnected) this.setState('disconnected')
   }
 
+  /**
+   * 先停止通知再断开（清理 Chrome/BlueZ 侧通知会话，避免重连后收不到通知）。
+   * 失败清理阶段调用；即使 stopNotifications 失败也必须完成断开。
+   */
+  async disconnectGracefully(): Promise<void> {
+    const wasConnected = this.currentState !== 'idle'
+    try {
+      await this.transport.stopNotifications?.()
+    } catch {
+      // 清理失败不影响断开。
+    }
+    this.teardown()
+    if (wasConnected) this.setState('disconnected')
+  }
+
   async getInfo(): Promise<DeviceInfo> {
     return decodeDeviceInfo(await this.request(BLE_OPCODES.GET_INFO))
+  }
+
+  /** 未配置配网：发送 PROV_KEY_EXCHANGE（0x17）并返回设备 65B 未压缩公钥。 */
+  async provKeyExchange(clientPublicKey: Uint8Array): Promise<Uint8Array> {
+    this.assertProvisionMode()
+    if (
+      clientPublicKey.length !== BLE_ECDH_PUBLIC_KEY_BYTES ||
+      clientPublicKey[0] !== 0x04
+    ) {
+      throw new BleError('invalid-argument', 'ECDH 客户端公钥必须为 65 字节未压缩 P-256 公钥')
+    }
+    const reader = await this.requestEncoded(
+      BLE_OPCODES.PROV_KEY_EXCHANGE,
+      (requestId) => encodeProvKeyExchange(requestId, clientPublicKey),
+      { timeoutMs: PROV_KEY_EXCHANGE_TIMEOUT_MS },
+    )
+    return decodeProvKeyExchange(reader)
+  }
+
+  /**
+   * 未配置配网：加密并发送 PROVISION（0x16）。
+   * request_id 由本方法分配并同时进入 AAD（§10），保证与帧里的 field 1 一致。
+   * 未配置模式（authMode=provision）用 ECDH 会话密钥；已配置模式（HMAC 握手后）用 HMAC 会话密钥。
+   */
+  async provisionEncrypted(plaintext: Uint8Array, sessionKey: Uint8Array): Promise<ProvisionResult> {
+    this.assertProvisionCommandAllowed()
+    if (sessionKey.length !== BLE_PROVISION_KEY_BYTES) {
+      throw new BleError('invalid-argument', `配网会话密钥必须为 ${BLE_PROVISION_KEY_BYTES} 字节`)
+    }
+    const requestId = this.allocateRequestId()
+    const { iv, ciphertext } = await encryptProvisionPayload({ key: sessionKey, requestId, plaintext })
+    const reader = await this.issue(
+      BLE_OPCODES.PROVISION,
+      requestId,
+      encodeProvision(requestId, iv, ciphertext),
+      { timeoutMs: PROVISION_TIMEOUT_MS },
+    )
+    return decodeProvisionResult(reader)
   }
 
   async getStatus(): Promise<DeviceStatus> {
@@ -589,6 +762,39 @@ export class BleClient {
 
   /* === 内部：握手 === */
 
+  private assertProvisionMode(): void {
+    if (this.authMode !== 'provision') {
+      throw new BleError('invalid-argument', '配网命令只能在未配置配网模式（authMode=provision）下发送')
+    }
+  }
+
+  /** PROVISION 可在未配置模式（ECDH 会话密钥）或 HMAC 已握手模式（HMAC 会话密钥）下发。 */
+  private assertProvisionCommandAllowed(): void {
+    if (this.authMode === 'provision') return
+    if (!this.authenticated) {
+      throw new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法下发配网配置')
+    }
+  }
+
+  /** 当前连接是否允许发送该命令（hmac 模式要求已握手；provision 模式只放行白名单）。 */
+  private isAuthorizedFor(opcode: BleOpcode, requireAuth: boolean): boolean {
+    // 握手命令始终免认证（固件 0x01/0x02 无条件放行；provision 模式也可同连接升级 HMAC）。
+    if (opcode === BLE_OPCODES.AUTH_HELLO || opcode === BLE_OPCODES.AUTH_PROOF) return true
+    if (this.authenticated) return true
+    if (this.authMode === 'provision') return PROVISION_PREAUTH_OPCODES.has(opcode)
+    return !requireAuth
+  }
+
+  private unauthorizedError(opcode: BleOpcode): BleError {
+    if (this.authMode === 'provision') {
+      return new BleError(
+        'unauthorized',
+        `未配置配网模式只允许配网命令（GET_INFO/WIFI_SCAN/PROV_KEY_EXCHANGE/PROVISION），已拒绝 0x${opcode.toString(16)}`,
+      )
+    }
+    return new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法执行管理命令')
+  }
+
   private assertOtaReady(): void {
     if (!this.transport.connected) throw new BleError('disconnected', '蓝牙未连接')
     if (!this.authenticated) {
@@ -665,15 +871,7 @@ export class BleClient {
 
   private async handshake(): Promise<void> {
     const clientNonce = randomNonce()
-    const hello = await this.requestEncoded(
-      BLE_OPCODES.AUTH_HELLO,
-      (requestId) => encodeAuthHello(requestId, clientNonce),
-      { requireAuth: false, timeoutMs: this.handshakeTimeoutMs },
-    )
-    const deviceNonce = hello.getBytes(3)
-    if (deviceNonce.length !== 16) {
-      throw new BleError('protocol-error', `AUTH_HELLO 的 device_nonce 长度非法：${deviceNonce.length}`)
-    }
+    const deviceNonce = await this.requestDeviceNonce(clientNonce)
 
     const advertisedNodeId = parseNodeIdFromDeviceName(this.deviceNameValue)
     // 路由参数/已知节点 ID 只用于请求后端 API：它可能是数字 DB id 或截断名，
@@ -739,6 +937,30 @@ export class BleClient {
       )
     }
 
+    await this.finishHandshake(key, nodeId, clientNonce, deviceNonce)
+  }
+
+  /** 发送 AUTH_HELLO 并取设备 nonce（首连握手与同连接升级共用）。 */
+  private async requestDeviceNonce(clientNonce: Uint8Array): Promise<Uint8Array> {
+    const hello = await this.requestEncoded(
+      BLE_OPCODES.AUTH_HELLO,
+      (requestId) => encodeAuthHello(requestId, clientNonce),
+      { requireAuth: false, timeoutMs: this.handshakeTimeoutMs },
+    )
+    const deviceNonce = hello.getBytes(3)
+    if (deviceNonce.length !== 16) {
+      throw new BleError('protocol-error', `AUTH_HELLO 的 device_nonce 长度非法：${deviceNonce.length}`)
+    }
+    return deviceNonce
+  }
+
+  /** 计算双向 proof、校验 server_proof 并保存握手 nonce/身份（首连握手与同连接升级共用）。 */
+  private async finishHandshake(
+    key: Uint8Array,
+    nodeId: string,
+    clientNonce: Uint8Array,
+    deviceNonce: Uint8Array,
+  ): Promise<void> {
     const { clientProof, serverProof } = await computeAuthProofs({
       key,
       nodeId,
@@ -760,8 +982,9 @@ export class BleClient {
         '设备鉴权失败：BLE 鉴权密钥不匹配（请确认节点 ID 与平台下发的密钥一致）',
       )
     }
-
     this.nodeIdValue = nodeId
+    this.handshakeClientNonce = clientNonce
+    this.handshakeDeviceNonce = deviceNonce
     this.authenticated = true
   }
 
@@ -796,10 +1019,8 @@ export class BleClient {
     if (!this.transport.connected) {
       return Promise.reject(new BleError('disconnected', '蓝牙未连接'))
     }
-    if (options.requireAuth !== false && !this.authenticated) {
-      return Promise.reject(
-        new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法执行管理命令'),
-      )
+    if (!this.isAuthorizedFor(opcode, options.requireAuth !== false)) {
+      return Promise.reject(this.unauthorizedError(opcode))
     }
     if (this.otaUploading && !isOtaOpcode(opcode)) {
       return Promise.reject(
@@ -829,8 +1050,11 @@ export class BleClient {
           item.reject(new BleError('disconnected', '蓝牙未连接'))
           continue
         }
-        if (item.kind === 'request' && item.options.requireAuth !== false && !this.authenticated) {
-          item.reject(new BleError('unauthorized', '尚未完成蓝牙握手鉴权，无法执行管理命令'))
+        if (
+          item.kind === 'request' &&
+          !this.isAuthorizedFor(item.opcode, item.options.requireAuth !== false)
+        ) {
+          item.reject(this.unauthorizedError(item.opcode))
           continue
         }
         if (item.kind === 'bulk' && !this.authenticated) {
@@ -971,6 +1195,8 @@ export class BleClient {
     this.failAllPending(error)
     this.clearQueue(error)
     this.authenticated = false
+    this.handshakeClientNonce = null
+    this.handshakeDeviceNonce = null
     this.otaSession = null
     this.assembler.reset()
     this.transport.onDisconnect = null
@@ -1080,7 +1306,7 @@ function authError(code: string | undefined, status: number): BleError {
     case 'no_key':
       return new BleError(
         'auth-failed',
-        '设备未配置 BLE 鉴权密钥（需使用构建期注入密钥的固件，并与后端记录一致）',
+        '设备未保存 BLE 鉴权密钥（可能已恢复出厂或尚未配网）：请在节点页「重新配网」后重试',
         { detail: code },
       )
     case 'auth_timeout':

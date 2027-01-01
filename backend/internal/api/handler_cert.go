@@ -93,6 +93,8 @@ func registerCertRoutes(v1 *gin.RouterGroup, db *gorm.DB, nodeMgr *nodemgr.Manag
 	// key. To deliver that key to the device, push a certificate with
 	// include_ble_key=true (or import with ble_auth_key).
 	v1.GET("/nodes/:id/ble-auth-key", func(c *gin.Context) {
+		// 返回共享密钥，禁止浏览器/代理缓存。
+		c.Header("Cache-Control", "no-store")
 		mgr, node, ok := resolve(c)
 		if !ok {
 			return
@@ -114,6 +116,8 @@ func registerCertRoutes(v1 *gin.RouterGroup, db *gorm.DB, nodeMgr *nodemgr.Manag
 	// certificate push with include_ble_key=true succeeds, so callers should
 	// push immediately after rotating.
 	v1.POST("/nodes/:id/ble-auth-key/rotate", func(c *gin.Context) {
+		// 返回轮换后的共享密钥，禁止缓存。
+		c.Header("Cache-Control", "no-store")
 		mgr, node, ok := resolve(c)
 		if !ok {
 			return

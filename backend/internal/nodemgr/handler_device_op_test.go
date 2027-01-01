@@ -264,6 +264,9 @@ func TestDeviceOpLabelIsBounded(t *testing.T) {
 	if got := deviceOpLabel(frame.DeviceOpFactoryResetKeepConn); got != "factory_reset" {
 		t.Errorf("factory label = %q", got)
 	}
+	if got := deviceOpLabel(frame.DeviceOpFactoryResetFull); got != "factory_reset_full" {
+		t.Errorf("full factory reset label = %q", got)
+	}
 	if got := deviceOpLabel(frame.DeviceOp(99)); got != "unknown" {
 		t.Errorf("unknown label = %q, want a bounded value", got)
 	}

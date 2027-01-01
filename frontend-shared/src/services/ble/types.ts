@@ -38,6 +38,10 @@ export const BLE_OPCODES = {
   WIFI_SET: 0x13,
   GET_LINK_CFG: 0x14,
   SET_LINK_CFG: 0x15,
+  /** 未配置配网：加密下发 WiFi/服务器/PSK/ble_auth_key（§10）。 */
+  PROVISION: 0x16,
+  /** 未配置配网：ECDH P-256 公钥交换（仅未配置模式开放）。 */
+  PROV_KEY_EXCHANGE: 0x17,
   CERT_BEGIN: 0x20,
   CERT_DATA: 0x21,
   CERT_COMMIT: 0x22,
@@ -112,6 +116,19 @@ export const BLE_AUTH_NONCE_BYTES = 16
 /** 握手 proof 长度（字节，取 HMAC-SHA256 前 16 字节）。 */
 export const BLE_AUTH_PROOF_BYTES = 16
 
+/** 配网会话域分隔串（未配置 ECDH 与已配置 HMAC 两种会话共用）。 */
+export const BLE_PROVISION_DOMAIN = 'EHOME-BLE-PROVISION-V1'
+/** 配网会话密钥长度（HKDF-SHA256 输出 32 字节，供 AES-256-GCM 使用）。 */
+export const BLE_PROVISION_KEY_BYTES = 32
+/** ECDH P-256 未压缩公钥长度（0x04 || X || Y）。 */
+export const BLE_ECDH_PUBLIC_KEY_BYTES = 65
+/** PROVISION 请求 IV 长度（AES-GCM 12 字节）。 */
+export const BLE_PROVISION_IV_BYTES = 12
+/** AES-GCM 认证标签长度（16 字节，附在密文末尾）。 */
+export const BLE_PROVISION_TAG_BYTES = 16
+/** 链路 PSK 长度（32 字节）。 */
+export const BLE_LINK_PSK_BYTES = 32
+
 /** AUTH_HELLO 请求字段：2 = client_nonce(bytes16)。 */
 export const AUTH_HELLO_REQUEST_FIELDS = { clientNonce: 2 } as const
 /** AUTH_HELLO 响应字段：3 = device_nonce(bytes16)。 */
@@ -138,6 +155,44 @@ export const INFO_FIELDS = {
   hwProfile: 19,
   /** 当前运行固件 ELF SHA-256（64 位小写 hex，旧固件缺失） */
   fwElfSha256: 20,
+  /** 能力位（bit0=支持加密 PROVISION，bit1=当前未配置/可配网；旧固件缺失） */
+  caps: 21,
+} as const
+
+/** GET_INFO 字段 21 caps 位定义。 */
+export const BLE_CAPS = {
+  /** bit0：支持加密 PROVISION */
+  PROVISION_ENCRYPTED: 1 << 0,
+  /** bit1：当前未配置/可配网（允许 ECDH 会话） */
+  UNPROVISIONED: 1 << 1,
+} as const
+
+/** PROV_KEY_EXCHANGE 请求字段：2 = client_pub(65B)。 */
+export const PROV_KEY_EXCHANGE_REQUEST_FIELDS = { clientPublicKey: 2 } as const
+
+/** PROV_KEY_EXCHANGE 响应字段：3 = server_pub(65B)。 */
+export const PROV_KEY_EXCHANGE_RESPONSE_FIELDS = { serverPublicKey: 3 } as const
+
+/** PROVISION 请求字段：2 = iv(12B)，3 = ciphertext（内层 TLV + 16B tag）。 */
+export const PROVISION_REQUEST_FIELDS = {
+  iv: 2,
+  ciphertext: 3,
+} as const
+
+/** PROVISION 响应字段（0x96）：10 = applied，11 = reboot_required。 */
+export const PROVISION_RESPONSE_FIELDS = {
+  applied: 10,
+  rebootRequired: 11,
+} as const
+
+/** PROVISION 内层明文 TLV 字段号（§10 字节约定）。 */
+export const PROVISION_TLV_FIELDS = {
+  wifiSsid: 10,
+  wifiPassword: 11,
+  linkHost: 12,
+  linkPort: 13,
+  linkPsk: 14,
+  bleAuthKey: 15,
 } as const
 
 /** GET_STATUS 响应字段（0x91）。 */
@@ -361,6 +416,14 @@ export interface DeviceInfo {
   hwProfile?: string
   /** 字段 20：运行固件 ELF SHA-256；旧固件缺失时为 undefined */
   fwElfSha256?: string
+  /** 字段 21：能力位（BLE_CAPS；旧固件缺失时为 undefined，页面据此提示升级） */
+  caps?: number
+}
+
+/** PROVISION（0x96）解码结果。 */
+export interface ProvisionResult {
+  applied: boolean
+  rebootRequired: boolean
 }
 
 /** GET_STATUS（0x91）解码结果。 */

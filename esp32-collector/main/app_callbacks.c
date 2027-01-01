@@ -656,6 +656,11 @@ void on_wifi_state_cb(wifi_mgr_state_t state, void *ctx)
     if (!s) return;
 
     switch (state) {
+    case WIFI_MGR_DISCONNECTED:
+        /* 未配置待配网 / 候选校验失败 abort 回滚后 STA 空闲：黄灯快闪。 */
+        rgb_led_set_state(LED_STATE_WIFI_NO_CREDS);
+        break;
+
     case WIFI_MGR_CONNECTED:
         rgb_led_set_state(LED_STATE_MQTT_CONNECTING);
         /* Pending OTA images are confirmed only by status_task after an uplink

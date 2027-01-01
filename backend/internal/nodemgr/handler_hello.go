@@ -1,6 +1,7 @@
 package nodemgr
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -396,11 +397,22 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 	if result.Error != nil && !errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		return reg, fmt.Errorf("lookup node: %w", result.Error)
 	}
+	// 待配网认领：在 Create/Save 前取名（只 Peek，不提前消费）；失败不阻断 Hello。
+	claimName := ""
+	if m.deviceClaimConsumer != nil {
+		name, _, err := m.deviceClaimConsumer.PeekClaim(context.Background(), deviceID)
+		if err != nil {
+			logger.Warnf("[%s] Peek device claim failed (continuing Hello): %v", deviceID, err)
+		} else {
+			claimName = name
+		}
+	}
 
 	now := time.Now()
 	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		node = models.Node{
 			NodeID:          deviceID,
+			Name:            claimName,
 			Model:           hello.Model,
 			FirmwareVersion: hello.FirmwareVersion,
 			ProtocolVersion: negotiatedProtocolVersion(hello.ProtocolVersion),
@@ -427,6 +439,7 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 		}
 		reg.node = node
 		reg.created = true
+		m.consumeDeviceClaimAfterHello(deviceID)
 		return reg, nil
 	}
 
@@ -439,6 +452,10 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 		// transition logic (last_online_time, NodeEvent, device init, HA discovery).
 		reg.oldStatus = ""
 		node.DeletedAt = gorm.DeletedAt{}
+		// 复活的软删节点：存在带名称的配网会话时采用新名称，无会话时保留旧名。
+		if claimName != "" {
+			node.Name = claimName
+		}
 	}
 
 	node.FirmwareVersion = hello.FirmwareVersion
@@ -483,7 +500,19 @@ func (m *Manager) registerNodeFromHello(deviceID string, hello parsedHello) (nod
 	}
 
 	reg.node = node
+	m.consumeDeviceClaimAfterHello(deviceID)
 	return reg, nil
+}
+
+// consumeDeviceClaimAfterHello 在节点持久化成功后消费待配网认领（删除 + 审计）。
+// 消费失败只告警、不阻断 Hello：节点已落库，残留 claim 由 LookupNode/Cleanup 对账。
+func (m *Manager) consumeDeviceClaimAfterHello(deviceID string) {
+	if m.deviceClaimConsumer == nil {
+		return
+	}
+	if _, _, err := m.deviceClaimConsumer.ConsumeForNode(context.Background(), deviceID); err != nil {
+		logger.Warnf("[%s] Consume device claim failed (node registration unaffected): %v", deviceID, err)
+	}
 }
 
 // applyHelloHardwareProfile 按 §3.4 把 Hello 字段组 10–13 应用到节点档案。

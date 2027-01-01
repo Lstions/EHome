@@ -1,12 +1,10 @@
-/* device_op_tests.c —— 前端可远程"重启 / 恢复出厂（保留 wifi）"的设备侧策略
+/* device_op_tests.c —— 远程"重启 / 保留连通性恢复出厂(op2) / 完整恢复出厂(op3)"策略
  *
- * 需求原文（2026-10-06）：
- *   "要能前端操作节点设备恢复出厂（不重置 wifi 连接信息）、重启"
- *
- * 本用例锁住三件最容易做错的事：
- *   1. **wifi_cfg 绝不能被远程擦除**（擦了设备就再也连不回来）—— 直接断言；
- *   2. **顺序必须是 (擦除) → 刷新 ACK → 重启**（先重启则前端永远拿不到结果）；
- *   3. 失败路径**不重启**（否则操作员以为成功、设备却停在半状态）。
+ * 本用例锁住：
+ *   1. op2 只擦 config，绝不擦 wifi_cfg/ota/link_cfg/link_psk/ble_auth（语义不变）；
+ *   2. op3 擦完整出厂白名单 6 项（复用 FACTORY_RESET_NAMESPACES 单一来源）；
+ *   3. 顺序必须是 (擦除) → 刷新 ACK → 重启；擦除失败不重启、解除单飞可重试；
+ *      op2 ACK 失败不重启并解除单飞，op3 擦除成功后即使 ACK 失败也必须重启。
  *
  * 用注入的假 I/O 记录【调用顺序与命名空间】，因此这些行为都能在宿主机断言。
  */
@@ -17,6 +15,7 @@
 #include <string.h>
 
 #include "device_op.h"
+#include "factory_reset_namespaces.h"
 
 static int s_failures = 0;
 #define CHECK(cond, ...)                                                     \
@@ -98,6 +97,14 @@ static bool erased_contains(const char *ns)
     return false;
 }
 
+static bool list_contains(const char *const *list, size_t n, const char *ns)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (list[i] != NULL && strcmp(list[i], ns) == 0) return true;
+    }
+    return false;
+}
+
 /* ============ 1. 【需求核心】wifi_cfg 绝不能被远程擦除 ============ */
 static void test_wifi_is_never_erased(void)
 {
@@ -123,22 +130,92 @@ static void test_wifi_is_never_erased(void)
     printf("  (远程恢复出厂实际擦除：%d 个命名空间)\n", s_erased_n);
 }
 
-/* ============ 2. 擦除清单是单一来源，且不含连通性项 ============ */
+/* ============ 2. op2 清单仅 config；op3 复用完整出厂白名单 6 项 ============ */
 static void test_namespace_list_is_single_source(void)
 {
     size_t n = 0;
     const char *const *ns = device_op_factory_namespaces(&n);
-    CHECK(ns != NULL && n > 0, "擦除清单不应为空");
+    CHECK(ns != NULL && n == 1 && strcmp(ns[0], "config") == 0,
+          "op2 擦除清单应恰为 {config}，实际 %zu 项", n);
 
-    for (size_t i = 0; i < n; i++) {
-        CHECK(strcmp(ns[i], "wifi_cfg") != 0,
-              "擦除清单里出现了 wifi_cfg（需求禁止）");
-        CHECK(strcmp(ns[i], "ota") != 0,
-              "擦除清单里出现了 ota（固件状态，不应作为配置擦除）");
+    size_t full_n = 0;
+    const char *const *full = device_op_full_factory_namespaces(&full_n);
+    CHECK(full != NULL, "op3 擦除清单不应为空");
+    CHECK(full == FACTORY_RESET_NAMESPACES,
+          "op3 必须直接复用 FACTORY_RESET_NAMESPACES（单一来源，不得复制名单）");
+    CHECK(full_n == 6 && full_n == FACTORY_RESET_NAMESPACE_COUNT,
+          "op3 完整出厂清单应为 6 项，实际 %zu", full_n);
+    static const char *const expected[] = {
+        "wifi_cfg", "config", "ota", "link_cfg", "link_psk", "ble_auth",
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        CHECK(list_contains(full, full_n, expected[i]),
+              "op3 清单缺少 %s", expected[i]);
     }
-    /* 清单必须**恰好**是 {config}：加东西要显式改设计，不能顺手加 */
-    CHECK(n == 1 && strcmp(ns[0], "config") == 0,
-          "远程擦除清单应恰为 {config}，实际 %zu 项", n);
+}
+
+/* ============ 2b. op3 完整恢复出厂：擦全部 6 项 → ACK → 重启 ============ */
+static void test_full_factory_reset_erases_all_and_restarts(void)
+{
+    reset_fake();
+    device_op_reset_state();
+    bool restarted = false;
+
+    device_op_result_t r = device_op_execute(&FAKE_IO, NULL,
+                                             DEVICE_OP_FACTORY_RESET_FULL, &restarted);
+    CHECK(r == DEVOP_OK, "op3 应成功，实际 %s", device_op_result_name(r));
+    CHECK(restarted && s_restart_calls == 1, "op3 成功后应重启");
+
+    size_t n = 0;
+    const char *const *full = device_op_full_factory_namespaces(&n);
+    CHECK(s_erased_n == (int)n && n == 6,
+          "op3 应擦除全部 6 个命名空间，实际 %d", s_erased_n);
+    for (size_t i = 0; i < n && i < (size_t)s_erased_n; i++) {
+        CHECK(strcmp(s_erased[i], full[i]) == 0,
+              "op3 第 %zu 项应擦 %s，实际 %s", i, full[i], s_erased[i]);
+    }
+    CHECK(s_order_n == (int)n + 2, "op3 顺序应为 6 次擦除 + ACK + 重启，实际 %d 步", s_order_n);
+    for (size_t i = 0; i < n && i < (size_t)s_order_n; i++) {
+        CHECK(s_order[i] == STEP_ERASE, "op3 第 %zu 步应为擦除", i);
+    }
+    if (s_order_n == (int)n + 2) {
+        CHECK(s_order[n] == STEP_FLUSH, "6 次擦除后应刷新 ACK");
+        CHECK(s_order[n + 1] == STEP_RESTART, "ACK 之后才重启");
+    }
+    CHECK(s_flush_calls == 1 && s_last_flush_result == DEVOP_OK,
+          "op3 应恰好送一次 OK ACK");
+    CHECK(device_op_in_progress(), "成功后重启前应保持单飞");
+}
+
+/* ============ 2c. op3 任一擦除失败：ACK ERASE_FAILED、不重启、可重试 ============ */
+static void test_full_factory_reset_erase_failure(void)
+{
+    for (int fail_at = 1; fail_at <= 6; fail_at++) {
+        reset_fake();
+        device_op_reset_state();
+        s_erase_fail_on_call = fail_at;
+        bool restarted = false;
+
+        device_op_result_t r = device_op_execute(&FAKE_IO, NULL,
+                                                 DEVICE_OP_FACTORY_RESET_FULL, &restarted);
+        CHECK(r == DEVOP_ERR_ERASE_FAILED,
+              "op3 第 %d 项失败应返回 ERASE_FAILED，实际 %s",
+              fail_at, device_op_result_name(r));
+        CHECK(!restarted && s_restart_calls == 0, "op3 擦除失败不应重启");
+        CHECK(s_erased_n == fail_at, "op3 失败后不应继续擦后面的命名空间");
+        CHECK(s_order_n == fail_at + 1 && s_order[fail_at] == STEP_FLUSH,
+              "op3 失败也应刷新 ACK（fail_at=%d）", fail_at);
+        CHECK(s_flush_calls == 1 && s_last_flush_result == DEVOP_ERR_ERASE_FAILED,
+              "op3 失败 ACK 必须报 ERASE_FAILED");
+        CHECK(!device_op_in_progress(), "op3 擦除失败后应解除单飞，允许重试");
+    }
+
+    reset_fake();
+    device_op_reset_state();
+    bool restarted = false;
+    CHECK(device_op_execute(&FAKE_IO, NULL, DEVICE_OP_FACTORY_RESET_FULL,
+                            &restarted) == DEVOP_OK, "op3 失败后应能重试成功");
+    CHECK(restarted && s_erased_n == 6, "重试应擦完 6 项并重启");
 }
 
 /* ============ 3. 【顺序】擦除 -> 刷新 ACK -> 重启 ============ */
@@ -208,6 +285,14 @@ static void test_second_op_is_busy(void)
     CHECK(r2 == DEVOP_ERR_BUSY, "第二次应 BUSY，实际 %s", device_op_result_name(r2));
     CHECK(s_order_n == 0, "被拒的操作不应有任何动作");
     CHECK(!restarted2, "被拒的操作不应重启");
+
+    reset_fake();
+    bool restarted3 = false;
+    device_op_result_t r3 = device_op_execute(&FAKE_IO, NULL,
+                                              DEVICE_OP_FACTORY_RESET_FULL, &restarted3);
+    CHECK(r3 == DEVOP_ERR_BUSY, "op3 同样受单飞保护（BUSY），实际 %s",
+          device_op_result_name(r3));
+    CHECK(s_order_n == 0 && !restarted3, "BUSY 的 op3 不应擦除/重启");
 }
 
 /* ============ 7. 擦除失败：ACK 报告失败，但【不重启】 ============ */
@@ -233,7 +318,7 @@ static void test_erase_failure_reports_but_does_not_restart(void)
     CHECK(restarted2, "重试成功应重启");
 }
 
-/* ============ 8. ACK 送不出去：不重启 ============ */
+/* ============ 8. ACK 送不出去：op2/reboot 不重启；op3 仍必须重启 ============ */
 static void test_ack_flush_failure_does_not_restart(void)
 {
     reset_fake();
@@ -247,6 +332,36 @@ static void test_ack_flush_failure_does_not_restart(void)
     CHECK(!restarted, "ACK 送不出去时不应重启（否则操作员看到的是'点了没反应'）");
     CHECK(!device_op_in_progress(), "ACK 刷新失败后应解除单飞，允许重试");
     CHECK(s_restart_calls == 0, "restart 不应被调用");
+
+    /* op2 同样：擦完 config 但 ACK 发不出去 ⇒ 不重启、解除单飞。 */
+    reset_fake();
+    device_op_reset_state();
+    s_flush_fail = 1;
+    restarted = false;
+    r = device_op_execute(&FAKE_IO, NULL, DEVICE_OP_FACTORY_RESET_KEEP_CONN, &restarted);
+    CHECK(r == DEVOP_ERR_ACK_FLUSH_FAILED, "op2 ACK 失败应报 ACK_FLUSH_FAILED");
+    CHECK(erased_contains("config"), "op2 应先完成 config 擦除再尝试 ACK");
+    CHECK(!restarted && s_restart_calls == 0, "op2 ACK 失败不应重启");
+    CHECK(!device_op_in_progress(), "op2 ACK 失败后应解除单飞");
+}
+
+/* ============ 8a. op3 ACK 失败：擦除已成功仍必须重启 ============ */
+static void test_full_factory_reset_ack_failure_still_restarts(void)
+{
+    reset_fake();
+    device_op_reset_state();
+    s_flush_fail = 1;
+    bool restarted = false;
+
+    device_op_result_t r = device_op_execute(&FAKE_IO, NULL,
+                                             DEVICE_OP_FACTORY_RESET_FULL, &restarted);
+    CHECK(r == DEVOP_ERR_ACK_FLUSH_FAILED, "op3 ACK 失败应报 ACK_FLUSH_FAILED");
+    CHECK(s_erased_n == 6, "op3 应先完成 6 项擦除再尝试 ACK");
+    CHECK(restarted && s_restart_calls == 1,
+          "op3 擦除成功后即使 ACK 失败也必须重启（避免 NVS 已空而 RAM 旧配置继续运行）");
+    CHECK(s_order_n == 8 && s_order[6] == STEP_FLUSH && s_order[7] == STEP_RESTART,
+          "op3 ACK 失败后仍应执行 restart");
+    CHECK(device_op_in_progress(), "op3 重启前应保持单飞");
 }
 
 /* ============ 8b. 【2026-10-06 新增】ACK 里必须是对的结果码 ============
@@ -334,10 +449,10 @@ static void test_wire_values_are_frozen(void)
     CHECK((int)DEVOP_ERR_BAD_ARG           == 4, "DEVOP_ERR_BAD_ARG 应为 4，实际 %d", (int)DEVOP_ERR_BAD_ARG);
     CHECK((int)DEVOP_ERR_ACK_FLUSH_FAILED  == 5, "DEVOP_ERR_ACK_FLUSH_FAILED 应为 5，实际 %d", (int)DEVOP_ERR_ACK_FLUSH_FAILED);
 
-    /* 操作码同样是线上值（0x22 的 field 1），Go 侧 DeviceOpReboot=1 /
-     * DeviceOpFactoryResetKeepConn=2。 */
+    /* 操作码同样是线上值（0x22 的 field 1）：1/2 保留原义，3 为完整恢复出厂。 */
     CHECK((int)DEVICE_OP_REBOOT                  == 1, "DEVICE_OP_REBOOT 应为 1，实际 %d", (int)DEVICE_OP_REBOOT);
     CHECK((int)DEVICE_OP_FACTORY_RESET_KEEP_CONN == 2, "FACTORY_RESET_KEEP_CONN 应为 2，实际 %d", (int)DEVICE_OP_FACTORY_RESET_KEEP_CONN);
+    CHECK((int)DEVICE_OP_FACTORY_RESET_FULL      == 3, "FACTORY_RESET_FULL 应为 3，实际 %d", (int)DEVICE_OP_FACTORY_RESET_FULL);
 
     /* 名字表（本地诊断用）也必须与研究出的码一一对应：
      * 若有人插入一个枚举值让下标错位，这里会立刻发现。 */
@@ -348,17 +463,28 @@ static void test_wire_values_are_frozen(void)
     CHECK(strcmp(device_op_result_name(DEVOP_ERR_ACK_FLUSH_FAILED), "ACK_FLUSH_FAILED") == 0,
           "ACK_FLUSH_FAILED（最大值）名字应正确，实际 %s",
           device_op_result_name(DEVOP_ERR_ACK_FLUSH_FAILED));
+    CHECK(strcmp(device_op_name(DEVICE_OP_REBOOT), "REBOOT") == 0,
+          "REBOOT 名字应正确");
+    CHECK(strcmp(device_op_name(DEVICE_OP_FACTORY_RESET_KEEP_CONN),
+                 "FACTORY_RESET_KEEP_CONN") == 0,
+          "FACTORY_RESET_KEEP_CONN 名字应正确");
+    CHECK(strcmp(device_op_name(DEVICE_OP_FACTORY_RESET_FULL),
+                 "FACTORY_RESET_FULL") == 0,
+          "FACTORY_RESET_FULL 名字应正确");
 }
 int main(void)
 {
     test_wifi_is_never_erased();
     test_namespace_list_is_single_source();
+    test_full_factory_reset_erases_all_and_restarts();
+    test_full_factory_reset_erase_failure();
     test_order_erase_flush_restart();
     test_reboot_does_not_erase();
     test_unknown_op_does_nothing();
     test_second_op_is_busy();
     test_erase_failure_reports_but_does_not_restart();
     test_ack_flush_failure_does_not_restart();
+    test_full_factory_reset_ack_failure_still_restarts();
     test_ack_reports_the_real_result();
     test_bad_args();
     test_wire_values_are_frozen();

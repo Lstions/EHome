@@ -34,6 +34,46 @@ type Config struct {
 	// 只走 config.yaml：证书路径/密钥属于部署身份材料，不新增 EHOME_* 环境变量
 	// （env_surface_gate_test 的白名单只放行既有部署身份变量）。
 	Cert CertConfig `yaml:"cert"`
+	// DeviceClaimTTLSeconds 是待配网认领（device_claims）默认有效期（秒），
+	// 默认 1800（30 分钟）；0 表示使用默认值。合法范围 60..86400。
+	// 只从 config.yaml 配置，不新增 EHOME_* 环境变量。
+	DeviceClaimTTLSeconds int `yaml:"device_claim_ttl_seconds"`
+}
+
+const (
+	// DefaultDeviceClaimTTLSeconds 是待配网认领默认有效期（30 分钟）。
+	DefaultDeviceClaimTTLSeconds = 1800
+	minDeviceClaimTTLSeconds     = 60
+	maxDeviceClaimTTLSeconds     = 86400
+)
+
+// DeviceClaimTTL 返回待配网认领有效期；0/负值回落默认 1800 秒（与 Validate 的
+// 范围拒绝互补：启动路径会先拒绝非法值，访问器只做安全兜底）。
+func (c *Config) DeviceClaimTTL() time.Duration {
+	sec := c.DeviceClaimTTLSeconds
+	if sec <= 0 {
+		sec = DefaultDeviceClaimTTLSeconds
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// Validate 校验整份配置里 main 启动路径关心的跨段规则（设备传输 + 认领 TTL）。
+func (c *Config) Validate() error {
+	if err := validateDeviceClaimTTLSeconds(c.DeviceClaimTTLSeconds); err != nil {
+		return err
+	}
+	return c.Device.Validate()
+}
+
+func validateDeviceClaimTTLSeconds(sec int) error {
+	if sec == 0 {
+		return nil // 未配置：使用默认 1800 秒
+	}
+	if sec < minDeviceClaimTTLSeconds || sec > maxDeviceClaimTTLSeconds {
+		return fmt.Errorf("device_claim_ttl_seconds must be between %d and %d seconds (0 = default %d), got %d",
+			minDeviceClaimTTLSeconds, maxDeviceClaimTTLSeconds, DefaultDeviceClaimTTLSeconds, sec)
+	}
+	return nil
 }
 
 // CertConfig 配置证书轮换服务（internal/certmgr）。
@@ -183,10 +223,19 @@ type DeviceConfig struct {
 	AuthMode string `yaml:"auth_mode"`
 
 	// PSKFile holds the psk identity->32-byte key file (line format
-	// node_id=<64 hex chars>) for auth_mode=psk. It is read once at startup;
-	// missing/empty/malformed files fail startup. PSK material is only taken
-	// from config.yaml (no environment variable override).
+	// node_id=<64 hex chars>) for auth_mode=psk.
+	//
+	// 2026-12-31 起：启动时加载，**允许空文件/仅注释**（动态生成 PSK）；
+	// 但缺失、不可读、格式非法仍然 fail-closed 拒绝启动。运行期 KeyManager
+	// 会按需生成/轮换 key 并原子写盘 + 热切换认证器（文件与所在目录必须可写，
+	// 文件权限 0600）。PSK 材料只从 config.yaml 配置（无环境变量覆盖）。
 	PSKFile string `yaml:"psk_file"`
+	// PublicHost / PublicPort 是写给设备（BLE 配网材料）的设备链路可达地址，
+	// 例如公网域名/IP 与映射到 8443 的端口。两者必须成对配置；任一配置即校验，
+	// 半配置（只填其一时）或与 addr/psk 组合不完整都 fail-closed。
+	// 未配置时设备传输仍可监听，但配网材料接口返回 503（fail-closed）。
+	PublicHost string `yaml:"public_host"`
+	PublicPort int    `yaml:"public_port"`
 
 	// CertFile / KeyFile are the server certificate chain and private key.
 	CertFile string `yaml:"cert_file"`
@@ -218,6 +267,8 @@ func (d DeviceConfig) IsConfigured() bool {
 	return strings.TrimSpace(d.Addr) != "" ||
 		strings.TrimSpace(d.AuthMode) != "" ||
 		strings.TrimSpace(d.PSKFile) != "" ||
+		strings.TrimSpace(d.PublicHost) != "" ||
+		d.PublicPort != 0 ||
 		strings.TrimSpace(d.CertFile) != "" ||
 		strings.TrimSpace(d.KeyFile) != "" ||
 		len(d.EffectiveClientCAFiles()) > 0 ||
@@ -256,6 +307,9 @@ func (d DeviceConfig) Validate() error {
 	if strings.TrimSpace(d.Addr) == "" {
 		return fmt.Errorf("device.addr is required when device settings are configured")
 	}
+	if err := d.validatePublicAddress(); err != nil {
+		return err
+	}
 	mode, err := deviceauth.ResolveMode(d.AuthMode)
 	if err != nil {
 		return fmt.Errorf("device: %w", err)
@@ -270,6 +324,104 @@ func (d DeviceConfig) Validate() error {
 		return fmt.Errorf("device: %w", err)
 	}
 	return nil
+}
+
+// validatePublicAddress 校验 device.public_host/public_port 的成对与格式。
+// 两者都未配置合法（配网材料接口运行时 503）；只配一半、端口越界、
+// host 含空白/路径/scheme 等非法字符均 fail-closed。
+func (d DeviceConfig) validatePublicAddress() error {
+	host := d.PublicHost
+	if strings.TrimSpace(host) == "" && d.PublicPort == 0 {
+		return nil
+	}
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("device.public_host is required when device.public_port is configured")
+	}
+	if d.PublicPort == 0 {
+		return fmt.Errorf("device.public_port is required when device.public_host is configured")
+	}
+	if d.PublicPort < 1 || d.PublicPort > 65535 {
+		return fmt.Errorf("device.public_port must be between 1 and 65535 (got %d)", d.PublicPort)
+	}
+	return validatePublicHost(host)
+}
+
+// validatePublicHost 校验 device.public_host，规则与固件 link_cfg_validate 对齐：
+// 允许 IPv4 点分十进制或域名，总长 1..63 字节；不接受 IPv6；
+// 域名 labels 以 '.' 分隔，每段 1..63，字符集 [A-Za-z0-9_-]，段首/段尾不能是 '-'；
+// 纯数字/点的输入必须是合法 IPv4（否则 1.2.3 会被误当域名）。
+// 空白、scheme、路径、查询串、端口冒号（非 IPv6）等一律拒绝。
+func validatePublicHost(host string) error {
+	if host == "" {
+		return fmt.Errorf("device.public_host is empty")
+	}
+	if strings.TrimSpace(host) != host {
+		return fmt.Errorf("device.public_host must not contain leading/trailing whitespace")
+	}
+	if len(host) > 63 {
+		return fmt.Errorf("device.public_host exceeds 63 bytes (device link_cfg limit)")
+	}
+	if looksNumericHost(host) {
+		if !isStrictIPv4(host) {
+			return fmt.Errorf("device.public_host must be a valid IPv4 address (four octets 0..255)")
+		}
+		return nil
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return fmt.Errorf("device.public_host has an invalid label")
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("device.public_host has an invalid label")
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("device.public_host label must not start/end with '-'")
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			switch {
+			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+				continue
+			default:
+				return fmt.Errorf("device.public_host contains invalid character %q (want IPv4 or host name, no IPv6/scheme/path/port)", c)
+			}
+		}
+	}
+	return nil
+}
+
+// looksNumericHost 判断 host 是否只含数字与点；这类输入必须按 IPv4 严格校验。
+func looksNumericHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if (host[i] < '0' || host[i] > '9') && host[i] != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// isStrictIPv4 与固件 is_ipv4 对齐：4 段，每段 1..3 位数字且 0..255。
+func isStrictIPv4(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) < 1 || len(p) > 3 {
+			return false
+		}
+		value := 0
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+			value = value*10 + int(p[i]-'0')
+		}
+		if value > 255 {
+			return false
+		}
+	}
+	return true
 }
 
 // ============ ControlConfig 已删除（2026-11-14）============
@@ -491,6 +643,7 @@ func defaultConfig() *Config {
 		Telemetry: TelemetryConfig{
 			HeartbeatSeconds: DefaultTelemetryHeartbeatSeconds,
 		},
+		DeviceClaimTTLSeconds: DefaultDeviceClaimTTLSeconds,
 	}
 }
 

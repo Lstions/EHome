@@ -11,7 +11,7 @@
  *   · 用户手势触发 requestDevice()，否则浏览器直接拒绝。
  */
 import { BleError } from './errors'
-import { BLE_GATT, type BleDiagnosticStage } from './types'
+import { BLE_DEVICE_NAME_PREFIX, BLE_GATT, type BleDiagnosticStage } from './types'
 import { OTA_BULK_WRITE_CANDIDATES } from './ota'
 
 /** GATT 特征（只声明本仓用到的成员）。 */
@@ -47,7 +47,7 @@ export interface BluetoothDeviceLike {
 }
 
 export interface BluetoothRequestOptions {
-  filters?: Array<{ services?: string[]; namePrefix?: string }>
+  filters?: Array<{ services?: string[]; namePrefix?: string; name?: string }>
   optionalServices?: string[]
   acceptAllDevices?: boolean
 }
@@ -132,6 +132,14 @@ export interface BleTransportConnectOptions {
   reuseDevice?: boolean
 }
 
+/** 设备选择器过滤器：按广播名前缀（发现）或精确广播名（重新配网 EHome-<node_id>）。 */
+export interface BleDevicePickOptions {
+  /** 精确广播名（Web Bluetooth filters.name） */
+  name?: string
+  /** 广播名前缀（Web Bluetooth filters.namePrefix） */
+  namePrefix?: string
+}
+
 /**
  * 传输层抽象：GATT 连接 + 单包写入 + 通知订阅。
  *
@@ -148,9 +156,22 @@ export interface BleTransport {
    */
   onStage?: ((stage: BleDiagnosticStage) => void) | null
   connect(options?: BleTransportConnectOptions): Promise<BleTransportConnection>
+  /**
+   * 可选：在用户手势内弹出系统设备选择器并**保存**所选设备（不建立 GATT 连接）。
+   * 未配置配网必须在点击事件里先调用它，再做任何网络请求；随后 connect({ reuseDevice: true })
+   * 复用同一设备。实现必须只使用 name/namePrefix 过滤（配置页不按服务过滤）。
+   */
+  pickDevice?(options?: BleDevicePickOptions): Promise<BleTransportConnection>
   disconnect(): void
   write(packet: Uint8Array): Promise<void>
   subscribe(handler: (data: Uint8Array) => void): void
+  /**
+   * 可选：在 connect 之前登记通知处理器，使传输层能在 startNotifications() 之前挂好监听。
+   * 未实现的传输层仍走 connect 后的 subscribe(handler) 兼容路径。
+   */
+  setNotificationHandler?(handler: (data: Uint8Array) => void): void
+  /** 可选：清理当前连接的通知订阅（断开前调用，避免 Chrome/BlueZ 残留通知会话）。 */
+  stopNotifications?(): Promise<void>
   /**
    * 可选：BULK 批量数据写入（Write Without Response，OTA 数据通道）。
    * 仅在已连接、已鉴权且 OTA 接收态由 BleClient 调用；失败必须抛出 BleError。
@@ -312,6 +333,8 @@ export class WebBluetoothTransport implements BleTransport {
   /** 探测并缓存的 BULK 单次可写长度（含 4 字节 offset 头）；连接重建后失效 */
   private bulkChunkBytes: number | null = null
   private notificationHandler: ((event: Event) => void) | null = null
+  private notificationTx: BluetoothCharacteristicLike | null = null
+  private packetHandler: ((data: Uint8Array) => void) | null = null
 
   constructor(options: {
     bluetooth?: BluetoothLike | null
@@ -329,6 +352,38 @@ export class WebBluetoothTransport implements BleTransport {
 
   get connected(): boolean {
     return Boolean(this.selectedDevice?.gatt?.connected)
+  }
+
+  /**
+   * 在用户手势内弹出设备选择器并保存所选设备（不建立连接）。
+   * 依据方案 §5.4/§2.4.2：名称为 `EHome-<node_id>`，用 namePrefix（发现）或 name（重新配网精确选）。
+   */
+  async pickDevice(options: BleDevicePickOptions = {}): Promise<BleTransportConnection> {
+    if (!hasSecureContext()) {
+      throw new BleError(
+        'insecure-context',
+        'Web Bluetooth 只能在 HTTPS 安全上下文中使用，请通过 https:// 地址打开本页',
+      )
+    }
+    const bluetooth = this.bluetooth
+    if (!bluetooth) {
+      throw new BleError('unsupported', '当前浏览器不支持 Web Bluetooth')
+    }
+    const filter = options.name
+      ? { name: options.name }
+      : { namePrefix: options.namePrefix ?? BLE_DEVICE_NAME_PREFIX }
+    let device: BluetoothDeviceLike
+    try {
+      this.onStage?.('request-device')
+      device = await bluetooth.requestDevice({
+        filters: [filter],
+        optionalServices: [BLE_GATT.service],
+      })
+    } catch (error) {
+      throw normalizeRequestDeviceError(error)
+    }
+    this.selectedDevice = device
+    return { deviceId: device.id ?? '', deviceName: device.name ?? null }
   }
 
   /** 当前连接是否具备 BULK 写无响应能力（特征存在且浏览器支持 writeValueWithoutResponse）。 */
@@ -399,8 +454,18 @@ export class WebBluetoothTransport implements BleTransport {
       this.tx = tx
       this.bulk = bulk
       this.bulkChunkBytes = null
+      this.bindNotificationListener(tx)
       if (tx.startNotifications) {
         this.onStage?.('subscribe')
+        // Chrome/BlueZ 断开后再次连接可能残留旧通知会话：先清理再重新订阅。
+        // （未订阅/已断开时 stopNotifications 可能 reject，忽略即可。）
+        if (tx.stopNotifications) {
+          try {
+            await this.withGattRetry(() => tx.stopNotifications!())
+          } catch {
+            // 未处于通知态时无需处理。
+          }
+        }
         const startNotifications = tx.startNotifications.bind(tx)
         await this.withGattRetry(() => startNotifications())
       }
@@ -413,6 +478,7 @@ export class WebBluetoothTransport implements BleTransport {
 
   disconnect(): void {
     this.unsubscribe()
+    this.packetHandler = null
     const device = this.selectedDevice
     this.rx = null
     this.tx = null
@@ -430,17 +496,25 @@ export class WebBluetoothTransport implements BleTransport {
   }
 
   subscribe(handler: (data: Uint8Array) => void): void {
-    this.unsubscribe()
     const tx = this.tx
     if (!tx) throw new BleError('disconnected', '蓝牙未连接：无法订阅通知')
-    this.notificationHandler = (event: Event) => {
-      const target = event.target as BluetoothCharacteristicLike | null
-      const value = target?.value
-      if (!value) return
-      // 复制一份：浏览器可能复用底层 ArrayBuffer。
-      handler(new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice())
+    this.packetHandler = handler
+    this.bindNotificationListener(tx)
+  }
+
+  setNotificationHandler(handler: (data: Uint8Array) => void): void {
+    this.packetHandler = handler
+    if (this.tx) this.bindNotificationListener(this.tx)
+  }
+
+  async stopNotifications(): Promise<void> {
+    const tx = this.tx
+    if (!tx?.stopNotifications) return
+    try {
+      await this.withGattRetry(() => tx.stopNotifications!())
+    } catch {
+      // 未订阅或连接已断开：清理失败不影响断开流程。
     }
-    tx.addEventListener?.('characteristicvaluechanged', this.notificationHandler)
   }
 
   async write(packet: Uint8Array): Promise<void> {
@@ -555,6 +629,8 @@ export class WebBluetoothTransport implements BleTransport {
   }
 
   private readonly handleDisconnected = (): void => {
+    this.unbindNotificationListener()
+    this.packetHandler = null
     this.rx = null
     this.tx = null
     this.bulk = null
@@ -563,14 +639,35 @@ export class WebBluetoothTransport implements BleTransport {
   }
 
   private unsubscribe(): void {
-    const tx = this.tx
+    this.unbindNotificationListener()
+  }
+
+  /** 把 packetHandler 绑定到当前 tx 的 characteristicvaluechanged 事件（只保留一份监听）。 */
+  private bindNotificationListener(tx: BluetoothCharacteristicLike): void {
+    this.unbindNotificationListener()
+    const handler = this.packetHandler
+    if (!handler) return
+    this.notificationHandler = (event: Event) => {
+      const target = event.target as BluetoothCharacteristicLike | null
+      const value = target?.value
+      if (!value) return
+      // 复制一份：浏览器可能复用底层 ArrayBuffer。
+      handler(new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice())
+    }
+    this.notificationTx = tx
+    tx.addEventListener?.('characteristicvaluechanged', this.notificationHandler)
+  }
+
+  private unbindNotificationListener(): void {
+    const tx = this.notificationTx
     const handler = this.notificationHandler
     this.notificationHandler = null
+    this.notificationTx = null
     if (tx && handler) {
       try {
         tx.removeEventListener?.('characteristicvaluechanged', handler)
         // 停止通知是异步 GATT 操作：不在这里发起（disconnect 时由 gatt.disconnect() 终止），
-        // 否则它可能和后续写入/断连重叠，再次触发 operation already in progress。
+        // 避免和后续写入/断连重叠；需要清理通知态时走 stopNotifications()/disconnectGracefully()。
       } catch {
         // 停止通知失败不影响后续清理。
       }

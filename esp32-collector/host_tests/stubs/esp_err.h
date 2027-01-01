@@ -13,8 +13,12 @@ typedef int esp_err_t;
 #define ESP_ERR_NOT_SUPPORTED  0x106
 #define ESP_ERR_TIMEOUT        0x107
 #define ESP_ERR_INVALID_RESPONSE 0x108
-/* ESP-IDF 6.1 esp_err.h: 0x109。 */
+/* ESP-IDF 6.1 esp_err.h: 0x108..0x10D。 */
 #define ESP_ERR_INVALID_CRC    0x109
+#define ESP_ERR_INVALID_VERSION 0x10A
+#define ESP_ERR_INVALID_MAC    0x10B
+#define ESP_ERR_NOT_FINISHED   0x10C
+#define ESP_ERR_NOT_ALLOWED    0x10D
 #define ESP_ERR_PIN_CONFLICT   0x7101
 /* ESP-IDF: ESP_ERR_NVS_BASE(0x1100) + 0x0A。桩里必须给出**真实数值**，
  * 否则"命名空间不存在"这条分支在宿主侧永远走不到，测试就成了假绿。 */

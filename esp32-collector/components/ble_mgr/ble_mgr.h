@@ -24,8 +24,9 @@
  *     device_link_apply_cfg / factory_reset_trigger / esp_restart 等真实实现。
  *   - `auth`：可注入外部创建的 ble_auth_t（替换鉴权实现时使用）；
  *     为 NULL 时本组件用 `key_provider` + ble_auth_esp 的 HMAC/RNG 创建
- *     ble_auth_simple（首期实现）。key_provider 由 main.c 从构建期注入的
- *     `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX` 提供（见 ble_auth.h 的 provider 契约）。
+ *     ble_auth_simple（首期实现）。key_provider 由 main.c 每次从加密 NVS
+ *     （ble_auth_key_store）读取提供（见 ble_auth.h 的 provider 契约）；
+ *     未配置时 has_key=false，设备处于蓝牙待配网态（不跳过 auth 实例创建）。
  *
  * ## 集成顺序（见 main.c 集成说明）
  *   1. nvs_flash_init() 成功（NimBLE controller/PHY 校准依赖 NVS 可用）
@@ -55,8 +56,8 @@
  *   CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
  *   # 可选（连接后设备侧发起 ATT MTU exchange；Kconfig 依赖 ROLE_CENTRAL）：
  *   CONFIG_BT_NIMBLE_ROLE_CENTRAL=y / CONFIG_BT_NIMBLE_GATT_CLIENT=y
- *   # 本组件 Kconfig（默认值）：广播 100~150 ms、worker 栈 4096/队列 4、
- *   # TX 队列 4、preferred MTU 256。
+ *   # 本组件 Kconfig（默认值）：广播 100~150 ms、worker 栈 8192/队列 4、
+ *   # TX 队列 4、preferred MTU 256（栈 8192 用于配网 PSA/NVS 路径）。
  * 未开启这些开关时本组件仍可编译（stub 分支：init 返回 ESP_ERR_NOT_SUPPORTED）。
  */
 #ifndef EHOME_BLE_MGR_H
@@ -89,7 +90,7 @@ typedef struct {
     ble_auth_t *auth;
 
     /**
-     * 可选：16 字节 ble_auth_key 提供者（main.c 从编译期配置提供）。
+     * 可选：16 字节 ble_auth_key 提供者（main.c 每次从加密 NVS 读取）。
      * 仅当 auth == NULL 时使用：本组件用 ble_auth_esp_hmac_sha256 /
      * ble_auth_esp_random 创建 ble_auth_simple。NULL 且 auth == NULL ⇒ 初始化失败
      * （fail closed，不会退化为免鉴权）。
@@ -117,12 +118,20 @@ typedef struct {
      */
     void (*link_state_changed)(void *ctx, bool connected);
     void *link_state_ctx;
+
+    /**
+     * 未配置态判定回调（透传给 ble_proto_config_t）：true = 设备没有有效
+     * ble_auth_key（待蓝牙配网），ble_proto 仅开放配网白名单命令。
+     * NULL 一律按已配置态处理（fail-closed）。
+     */
+    bool (*device_unprovisioned)(void *ctx);
+    void *device_unprovisioned_ctx;
 } ble_mgr_config_t;
 
 /**
  * @brief 初始化 BLE 传输层（不启动 host 任务，不开始广播）。
  *
- * 前置：NVS 已初始化；key_provider 就绪（main.c 的编译期密钥解析）。
+ * 前置：NVS 已初始化；key_provider 就绪（main.c 从加密 NVS 读取 ble_auth_key）。
  * 幂等性：重复调用返回 ESP_ERR_INVALID_STATE。
  *
  * @return ESP_OK；ESP_ERR_INVALID_ARG（cfg/node_id 非法/缺鉴权来源）；

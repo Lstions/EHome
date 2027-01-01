@@ -104,3 +104,66 @@ func TestLoadKeyFile(t *testing.T) {
 }
 
 func fieldpath(parts ...string) string { return filepath.Join(parts...) }
+
+func TestParseKeysAllowEmpty(t *testing.T) {
+	for _, data := range []string{"", "\n", "# only comments\n  # indented\n"} {
+		keys, err := ParseKeysAllowEmpty([]byte(data))
+		if err != nil {
+			t.Fatalf("ParseKeysAllowEmpty(%q): %v", data, err)
+		}
+		if len(keys) != 0 {
+			t.Fatalf("ParseKeysAllowEmpty(%q) got %d keys, want 0", data, len(keys))
+		}
+	}
+	// 严格版语义保持不变：空文件仍必须报错。
+	if _, err := ParseKeys(nil); err == nil {
+		t.Fatal("ParseKeys accepted an empty file")
+	}
+	// 非空内容仍逐行严格校验；非法行不得被 allow-empty 放宽。
+	if _, err := ParseKeysAllowEmpty([]byte("node-1=abcd\n")); err == nil {
+		t.Fatal("ParseKeysAllowEmpty accepted a malformed key")
+	}
+}
+
+func TestLoadKeyFileAllowEmpty(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := LoadKeyFileAllowEmpty(filepath.Join(dir, "missing.keys")); err == nil {
+		t.Fatal("missing key file accepted by LoadKeyFileAllowEmpty")
+	}
+	empty := filepath.Join(dir, "empty.keys")
+	if err := os.WriteFile(empty, []byte("# 新部署尚无 PSK\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := LoadKeyFileAllowEmpty(empty)
+	if err != nil {
+		t.Fatalf("LoadKeyFileAllowEmpty: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("got %d keys, want 0", len(keys))
+	}
+	bad := filepath.Join(dir, "bad.keys")
+	secret := "not-a-valid-key-value"
+	if err := os.WriteFile(bad, []byte("node-1="+secret+"00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadKeyFileAllowEmpty(bad); err == nil {
+		t.Fatal("malformed key file accepted by LoadKeyFileAllowEmpty")
+	} else if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaks key material: %v", err)
+	}
+}
+
+func TestValidateKeyIdentity(t *testing.T) {
+	valid := []string{"F0F5BD02DD84", "node-1", "a", strings.Repeat("a", 32)}
+	for _, id := range valid {
+		if err := ValidateKeyIdentity(id); err != nil {
+			t.Errorf("ValidateKeyIdentity(%q) = %v, want nil", id, err)
+		}
+	}
+	invalid := []string{"", "a b", " a", "a\n", "a=b", "#a", "a#b", strings.Repeat("a", 33), "\x7f"}
+	for _, id := range invalid {
+		if err := ValidateKeyIdentity(id); err == nil {
+			t.Errorf("ValidateKeyIdentity(%q) accepted invalid identity", id)
+		}
+	}
+}

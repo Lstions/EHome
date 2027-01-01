@@ -935,6 +935,8 @@ esp_err_t ble_mgr_init(const ble_mgr_config_t *cfg)
     pcfg.emit_ctx = NULL;
     pcfg.auth_timeout_ms = cfg->auth_timeout_ms;
     pcfg.reassembly_timeout_ms = cfg->reassembly_timeout_ms;
+    pcfg.device_unprovisioned = cfg->device_unprovisioned;
+    pcfg.device_unprovisioned_ctx = cfg->device_unprovisioned_ctx;
     s_proto = ble_proto_create(&pcfg);
     if (s_proto == NULL) {
         ESP_LOGE(BLE_MGR_TAG, "ble_proto_create failed");

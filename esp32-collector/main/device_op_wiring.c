@@ -26,6 +26,8 @@
 
 #include "esp_log.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 /* nvs_flash.h 在 IDF 里已经 include 了 nvs.h（nvs_open/erase_all/commit 都在那），
  * 只写这一个头，宿主测试也就不必再为 nvs.h 造一份桩。 */
 #include "nvs_flash.h"
@@ -35,6 +37,9 @@
 #include "msg_handler_hooks.h"
 
 static const char *TAG = "DEVICE_OP_IO";
+
+/** ACK 发出后到复位前的等待：让 TCP/TLS 真正把 0x23 送到服务端。 */
+#define DEVOP_RESTART_DELAY_MS 1000
 
 /* ── 原语 1：擦除一个 NVS 命名空间 ── */
 static int devop_erase_namespace(const char *ns_name)
@@ -92,7 +97,11 @@ static int devop_send_frame(const uint8_t *frame, size_t len)
 /* ── 原语 3：重启 ── */
 static void devop_restart(void)
 {
-    ESP_LOGW(TAG, "device op complete — restarting now");
+    /* ACK 已交给 TLS/TCP 栈，但 esp_restart() 会立刻复位 WiFi/TCP：
+     * 还没真正发到对端的 ACK 会随连接一起丢失（服务端等满超时后报 504，
+     * 节点不会被删除）。留出短暂时间让 ACK 发出后再复位。 */
+    ESP_LOGW(TAG, "device op complete — restarting in %d ms", DEVOP_RESTART_DELAY_MS);
+    vTaskDelay(pdMS_TO_TICKS(DEVOP_RESTART_DELAY_MS));
     esp_restart();
 }
 

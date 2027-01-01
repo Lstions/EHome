@@ -70,6 +70,13 @@ EXEMPT = {
         "它的协议处理逻辑全部下沉到可宿主测试的 ble_proto.c（host_tests/ble_proto_tests.c）"
         "与 ble_auth_simple.c（host_tests/ble_auth_tests.c），本文件只做队列/任务/"
         "generation 调度。",
+    "components/ble_auth/ble_auth_prov_esp.c":
+        "未配置态配网密码学原语（PSA API：ECDH P-256 / AES-256-GCM）：直接 #include "
+        "psa/crypto.h（Mbed TLS 4.x tf-psa-crypto）与 esp_err.h，宿主无 PSA 运行库；"
+        "本文件只做 PSA 调用胶水。所有可判定的派生/协议逻辑都在可宿主测试的层："
+        "HKDF/HMAC/AAD 在 ble_auth_session.c（host_tests/ble_auth_tests.c 用 Python "
+        "锚点向量交叉验证），0x16/0x17 门控在 ble_proto.c（ble_proto_tests.c），"
+        "内层 TLV/校验/落盘顺序在 device_provisioning.c（device_provisioning_tests.c）。",
     "components/ble_auth/ble_auth_esp.c":
         "设备侧密码学 provider：直接 #include esp_random.h 与 "
         "mbedtls/private/sha256.h（Mbed TLS 4.x 私有 SHA-256），宿主机无 IDF/mbedtls；"

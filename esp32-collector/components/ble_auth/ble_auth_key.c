@@ -1,12 +1,10 @@
 /**
  * @file ble_auth_key.c
- * @brief 编译期注入的 BLE 鉴权密钥解析（纯逻辑，宿主可测）
+ * @brief BLE 鉴权密钥 hex 解析（兼容/测试用纯函数，宿主可测）
  *
- * 密钥来源：构建期 Kconfig `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX`（32 位 hex =
- * 16 字节）。该值必须与后端该设备的 BLE auth key 一致（后端从现有
- * device_ble_auth_keys API/数据库导出，构建时经仓库外 build defaults 注入）。
- * 默认空串 = 未配置：provider 返回 has_key=false，BLE 鉴权 fail-closed。
- * 这里不读 cert_store / certs 分区 / NVS，也不打印密钥内容。
+ * 生产密钥来自加密 NVS（ble_auth_key_store.c 的 ble_auth_key_load/store/clear），
+ * 由蓝牙配网 PROVISION 下发，不再使用构建期 Kconfig 注入；本函数保留供旧测试与
+ * 迁移工具使用。空串/非法返回 ESP_ERR_INVALID_ARG，不产生半个密钥，也不打印密钥内容。
  */
 #include "ble_auth.h"
 

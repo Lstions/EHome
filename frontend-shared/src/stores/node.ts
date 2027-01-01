@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { nodeApi, type NodeListParams, type Node } from '@/api/node'
+import type { NodeDeleteOptions, NodeDeleteResult } from '@/api/node'
 import { registerSessionCacheClearer } from '@/utils/sessionCache'
 
 const DETAIL_CACHE_TTL = 15_000 // 15s
@@ -154,9 +155,12 @@ export const useNodeStore = defineStore('node', () => {
     }
   }
 
-  async function deleteNode(id: number | string) {
+  async function deleteNode(
+    id: number | string,
+    options?: NodeDeleteOptions,
+  ): Promise<NodeDeleteResult> {
     const generation = sessionGeneration
-    await nodeApi.delete(id)
+    const result = options === undefined ? await nodeApi.delete(id) : await nodeApi.delete(id, options)
     if (generation !== sessionGeneration) throw new Error('会话已变更')
     cacheEpoch++
     detailEpoch++
@@ -174,6 +178,7 @@ export const useNodeStore = defineStore('node', () => {
     latestRequestByKey.clear()
     activeListKey = ''
     activeRequestSequence = 0
+    return result ?? {}
   }
 
   function clearCache() {

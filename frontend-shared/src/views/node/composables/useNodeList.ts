@@ -5,7 +5,7 @@ import feedback from '@/utils/feedback'
 import { nodeDisplayName } from '@/utils/nodeDisplay'
 import { useNodeStore } from '@/stores/node'
 import { useDeviceProfileStore } from '@/stores/deviceProfile'
-import { nodeApi, type NodeListParams } from '@/api/node'
+import type { NodeListParams } from '@/api/node'
 import {
   NODE_PROFILE_UNKNOWN_FILTER,
   NODE_PROFILE_UNKNOWN_FILTER_LABEL,
@@ -13,6 +13,33 @@ import {
 } from '@/utils/deviceIdentity'
 import { useWebSocketStore, type WebSocketMessage } from '@/stores/websocket'
 import { WS_EVENT } from '@/events/events'
+
+/** 删除节点失败的可执行中文提示（设备拒绝/操作在途/未确认等按 status/errorCode 映射）。 */
+export function describeNodeDeleteError(error: unknown): string {
+  const err = (error ?? {}) as {
+    status?: number
+    errorCode?: string
+    code?: string
+    message?: string
+    response?: { status?: number; data?: { message?: string; error_code?: string } }
+  }
+  const status = typeof err.status === 'number' ? err.status : err.response?.status
+  const code = String(err.errorCode ?? err.response?.data?.error_code ?? '').toUpperCase()
+  const serverMessage =
+    typeof err.response?.data?.message === 'string' ? err.response.data.message.trim() : ''
+  const raw = `${code} ${err.code ?? ''} ${err.message ?? ''} ${serverMessage}`.toLowerCase()
+  if (/in[_-]?flight|in[_-]?progress|busy|pending/.test(raw)) {
+    return '设备正在执行其他操作（如固件升级或重启），节点未删除：请稍后重试。'
+  }
+  if (/reject|refus|denied/.test(raw) || status === 409) {
+    return '设备拒绝恢复出厂（可能不允许重置或状态冲突），节点未删除：请确认设备状态后重试。'
+  }
+  if (status === 504 || status === 408 || /timeout|unack|not_ack|no_ack|timed out/.test(raw)) {
+    return '设备未在限定时间内确认恢复出厂，节点未删除：请确认设备在线且网络正常后重试。'
+  }
+  if (serverMessage) return `删除节点失败：${serverMessage}`
+  return '删除节点失败：请稍后重试（节点未删除）。'
+}
 
 /**
  * NodeList 页面的列表状态与动作（2026-11-12 纯搬移拆分）。
@@ -24,7 +51,7 @@ import { WS_EVENT } from '@/events/events'
  *   · 取数、WS 就地更新、统计重算、删除后的本地剔除必须落在同一条 await 链上，
  *     否则 sequence 守卫与 loading 收尾会错位。
  *
- * 留在页面的是**模板结构**：骨架屏、统计卡、工具栏、筛选标签、分页器、两个对话框
+ * 留在页面的是**模板结构**：骨架屏、统计卡、工具栏、筛选标签、分页器、弹窗
  * （listPageConventions / DashboardSkeletonGeometry / FillContrastContract 等源码门禁
  *  按"页面文件里必须有 X"定位它们）。子组件只做展示与事件上抛，不持有列表状态。
  */
@@ -56,6 +83,7 @@ export function useNodeList() {
   const addDialogVisible = ref(route.query.action === 'add')
 
   const nodes = ref<any[]>([])
+
 
   // ── 服务端分页 + 服务端筛选 (负债 I-11) ──
   // 三个筛选 (search/status/model) 全部下沉到 GET /nodes, 与后端 Count/Find 两侧
@@ -269,47 +297,13 @@ export function useNodeList() {
     router.push(`/node/${nodeId}`)
   }
 
-  // ── 添加节点（手动注册, POST /api/v1/nodes）────────────────────────────────
-  // 本页此前**没有**任何创建入口: 工具栏按钮 push('/node?action=add')、空态快捷
-  // 动作只弹 ElMessage.info('跳转添加页面') —— 两处都是"有按钮、没落点"。
-  // 后端 POST /api/v1/nodes 已存在 (docs/设计/节点.md 明确其用途是手动注册)。
-  const addForm = reactive({ node_id: '', name: '' })
-  const addSubmitting = ref(false)
-  /** 12 位十六进制 MAC —— 与后端 node_id 唯一键的口径一致。 */
-  const NODE_ID_PATTERN = /^[0-9A-F]{12}$/
-
+  // ── 添加节点（蓝牙配网弹窗，主入口） ──
   const openAddDialog = () => {
     addDialogVisible.value = true
   }
-
-  const resetAddForm = () => {
-    addForm.node_id = ''
-    addForm.name = ''
-  }
-
-  const submitAddNode = async () => {
-    if (addSubmitting.value) return
-    // 本地先校验、非法格式**不发请求**: 让用户立刻看到格式要求, 而不是拿到一个
-    // 语焉不详的 400 "添加失败"(看不出到底哪里错了)。
-    const nodeId = addForm.node_id.trim().toUpperCase()
-    if (!NODE_ID_PATTERN.test(nodeId)) {
-      ElMessage.warning('设备 ID 必须是 12 位十六进制，例：F0F5BD02F35C')
-      return
-    }
-    const name = addForm.name.trim()
-    addSubmitting.value = true
-    try {
-      await nodeApi.create(name ? { node_id: nodeId, name } : { node_id: nodeId })
-      ElMessage.success('节点已添加')
-      addDialogVisible.value = false
-      await refreshData()
-    } catch (error: any) {
-      // 409 的 message 是英文 'node_id already exists', 原样透传用户看不懂。
-      if (error?.status === 409) feedback.error('该 node_id 已存在')
-      else feedback.handleError(error, '添加节点失败')
-    } finally {
-      addSubmitting.value = false
-    }
+  const handleProvisioningAdded = () => {
+    // 弹窗确认节点上线后刷新节点列表（不再展示额外 toast，避免与弹窗提示重复）
+    void fetchNodes(false, true)
   }
 
   // ── OTA 升级对话框（复用生产组件 OTAForm）────────────────────────────────
@@ -341,17 +335,23 @@ export function useNodeList() {
     let deleted = false
     try {
       const confirmed = await feedback.confirmDanger(
-        `确定要删除节点 "${nodeDisplayName(row)}" 吗？此操作不可恢复。`,
+        `确定要删除节点 "${nodeDisplayName(row)}" 吗？删除时会同步让设备恢复出厂（清除设备 WiFi、服务器与密钥配置并重启）；设备在线时自动执行，离线时删除后需手动重置设备。此操作不可恢复。`,
         { title: '警告', confirmText: '删除', cancelText: '取消' }
       )
       if (!confirmed) return
 
-      await nodeStore.deleteNode(row.id)
+      const result = await nodeStore.deleteNode(row.id, { factoryReset: true })
       deleted = true
       nodes.value = nodes.value.filter(node => node.id !== row.id && node.node_id !== String(row.id))
       total.value = Math.max(0, total.value - 1)
       updateStats()
-      ElMessage.success('删除成功')
+      if (result?.factory_reset === 'performed') {
+        ElMessage.success('节点已删除，设备已恢复出厂')
+      } else if (result?.factory_reset === 'skipped_offline') {
+        ElMessage.warning('节点已删除；设备当前离线，未执行恢复出厂，请手动重置设备')
+      } else {
+        ElMessage.success('删除成功')
+      }
       try {
         await fetchNodes(false, true, true)
       } catch {
@@ -359,7 +359,7 @@ export function useNodeList() {
       }
     } catch (error: any) {
       if (error !== 'cancel' && !deleted) {
-        feedback.handleErrorWithContext(error, '删除节点失败')
+        feedback.error(describeNodeDeleteError(error))
       }
     }
   }
@@ -373,7 +373,6 @@ export function useNodeList() {
       // 首次加载后再武装筛选 watch, 避免挂载期初值触发一次多余请求。
       filterReady = true
     })
-    
     // 订阅状态更新：就地更新节点状态，避免全量重拉导致屏闪
     unsubscribe = wsStore.subscribe(WS_EVENT.NODE_STATUS, (message: WebSocketMessage) => {
       const payload = message.payload
@@ -416,9 +415,8 @@ export function useNodeList() {
     // 取数与筛选
     fetchNodes, refreshData,
     handleSearch, handlePageSizeChange, clearFilters, handleStatClick,
-    // 添加节点对话框
-    addDialogVisible, addForm, addSubmitting,
-    openAddDialog, resetAddForm, submitAddNode,
+    // 添加节点（蓝牙配网）弹窗
+    addDialogVisible, openAddDialog, handleProvisioningAdded,
     // OTA 对话框
     otaDialogVisible, otaNode, handleOTASuccess,
     // 行内动作与路由

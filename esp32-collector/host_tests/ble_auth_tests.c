@@ -51,6 +51,16 @@ static const uint8_t kDeviceNonce[16] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2
 static const char *kVecClientProof = "b1b8b136e5dd7a25a1a4ca2e3f2c87c5";
 /** Python: hmac.new(key, TAG+node+device+client, sha256).hexdigest()[:32] */
 static const char *kVecServerProof = "9e8b50f7fa511d2a18689a8bf511162d";
+/** 已认证态 K_sess：Python hmac(key, INFO+node+0x00+client_nonce+server_nonce, sha256) */
+static const char *kVecHmacSessionKey =
+    "31280a43a40c120b05cb32f7846d88e70e485ea2674aa4218378402fba2f22f2";
+/** 未配置态 K_sess：Python HKDF-SHA256(salt=cpub||spub, ikm=shared, info=INFO+node, L=32) */
+static const char *kVecHkdfSessionKey =
+    "a601e235f69bef631d4d2023948e3bc4c2f213439e14b6c86f547627ed2f8027";
+/** RFC 5869 test case 1 OKM (L=42). */
+static const char *kVecRfc5869Case1 =
+    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+    "34007208d5b887185865";
 
 /* === 注入的 provider === */
 
@@ -163,6 +173,9 @@ static void test_handshake_known_vector(void)
     uint8_t server_nonce[BLE_AUTH_NONCE_LEN] = {0};
     size_t  server_nonce_len = sizeof server_nonce;
     CHECK(!ble_auth_is_authenticated(auth), "握手前不应是已认证");
+    uint8_t sess_probe[BLE_AUTH_SESSION_KEY_LEN];
+    CHECK(ble_auth_get_session_key(auth, sess_probe) == ESP_ERR_INVALID_STATE,
+          "握手前取会话密钥必须返回 INVALID_STATE");
 
     esp_err_t err = ble_auth_begin(auth, kClientNonce, sizeof kClientNonce, server_nonce,
                                   &server_nonce_len);
@@ -171,6 +184,8 @@ static void test_handshake_known_vector(void)
     CHECK(memcmp(server_nonce, kDeviceNonce, sizeof kDeviceNonce) == 0,
           "device_nonce 应来自注入的 random provider");
     CHECK(!ble_auth_is_authenticated(auth), "HELLO 之后仍未认证");
+    CHECK(ble_auth_get_session_key(auth, sess_probe) == ESP_ERR_INVALID_STATE,
+          "HELLO 之后尚未认证不得有会话密钥");
 
     uint8_t client_proof[BLE_AUTH_PROOF_LEN];
     uint8_t server_proof[BLE_AUTH_PROOF_LEN] = {0};
@@ -186,6 +201,14 @@ static void test_handshake_known_vector(void)
     tests_to_hex(server_proof, BLE_AUTH_PROOF_LEN, hex);
     CHECK(strcmp(hex, kVecServerProof) == 0, "server_proof 与 Python 锚点不一致: %s", hex);
     CHECK(ble_auth_is_authenticated(auth), "握手成功后应为已认证");
+
+    /* 已认证态会话密钥向量（HMAC-SHA256）。 */
+    uint8_t sess[BLE_AUTH_SESSION_KEY_LEN];
+    memset(sess, 0, sizeof sess);
+    CHECK(ble_auth_get_session_key(auth, sess) == ESP_OK, "认证后应能取会话密钥");
+    char shex[65];
+    tests_to_hex(sess, sizeof sess, shex);
+    CHECK(strcmp(shex, kVecHmacSessionKey) == 0, "HMAC K_sess 不一致: %s", shex);
 
     ble_auth_simple_destroy(auth);
 }
@@ -368,14 +391,20 @@ static void test_state_machine(void)
     CHECK(ble_auth_verify_client(auth, proof, sizeof proof, server_proof,
                                  &server_proof_len) == ESP_OK, "verify 失败");
     CHECK(ble_auth_is_authenticated(auth), "应为已认证");
+    uint8_t sess[BLE_AUTH_SESSION_KEY_LEN];
+    CHECK(ble_auth_get_session_key(auth, sess) == ESP_OK, "认证后应能取会话密钥");
     ble_auth_reset(auth);
     CHECK(!ble_auth_is_authenticated(auth), "reset 后必须未认证");
+    CHECK(ble_auth_get_session_key(auth, sess) == ESP_ERR_INVALID_STATE,
+          "reset 后会话密钥必须失效（清零）");
 
-    /* 重新 begin 也要清掉已认证状态（换密钥/重连场景） */
+    /* 重新 begin 也要清掉已认证状态与会话密钥（换密钥/重连场景） */
     server_nonce_len = sizeof server_nonce;
     CHECK(ble_auth_begin(auth, kClientNonce, sizeof kClientNonce, server_nonce,
                          &server_nonce_len) == ESP_OK, "begin 失败");
     CHECK(!ble_auth_is_authenticated(auth), "begin 必须清掉上一轮的已认证状态");
+    CHECK(ble_auth_get_session_key(auth, sess) == ESP_ERR_INVALID_STATE,
+          "重新 begin 后会话密钥必须失效");
 
     ble_auth_simple_destroy(auth);
 }
@@ -581,6 +610,106 @@ static void test_compiled_key_parse_and_provider(void)
     }
 }
 
+/* === 会话密钥派生纯函数：HMAC / HKDF / AAD 向量 === */
+
+static void test_session_key_vectors(void)
+{
+    /* 1) RFC 5869 test case 1：ikm=0x0b*22, salt=00..0c, info=f0..f9, L=42 */
+    uint8_t ikm[22];
+    memset(ikm, 0x0b, sizeof ikm);
+    uint8_t salt[13];
+    for (size_t i = 0; i < sizeof salt; i++) salt[i] = (uint8_t)i;
+    uint8_t info[10];
+    for (size_t i = 0; i < sizeof info; i++) info[i] = (uint8_t)(0xf0 + i);
+    uint8_t okm[42];
+    CHECK(ble_auth_hkdf_sha256(prov_hmac, NULL, salt, sizeof salt,
+                              ikm, sizeof ikm, info, sizeof info,
+                              okm, sizeof okm) == ESP_OK, "RFC5869 HKDF 调用失败");
+    char hex[128];
+    tests_to_hex(okm, sizeof okm, hex);
+    CHECK(strcmp(hex, kVecRfc5869Case1) == 0, "RFC5869 向量不一致: %s", hex);
+
+    /* 2) 未配置态 K_sess：HKDF(salt=cpub||spub, ikm=shared, info=INFO||node) */
+    uint8_t shared[BLE_AUTH_SHARED_LEN];
+    for (size_t i = 0; i < sizeof shared; i++) shared[i] = (uint8_t)i;
+    uint8_t cpub[BLE_AUTH_PUBKEY_LEN];
+    uint8_t spub[BLE_AUTH_PUBKEY_LEN];
+    for (size_t i = 0; i < BLE_AUTH_PUBKEY_LEN; i++) {
+        cpub[i] = (uint8_t)((i * 3) & 0xff);
+        spub[i] = (uint8_t)((i * 5 + 7) & 0xff);
+    }
+    uint8_t ks[BLE_AUTH_SESSION_KEY_LEN];
+    CHECK(ble_auth_session_hkdf_key(prov_hmac, NULL, shared, cpub, spub,
+                                    kNodeId, ks) == ESP_OK, "unkonwn HKDF K_sess failed");
+    tests_to_hex(ks, sizeof ks, hex);
+    CHECK(strcmp(hex, kVecHkdfSessionKey) == 0, "未配置态 K_sess 不一致: %s", hex);
+
+    /* 3) 已认证态 K_sess：HMAC(ble_auth_key, INFO||node||0x00||cn||sn) */
+    uint8_t kh[BLE_AUTH_SESSION_KEY_LEN];
+    CHECK(ble_auth_session_hmac_key(prov_hmac, NULL, kKey, kNodeId,
+                                    kClientNonce, kDeviceNonce, kh) == ESP_OK,
+          "HMAC K_sess failed");
+    tests_to_hex(kh, sizeof kh, hex);
+    CHECK(strcmp(hex, kVecHmacSessionKey) == 0, "HMAC K_sess 不一致: %s", hex);
+
+    /* 4) PROVISION(0x16) AAD = INFO || 0x16 || request_id_le32 */
+    static const char *kVecAad = "45484f4d452d424c452d50524f564953494f4e2d56311644332211";
+    uint8_t aad[BLE_AUTH_PROVISION_AAD_LEN];
+    ble_auth_provision_aad(0x11223344u, aad);
+    tests_to_hex(aad, sizeof aad, hex);
+    CHECK(strcmp(hex, kVecAad) == 0, "PROVISION AAD 不一致: %s", hex);
+
+    /* 5) 参数边界 */
+    CHECK(ble_auth_hkdf_sha256(NULL, NULL, salt, sizeof salt, ikm, sizeof ikm,
+                               info, sizeof info, okm, sizeof okm)
+              == ESP_ERR_INVALID_ARG, "NULL hmac 应拒绝");
+    CHECK(ble_auth_hkdf_sha256(prov_hmac, NULL, salt, sizeof salt, ikm, sizeof ikm,
+                               info, sizeof info, NULL, 1) == ESP_ERR_INVALID_ARG,
+          "NULL out 应拒绝");
+    CHECK(ble_auth_session_hmac_key(prov_hmac, NULL, kKey, NULL,
+                                    kClientNonce, kDeviceNonce, kh)
+              == ESP_ERR_INVALID_ARG, "NULL node_id 应拒绝");
+    CHECK(ble_auth_session_hkdf_key(prov_hmac, NULL, shared, cpub, spub,
+                                    "", ks) == ESP_ERR_INVALID_ARG,
+          "空 node_id 应拒绝");
+}
+
+/* === ble_auth_get_session_key 的 ops 转发/缺省拒绝 === */
+
+static esp_err_t mock_session_key_op(void *ctx, uint8_t out[BLE_AUTH_SESSION_KEY_LEN])
+{
+    const uint8_t *src = (const uint8_t *)ctx;
+    memcpy(out, src, BLE_AUTH_SESSION_KEY_LEN);
+    return ESP_OK;
+}
+
+static void test_session_key_forwarding(void)
+{
+    uint8_t fixed[BLE_AUTH_SESSION_KEY_LEN];
+    for (size_t i = 0; i < sizeof fixed; i++) fixed[i] = (uint8_t)(0xa0 + i);
+    ble_auth_ops_t ops;
+    memset(&ops, 0, sizeof ops);
+    ops.session_key = mock_session_key_op;
+    ble_auth_t auth = { .ops = &ops, .ctx = fixed };
+    uint8_t out[BLE_AUTH_SESSION_KEY_LEN];
+    memset(out, 0, sizeof out);
+    CHECK(ble_auth_get_session_key(&auth, out) == ESP_OK, "session_key 转发失败");
+    CHECK(memcmp(out, fixed, sizeof fixed) == 0, "session_key 转发内容不一致");
+    CHECK(ble_auth_get_session_key(&auth, NULL) == ESP_ERR_INVALID_ARG,
+          "out=NULL 应拒绝");
+
+    /* ops 未实现 session_key ⇒ fail-closed */
+    ble_auth_ops_t no_op;
+    memset(&no_op, 0, sizeof no_op);
+    ble_auth_t auth2 = { .ops = &no_op, .ctx = fixed };
+    memset(out, 0xAA, sizeof out);
+    CHECK(ble_auth_get_session_key(&auth2, out) == ESP_ERR_INVALID_STATE,
+          "实现不支持 session_key 时应拒绝");
+    CHECK(out[0] == 0xAA, "拒绝时不得改写输出缓冲");
+    CHECK(ble_auth_get_session_key(NULL, out) == ESP_ERR_INVALID_STATE,
+          "NULL auth 应拒绝");
+}
+
 int main(void)
 {
     test_crypto_selftest();
@@ -593,6 +722,8 @@ int main(void)
     test_no_key_fails_closed();
     test_key_refetch_each_handshake();
     test_compiled_key_parse_and_provider();
+    test_session_key_vectors();
+    test_session_key_forwarding();
 
     if (s_failures != 0) {
         printf("ble_auth_tests: %d FAILED\n", s_failures);

@@ -40,6 +40,10 @@ struct ble_proto {
 
     /* --- 响应编码缓冲（emit 必须同步拷贝）--- */
     uint8_t  tx_buf[BLE_PROTO_MAX_TX];
+
+    /* --- 配网会话：每连接 PROVISION 仅允许成功一次（断开/新连接清零；
+     *     分片重组/握手超时只清 ECDH/重组状态，不清本标记）--- */
+    bool     provision_succeeded;
 };
 
 /* ==================================================================== */
@@ -71,9 +75,52 @@ static const char *err_code(esp_err_t err)
     }
 }
 
+/** 配网命令短错误码：crypto_fail / bad_tag / invalid_param / already_configured 等。 */
+static const char *prov_err_code(esp_err_t err)
+{
+    switch (err) {
+    case ESP_OK:                  return "ok";
+    case ESP_ERR_INVALID_ARG:     return "invalid_param";
+    case ESP_ERR_INVALID_CRC:     return "bad_tag";
+    case ESP_ERR_INVALID_MAC:     return "crypto_fail";
+    case ESP_ERR_INVALID_STATE:   return "invalid_state";
+    case ESP_ERR_INVALID_SIZE:    return "invalid_param";
+    case ESP_ERR_NOT_SUPPORTED:   return "unsupported";
+    case ESP_ERR_NO_MEM:          return "no_mem";
+    case ESP_ERR_TIMEOUT:         return "timeout";
+    default:                      return "error";
+    }
+}
+
 static uint32_t cfg_u32(uint32_t value, uint32_t fallback)
 {
     return value != 0 ? value : fallback;
+}
+
+/** 未配置态判定：回调缺省一律按已配置（fail-closed）。 */
+static bool device_is_unprovisioned(const ble_proto_t *p)
+{
+    if (p->cfg.device_unprovisioned == NULL) {
+        return false;
+    }
+    return p->cfg.device_unprovisioned(p->cfg.device_unprovisioned_ctx);
+}
+
+/** 清配网会话状态（未配置态 ECDH 由 ops 清；已认证态由 ble_auth_reset 清）。 */
+static void clear_provision_session(ble_proto_t *p)
+{
+    p->provision_succeeded = false;
+    if (p->cfg.ops.prov_session_reset != NULL) {
+        p->cfg.ops.prov_session_reset(p->cfg.ops.ctx);
+    }
+}
+
+/** 仅清 ECDH/临时配网密钥：超时路径用，保留每连接 provision_succeeded。 */
+static void clear_provision_ecdh(ble_proto_t *p)
+{
+    if (p->cfg.ops.prov_session_reset != NULL) {
+        p->cfg.ops.prov_session_reset(p->cfg.ops.ctx);
+    }
 }
 
 static uint32_t auth_timeout_ms(const ble_proto_t *p)
@@ -426,6 +473,8 @@ static void cmd_auth_proof(ble_proto_t *p, uint32_t req_id, const uint8_t *frame
     }
     if ((uint32_t)(p->now_ms - p->auth_hello_ms) > auth_timeout_ms(p)) {
         ble_auth_reset(p->cfg.auth);
+        /* 握手超时只清 ECDH，不清每连接 provision_succeeded。 */
+        clear_provision_ecdh(p);
         p->auth_pending = false;
         reply_error(p, BLE_OP_AUTH_PROOF, req_id, "auth_timeout");
         return;
@@ -488,7 +537,8 @@ static void cmd_get_info(ble_proto_t *p, uint32_t req_id, const uint8_t *frame,
         frame_encode_varint(&r.enc, 15, info.link_state) != FRAME_OK ||
         frame_encode_varint(&r.enc, 18, info.nvs_free_entries) != FRAME_OK ||
         frame_encode_string(&r.enc, 19, info.hw_profile) != FRAME_OK ||
-        frame_encode_string(&r.enc, 20, info.fw_elf_sha256) != FRAME_OK) {
+        frame_encode_string(&r.enc, 20, info.fw_elf_sha256) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 21, info.caps) != FRAME_OK) {
         r.overflow = true;
     }
     resp_send(&r);
@@ -668,6 +718,131 @@ static void cmd_set_link_cfg(ble_proto_t *p, uint32_t req_id, const uint8_t *fra
         r.overflow = true;
     }
     resp_send(&r);
+}
+
+/* --- 0x17 PROV_KEY_EXCHANGE --- */
+static void cmd_prov_key_exchange(ble_proto_t *p, uint32_t req_id,
+                                  const uint8_t *frame, size_t len)
+{
+    /* 仅未配置态可用；已配置态（经认证门控后到达这里）回 already_configured。 */
+    if (!device_is_unprovisioned(p)) {
+        reply_error(p, BLE_OP_PROV_KEY_EXCHANGE, req_id, "already_configured");
+        return;
+    }
+    const uint8_t *client_pub = NULL;
+    size_t client_pub_len = 0;
+    if (!find_bytes(frame, len, 2, &client_pub, &client_pub_len) ||
+        client_pub == NULL || client_pub_len != BLE_AUTH_PUBKEY_LEN) {
+        reply_error(p, BLE_OP_PROV_KEY_EXCHANGE, req_id, "invalid_param");
+        return;
+    }
+    if (p->cfg.ops.prov_key_exchange == NULL) {
+        reply_error(p, BLE_OP_PROV_KEY_EXCHANGE, req_id, "unsupported");
+        return;
+    }
+
+    uint8_t server_pub[BLE_AUTH_PUBKEY_LEN];
+    memset(server_pub, 0, sizeof server_pub);
+    size_t server_pub_len = sizeof server_pub;
+    esp_err_t err = p->cfg.ops.prov_key_exchange(p->cfg.ops.ctx, client_pub,
+                                                 client_pub_len, server_pub,
+                                                 &server_pub_len);
+    if (err != ESP_OK || server_pub_len != BLE_AUTH_PUBKEY_LEN) {
+        memset(server_pub, 0, sizeof server_pub);
+        reply_error(p, BLE_OP_PROV_KEY_EXCHANGE, req_id,
+                    err != ESP_OK ? prov_err_code(err) : "crypto_fail");
+        return;
+    }
+
+    ble_resp_t r;
+    resp_begin(&r, p, BLE_OP_PROV_KEY_EXCHANGE, req_id, true, BLE_F_ERROR);
+    /* 成功响应：field3 = server_pub（失败时 field3 = error string，按 status 分支）。 */
+    if (frame_encode_bytes(&r.enc, 3, server_pub, server_pub_len) != FRAME_OK) {
+        r.overflow = true;
+    }
+    memset(server_pub, 0, sizeof server_pub);
+    resp_send(&r);
+}
+
+/* --- 0x16 PROVISION --- */
+static void cmd_provision(ble_proto_t *p, uint32_t req_id,
+                          const uint8_t *frame, size_t len)
+{
+    /* 每会话仅允许成功一次（成功后不再重复配网；失败可重试）。 */
+    if (p->provision_succeeded) {
+        reply_error(p, BLE_OP_PROVISION, req_id, "already_configured");
+        return;
+    }
+    if (p->cfg.ops.provision == NULL) {
+        reply_error(p, BLE_OP_PROVISION, req_id, "unsupported");
+        return;
+    }
+
+    const uint8_t *iv = NULL;
+    size_t iv_len = 0;
+    if (!find_bytes(frame, len, 2, &iv, &iv_len) ||
+        iv == NULL || iv_len != BLE_AUTH_GCM_IV_LEN) {
+        reply_error(p, BLE_OP_PROVISION, req_id, "invalid_param");
+        return;
+    }
+    const uint8_t *ciphertext = NULL;
+    size_t ciphertext_len = 0;
+    if (!find_bytes(frame, len, 3, &ciphertext, &ciphertext_len) ||
+        ciphertext == NULL || ciphertext_len < BLE_AUTH_GCM_TAG_LEN) {
+        reply_error(p, BLE_OP_PROVISION, req_id, "invalid_param");
+        return;
+    }
+
+    /* 已认证态（已配置设备）：从 ble_auth 取 HMAC 会话密钥；
+     * 未配置态：传 NULL，由 ops 使用 0x17 建立的 ECDH 会话密钥。 */
+    const bool authenticated = ble_auth_is_authenticated(p->cfg.auth);
+    uint8_t hmac_key[BLE_AUTH_SESSION_KEY_LEN];
+    memset(hmac_key, 0, sizeof hmac_key);
+    const uint8_t *hmac_ptr = NULL;
+    if (authenticated) {
+        esp_err_t sk_err = ble_auth_get_session_key(p->cfg.auth, hmac_key);
+        if (sk_err != ESP_OK) {
+            reply_error(p, BLE_OP_PROVISION, req_id,
+                        sk_err == ESP_ERR_INVALID_STATE ? "invalid_state"
+                                                        : prov_err_code(sk_err));
+            return;
+        }
+        hmac_ptr = hmac_key;
+    }
+
+    bool applied = false;
+    bool reboot_required = false;
+    const char *custom_err = NULL;
+    esp_err_t err = p->cfg.ops.provision(p->cfg.ops.ctx, req_id, iv,
+                                         ciphertext, ciphertext_len,
+                                         hmac_ptr, authenticated,
+                                         &applied, &reboot_required,
+                                         &custom_err);
+    memset(hmac_key, 0, sizeof hmac_key);
+
+    ble_resp_t r;
+    resp_begin(&r, p, BLE_OP_PROVISION, req_id, err == ESP_OK, BLE_F_ERROR);
+    if (err != ESP_OK) {
+        /* §13：新错误短码（wifi_xxx/server_xxx/apply_failed）由 ops 精确输出；
+         * 未提供时回落到通用 esp_err 映射（bad_tag/crypto_fail/invalid_param 等）。 */
+        resp_error(&r, (custom_err != NULL && custom_err[0] != '\0')
+                           ? custom_err
+                           : prov_err_code(err));
+        resp_send(&r);
+        return;
+    }
+    /* 成功响应 0x96：field10 applied、field11 reboot_required（热生效为 0）。 */
+    if (frame_encode_varint(&r.enc, 10, applied ? 1u : 0u) != FRAME_OK ||
+        frame_encode_varint(&r.enc, 11, reboot_required ? 1u : 0u) != FRAME_OK) {
+        r.overflow = true;
+    }
+    resp_send(&r);
+
+    p->provision_succeeded = true;
+    /* 仅当实现明确要求重启时才触发（像 0x30 REBOOT：先回响应再触发）；热生效返回 false 不重启。 */
+    if (reboot_required && p->cfg.ops.reboot != NULL) {
+        p->cfg.ops.reboot(p->cfg.ops.ctx);
+    }
 }
 
 /* --- 0x30 REBOOT --- */
@@ -945,12 +1120,25 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
         return;
     }
 
-    /* 鉴权门控：只有两条握手命令免认证。未知 opcode 未认证时同样回
-     * unauthorized（不泄露「命令是否存在」）。 */
-    if (op != BLE_OP_AUTH_HELLO && op != BLE_OP_AUTH_PROOF &&
-        !ble_auth_is_authenticated(p->cfg.auth)) {
-        reply_error(p, op, req_id, "unauthorized");
-        return;
+    /* 鉴权/未配置态门控：
+     *   - 0x01/0x02 握手命令始终免认证；
+     *   - 未配置态：仅白名单 GET_INFO / WIFI_SCAN / PROVISION / PROV_KEY_EXCHANGE
+     *     可在未认证时调用；
+     *   - 已配置态：其余命令必须先通过 HMAC 握手。
+     * 未知 opcode 未认证时同样回 unauthorized（不泄露「命令是否存在」）。 */
+    const bool is_auth_op = (op == BLE_OP_AUTH_HELLO || op == BLE_OP_AUTH_PROOF);
+    if (!is_auth_op) {
+        bool allowed = false;
+        if (device_is_unprovisioned(p)) {
+            allowed = (op == BLE_OP_GET_INFO || op == BLE_OP_WIFI_SCAN ||
+                       op == BLE_OP_PROVISION || op == BLE_OP_PROV_KEY_EXCHANGE);
+        } else {
+            allowed = ble_auth_is_authenticated(p->cfg.auth);
+        }
+        if (!allowed) {
+            reply_error(p, op, req_id, "unauthorized");
+            return;
+        }
     }
 
     /* OTA 接收/收尾期间：除只读查询、OTA 命令与握手外，其它管理命令返回 busy。 */
@@ -962,6 +1150,8 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
         case BLE_OP_WIFI_SCAN:
         case BLE_OP_WIFI_SET:
         case BLE_OP_SET_LINK_CFG:
+        case BLE_OP_PROVISION:
+        case BLE_OP_PROV_KEY_EXCHANGE:
         case BLE_OP_REBOOT:
         case BLE_OP_FACTORY_RESET:
             reply_error(p, op, req_id, "busy");
@@ -980,6 +1170,8 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
     case BLE_OP_WIFI_SET:      cmd_wifi_set(p, req_id, frame, len); break;
     case BLE_OP_GET_LINK_CFG:  cmd_get_link_cfg(p, req_id, frame, len); break;
     case BLE_OP_SET_LINK_CFG:  cmd_set_link_cfg(p, req_id, frame, len); break;
+    case BLE_OP_PROVISION:     cmd_provision(p, req_id, frame, len); break;
+    case BLE_OP_PROV_KEY_EXCHANGE: cmd_prov_key_exchange(p, req_id, frame, len); break;
     case BLE_OP_REBOOT:        cmd_reboot(p, req_id, frame, len); break;
     case BLE_OP_FACTORY_RESET: cmd_factory_reset(p, req_id, frame, len); break;
     case BLE_OP_OTA_BEGIN:     cmd_ota_begin(p, req_id, frame, len); break;
@@ -999,7 +1191,9 @@ static void handle_frame(ble_proto_t *p, const uint8_t *frame, size_t len)
 
 static void rx_reset(ble_proto_t *p)
 {
-    /* 只清长度与状态；缓冲内容留在下次 FIRST 时覆盖（避免每次 memset 2 KB）。 */
+    /* 清零重组缓冲：可能残留 PROVISION 密文 / WIFI_SET 明文密码等敏感载荷。
+     * 2 KB memset 相对一条 BLE 管理命令的开销可忽略，安全优先于微优化。 */
+    memset(p->rx_buf, 0, sizeof p->rx_buf);
     p->rx_len = 0;
     p->rx_total = 0;
     p->rx_active = false;
@@ -1109,7 +1303,8 @@ void ble_proto_on_disconnect(ble_proto_t *p)
     }
     rx_reset(p);
     p->auth_pending = false;
-    ble_auth_reset(p->cfg.auth);  /* 下一条连接必须重新握手 */
+    clear_provision_session(p);  /* 清 ECDH/配网会话状态（每会话一次性） */
+    ble_auth_reset(p->cfg.auth);  /* 下一条连接必须重新握手（同时清 HMAC 会话密钥） */
 }
 
 void ble_proto_tick(ble_proto_t *p, uint32_t now_ms)
@@ -1120,12 +1315,16 @@ void ble_proto_tick(ble_proto_t *p, uint32_t now_ms)
     p->now_ms = now_ms;
 
     if (p->rx_active && (uint32_t)(now_ms - p->rx_start_ms) > reassembly_timeout_ms(p)) {
-        /* 超时：丢弃半条消息。App 侧会看到「没有响应」并在自己的超时后重传。 */
+        /* 超时：丢弃半条消息与配网会话（App 侧超时后重传/重配网）。
+         * 清 ECDH 会话：超时半条消息不得继续沿用旧会话密钥；
+         * 保留 provision_succeeded，避免已认证连接超时后被绕过“仅一次”约束。 */
         rx_reset(p);
+        clear_provision_ecdh(p);
     }
     if (p->auth_pending && (uint32_t)(now_ms - p->auth_hello_ms) > auth_timeout_ms(p)) {
         /* 握手超时：作废 nonce（PROOF 再来会得到 auth_required）。 */
         ble_auth_reset(p->cfg.auth);
+        clear_provision_ecdh(p);
         p->auth_pending = false;
     }
 }

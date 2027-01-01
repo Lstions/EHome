@@ -92,6 +92,15 @@ services:
     volumes:
       - ./data/firmwares:/app/firmwares
       - ./certs:/certs:ro
+      # 设备 PSK 文件目录（KeyManager 热加载）：运行期会按需生成/轮换 key 并原子落盘
+      #（同目录临时文件 + fsync + rename），因此该目录必须**可写**，不能放在上面的 :ro 里。
+      # 宿主机准备与权限（文件 0600、目录 0700）：
+      #   mkdir -p certs/psk && chmod 700 certs/psk
+      #   touch certs/psk/link-psk.keys && chmod 600 certs/psk/link-psk.keys
+      # link-psk.keys 允许为空/仅注释（运行期动态生成）；缺失/不可读/非法仍拒绝启动。
+      # config.yaml 中请设置 device.psk_file: /certs/psk/link-psk.keys 与
+      # device.public_host/device.public_port（BLE 配网材料下发地址）。
+      - ./certs/psk:/certs/psk
       # device.auth_mode/psk_file 只从 config.yaml 读取（宿主机文件保持 0600）
       - ./config.yaml:/app/config.yaml:ro
     depends_on:

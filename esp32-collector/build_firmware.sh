@@ -614,6 +614,25 @@ build_profile() {
         fi
     fi
 
+    # NVS 加密是"首启必须生效"的安全配置：陈旧 sdkconfig 若仍把 NVS_ENCRYPTION 或
+    # HMAC 方案钉成 n，配网凭据会以明文落盘而构建日志一切正常。
+    # 与 BLE 状态同策略：发现缺少加密标记就删除 sdkconfig，让 defaults 重新生成。
+    # （eFuse 烧写不可逆；此处只重建构建配置，不触碰设备 NVS/eFuse。）
+    if [[ -f "$sdkconfig" ]]; then
+        local _nvs_reason=""
+        if ! grep -qE '^CONFIG_NVS_ENCRYPTION=y' "$sdkconfig"; then
+            _nvs_reason="existing sdkconfig is missing CONFIG_NVS_ENCRYPTION=y"
+        elif ! grep -qE '^CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y' "$sdkconfig"; then
+            _nvs_reason="existing sdkconfig is missing CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y"
+        elif ! grep -qE '^CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=0' "$sdkconfig"; then
+            _nvs_reason="existing sdkconfig is missing CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=0"
+        fi
+        if [[ -n "$_nvs_reason" ]]; then
+            echo "==> $profile: $_nvs_reason; removing $sdkconfig so defaults regenerate it" >&2
+            rm -f "$sdkconfig"
+        fi
+    fi
+
     # 型号开关是 profile 的显式语义（s3p = 带 PSRAM 的型号）注入链尾，
     # 防止"profile 叫 s3p、Kconfig 却报非 PSRAM 型号"的静默漂移。
     # 板上是否真有 PSRAM 仍由 app_state.c 运行时 heap_caps 探测决定，二者缺一不可。
@@ -687,6 +706,12 @@ build_profile() {
         # ⇒ 只能靠这条守卫把"静默漂移"变成构建失败（与上面 PSRAM 那组同一个
         #   道理：都属于"看起来配了、其实没生效"）。
         CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+        # NVS 首启加密（2026-12-31 设备凭据加密存储方案）：凭据必须落加密 NVS。
+        # 被陈旧 sdkconfig 钉成 n/非 0 时，密钥会以明文落盘且没有任何告警；
+        # 与回滚开关同一形态的"看起来配了、其实没生效"，故纳入守卫。
+        CONFIG_NVS_ENCRYPTION
+        CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC
+        CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID
     )
     if [[ -f "$sdkconfig" ]]; then
         local _drift=0 _sym _want _have _want_all=""

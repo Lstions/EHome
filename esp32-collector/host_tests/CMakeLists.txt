@@ -699,10 +699,6 @@ target_include_directories(wifi_mgr_rssi_tests PRIVATE
     stubs
     ../components/wifi_mgr
 )
-target_compile_definitions(wifi_mgr_rssi_tests PRIVATE
-    CONFIG_COLLECTOR_WIFI_SSID=""
-    CONFIG_COLLECTOR_WIFI_PASSWORD=""
-)
 target_compile_options(wifi_mgr_rssi_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter)
 add_test(NAME wifi_mgr_rssi_tests COMMAND wifi_mgr_rssi_tests)
 
@@ -1051,6 +1047,7 @@ add_executable(msg_handler_publish_tests
     # 因此必须把该 handler 也链进来（否则 undefined reference）。
     ../components/msg_handler/handler_device_op.c
     ../components/device_op/device_op.c
+    ../components/factory_reset/factory_reset_namespaces.c
 )
 target_include_directories(msg_handler_publish_tests PRIVATE
     stubs
@@ -1078,6 +1075,7 @@ target_include_directories(msg_handler_publish_tests PRIVATE
     ../components/periph_owner
     ../components/rgb_led
     ../components/factory_reset
+    ../components/factory_reset/include
     ../components/device_op/include
 )
 target_compile_options(msg_handler_publish_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable)
@@ -1215,8 +1213,12 @@ target_compile_options(frame_header_tests PRIVATE -Wall -Wextra -Werror)
 add_executable(device_op_tests
     device_op_tests.c
     ../components/device_op/device_op.c
+    ../components/factory_reset/factory_reset_namespaces.c
 )
-target_include_directories(device_op_tests PRIVATE ../components/device_op/include)
+target_include_directories(device_op_tests PRIVATE
+    ../components/device_op/include
+    ../components/factory_reset/include
+)
 target_compile_options(device_op_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME check_frame_header
     COMMAND ${CMAKE_COMMAND} -E env python3
@@ -1429,7 +1431,10 @@ add_executable(tls_esp_config_tests
     tls_esp_config_tests.c
     ../components/tls_esp/tls_esp_config.c
 )
-target_include_directories(tls_esp_config_tests PRIVATE ../components/tls_esp/include)
+target_include_directories(tls_esp_config_tests PRIVATE
+    ../components/tls_esp/include
+    ../components/tls_guard/include
+)
 target_compile_options(tls_esp_config_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME tls_esp_config_tests COMMAND tls_esp_config_tests)
 
@@ -1525,6 +1530,7 @@ add_executable(firmware_tcp_e2e_client
     ../components/msg_handler/msg_handler.c
     ../components/msg_handler/handler_device_op.c
     ../components/device_op/device_op.c
+    ../components/factory_reset/factory_reset_namespaces.c
     # 2026-11-19：msg_handler.c 的路由表由 dispatch 组件提供（s_msg_routes）。
     ../components/dispatch/dispatch.c
     # 真实广播路径的落点（msg_handler_publish_checked → transport_broadcast_ex）。
@@ -1546,6 +1552,7 @@ target_include_directories(firmware_tcp_e2e_client PRIVATE
     ../components/transport/include
     ../components/dma_pool/include
     ../components/device_op/include
+    ../components/factory_reset/include
     ../main
     ../components/frame
     ../components/session/include
@@ -1658,6 +1665,7 @@ add_executable(handler_device_op_tests
     ../components/msg_handler/handler_device_op.c
     ../components/frame/frame_codec.c
     ../components/device_op/device_op.c
+    ../components/factory_reset/factory_reset_namespaces.c
 )
 
 # task-24：**真实** 0x22→执行→0x23 回程的字节级证明。
@@ -1669,6 +1677,7 @@ add_executable(device_op_ack_realtime_tests
     ../components/msg_handler/handler_device_op.c
     ../components/frame/frame_codec.c
     ../components/device_op/device_op.c
+    ../components/factory_reset/factory_reset_namespaces.c
 )
 target_include_directories(device_op_ack_realtime_tests PRIVATE
     stubs
@@ -1676,6 +1685,7 @@ target_include_directories(device_op_ack_realtime_tests PRIVATE
     ../components/msg_handler
     ../components/frame
     ../components/device_op/include
+    ../components/factory_reset/include
 )
 target_compile_options(device_op_ack_realtime_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME device_op_ack_realtime_tests COMMAND device_op_ack_realtime_tests)
@@ -1685,6 +1695,7 @@ target_include_directories(handler_device_op_tests PRIVATE
     ../components/msg_handler
     ../components/frame
     ../components/device_op/include
+    ../components/factory_reset/include
 )
 target_compile_options(handler_device_op_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME handler_device_op_tests COMMAND handler_device_op_tests)
@@ -1698,6 +1709,7 @@ add_executable(device_op_shared_vectors_tests
     ../components/msg_handler/handler_device_op.c
     ../components/frame/frame_codec.c
     ../components/device_op/device_op.c
+    ../components/factory_reset/factory_reset_namespaces.c
 )
 target_include_directories(device_op_shared_vectors_tests PRIVATE
     stubs
@@ -1705,6 +1717,7 @@ target_include_directories(device_op_shared_vectors_tests PRIVATE
     ../components/msg_handler
     ../components/frame
     ../components/device_op/include
+    ../components/factory_reset/include
 )
 target_compile_options(device_op_shared_vectors_tests PRIVATE -Wall -Wextra -Werror)
 # 向量文件在仓库根的 protocol/vectors/，从构建目录用相对路径找不到 => 显式传参
@@ -1723,6 +1736,7 @@ add_executable(device_op_wiring_tests
     ../components/msg_handler/handler_device_op.c
     ../components/device_op/device_op.c
     ../components/frame/frame_codec.c
+    ../components/factory_reset/factory_reset_namespaces.c
 )
 target_include_directories(device_op_wiring_tests PRIVATE
     stubs
@@ -1731,6 +1745,7 @@ target_include_directories(device_op_wiring_tests PRIVATE
     ../components/msg_handler
     ../components/frame
     ../components/device_op/include
+    ../components/factory_reset/include
 )
 target_compile_options(device_op_wiring_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME device_op_wiring_tests COMMAND device_op_wiring_tests)
@@ -1743,6 +1758,7 @@ add_executable(ble_auth_tests
     ble_auth_tests.c
     ../components/ble_auth/ble_auth.c
     ../components/ble_auth/ble_auth_simple.c
+    ../components/ble_auth/ble_auth_session.c
     ../components/ble_auth/ble_auth_key.c
 )
 target_include_directories(ble_auth_tests PRIVATE
@@ -1776,6 +1792,7 @@ add_executable(ble_proto_tests
     ../components/ble_proto/ble_proto.c
     ../components/ble_auth/ble_auth.c
     ../components/ble_auth/ble_auth_simple.c
+    ../components/ble_auth/ble_auth_session.c
     ../components/frame/frame_codec.c
 )
 target_include_directories(ble_proto_tests PRIVATE
@@ -1786,6 +1803,47 @@ target_include_directories(ble_proto_tests PRIVATE
 )
 target_compile_options(ble_proto_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ble_proto_tests COMMAND ble_proto_tests)
+
+# ---- 设备链路 PSK 加密 NVS 存储 + 40B blob codec ----
+add_executable(link_psk_tests
+    link_psk_tests.c
+    ../components/link_psk/link_psk.c
+    ../components/link_psk/link_psk_codec.c
+)
+target_include_directories(link_psk_tests PRIVATE
+    stubs
+    ../components/link_psk/include
+)
+target_compile_options(link_psk_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME link_psk_tests COMMAND link_psk_tests)
+
+# ---- BLE 鉴权密钥加密 NVS 存储 + 24B blob codec ----
+add_executable(ble_auth_key_store_tests
+    ble_auth_key_store_tests.c
+    ../components/ble_auth/ble_auth_key_store.c
+)
+target_include_directories(ble_auth_key_store_tests PRIVATE
+    stubs
+    ../components/ble_auth
+)
+target_compile_options(ble_auth_key_store_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ble_auth_key_store_tests COMMAND ble_auth_key_store_tests)
+
+# ---- 蓝牙配网内层 TLV 解析 / 校验 / 顺序落盘 ----
+add_executable(device_provisioning_tests
+    device_provisioning_tests.c
+    ../components/device_provisioning/device_provisioning.c
+    ../components/link_cfg/link_cfg_codec.c
+    ../components/frame/frame_codec.c
+)
+target_include_directories(device_provisioning_tests PRIVATE
+    stubs
+    ../components/device_provisioning/include
+    ../components/link_cfg/include
+    ../components/frame
+)
+target_compile_options(device_provisioning_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME device_provisioning_tests COMMAND device_provisioning_tests)
 
 # ---- OTA 常驻任务单槽命令邮箱（任务生命周期修复）----
 add_executable(ota_cmd_mailbox_tests

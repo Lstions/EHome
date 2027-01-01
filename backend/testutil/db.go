@@ -109,6 +109,8 @@ var allModels = []interface{}{
 	&certmgr.DeviceCertificate{},
 	&certmgr.DeviceBLEAuthKey{},
 	&certmgr.DeviceCertPush{},
+	// 待配网认领（设计《设备凭据加密存储与蓝牙配网方案》§2.3.1；与生产 AutoMigrate 同步）
+	&models.DeviceClaim{},
 }
 
 // OpenTestDB opens a test database based on EHOME_TEST_DB env var.

@@ -17,6 +17,7 @@ import (
 	"ehome/backend/internal/nodemgr"
 	"ehome/backend/internal/notify"
 	"ehome/backend/internal/ota"
+	"ehome/backend/internal/provisioning"
 	"ehome/backend/internal/sensorfield"
 	"ehome/backend/internal/terminal"
 	"ehome/backend/internal/websocket"
@@ -107,6 +108,11 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 	// nodeMgr.CertManager()，两者都为空则 /nodes/:id/certificates* 与
 	// /nodes/:id/ble-auth-key 注册显式 503 占位（不 404、不 nil panic）。
 	var certMgr *certmgr.Manager
+	// claimMgr 配网会话与配网材料服务（内部短时会话 + 按需确保 BLE key/PSK）。
+	// 经 *provisioning.ClaimManager option 注入 (main.go)；未注入时
+	// /device-provisioning* 与 /nodes/:id/provisioning-bundle 注册显式 503 占位
+	//（不 404、不 nil panic）。
+	var claimMgr *provisioning.ClaimManager
 	var firmwareUploadPolicy FirmwareUploadPolicy
 	for _, option := range options {
 		switch value := option.(type) {
@@ -132,6 +138,8 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 			fieldResolver = value
 		case *certmgr.Manager:
 			certMgr = value
+		case *provisioning.ClaimManager:
+			claimMgr = value
 		case FirmwareUploadPolicy:
 			firmwareUploadPolicy = value
 		case alertEvaluator:
@@ -214,6 +222,9 @@ func SetupRoutes(r *gin.Engine, db *gorm.DB, wsHub *websocket.Hub, nodeMgr *node
 		// 证书库存 / CERT_PUSH 下发 / BLE 鉴权密钥 (方案 v0.2 §5 / §6.2)。
 		// certMgr 未注入时这些路由仍注册并返回 503。
 		registerCertRoutes(v1, db, nodeMgr, certMgr)
+		// 节点页添加节点配网会话（只写内部短时会话，不建 Node）与已存在节点重新配网材料。
+		registerDeviceProvisioningRoutes(v1, db, claimMgr)
+		registerProvisioningRoutes(v1, db, claimMgr)
 		registerEdgeDeviceRoutes(v1, db, nodeMgr, driverRegistry)
 		// 电量预测（还要多久用完 / 还要多久充满）：GET /edge-devices/:id/energy-forecast。
 		// 只读端点，数据取自 telemetry_rollup_1m 的分钟桶（原始帧 24h@1Hz 会超

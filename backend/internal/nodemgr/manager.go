@@ -1,6 +1,7 @@
 package nodemgr
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -110,6 +111,10 @@ type Manager struct {
 	// 为什么注入而不是在 nodemgr 里 new：证书库存/校验/签发属于 certmgr，
 	// nodemgr 只负责「把收到的帧交给它」——与 otaMgr / commandExec 同一范式。
 	certMgr *certmgr.Manager
+	// deviceClaimConsumer 在 Hello 创建/复用节点时消费待配网认领（设计 §2.3.3）。
+	// 由 main.go 经 SetDeviceClaimConsumer 注入；nodemgr 不 import provisioning
+	//（由接口依赖倒置避免包循环）。nil = 未启用待配网功能，Hello 行为不变。
+	deviceClaimConsumer DeviceClaimConsumer
 
 	// parserConsumers 持有所有 sensor_parser 消费者引用, 供 setter
 	// 在 NewManager 之后注入 alert/automation/latest sink (并发安全: setter 与
@@ -435,6 +440,19 @@ func (m *Manager) SetCertManager(mgr *certmgr.Manager) {
 // routes from it; nil means the feature is not configured on this deployment).
 func (m *Manager) CertManager() *certmgr.Manager {
 	return m.certMgr
+}
+
+// DeviceClaimConsumer 是待配网认领的消费方接口（由 provisioning.ClaimManager 实现）。
+// PeekClaim 在 Create/Save 前取名；ConsumeForNode 在节点持久化成功后删除 claim 并审计。
+type DeviceClaimConsumer interface {
+	PeekClaim(ctx context.Context, nodeID string) (name string, found bool, err error)
+	ConsumeForNode(ctx context.Context, nodeID string) (name string, consumed bool, err error)
+}
+
+// SetDeviceClaimConsumer 注入待配网认领消费者。必须在设备监听启动前调用
+// （main.go 在 startDeviceTransport 之前接线）。
+func (m *Manager) SetDeviceClaimConsumer(consumer DeviceClaimConsumer) {
+	m.deviceClaimConsumer = consumer
 }
 
 // HandleMessage processes incoming MQTT messages from devices

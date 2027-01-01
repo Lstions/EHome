@@ -78,6 +78,21 @@ export interface Node {
   config_warnings?: NodeConfigWarning[]
 }
 
+/** 删除节点时的可选参数。factoryReset=true 会在设备在线时同步执行恢复出厂。 */
+export interface NodeDeleteOptions {
+  factoryReset?: boolean
+}
+
+/** DELETE /api/v1/nodes/:id?factory_reset=true 的业务结果（旧后端/普通删除可为空对象）。 */
+export interface NodeDeleteResult {
+  deleted?: boolean
+  /** performed=设备在线并已执行恢复出厂；skipped_offline=设备离线，仅删除节点 */
+  factory_reset?: 'performed' | 'skipped_offline'
+}
+
+/** 带恢复出厂的删除需等待设备 ACK（后端最多等 15s），前端超时需大于该值。 */
+export const NODE_DELETE_FACTORY_RESET_TIMEOUT_MS = 20000
+
 /** 配置告警（后端 buildConfigWarnings 产出）。 */
 export interface NodeConfigWarning {
   /** 目前只有 'dma_degraded'。 */
@@ -331,16 +346,6 @@ export const nodeApi = {
     return { total: 0, page: params?.page ?? 1, page_size: params?.page_size ?? 20, items: [] }
   },
 
-  /**
-   * POST /api/v1/nodes — 手动注册节点 (docs/设计/节点.md: node_id + name + config)。
-   *
-   * `node_id` wins 后端唯一约束: 重复注册返回 409 (`node_id already exists`),
-   * 调用方需把它翻成可读中文 (A1)。
-   */
-  async create(data: { node_id: string; name?: string; config?: string }): Promise<Node> {
-    const response = await client.post<unknown, ApiResponse<Node>>('/api/v1/nodes', data)
-    return response.data
-  },
 
   async getDetail(id: number | string): Promise<Node> {
     // 拦截器返回后端统一 envelope；data 为节点对象。
@@ -352,8 +357,20 @@ export const nodeApi = {
     await client.put(`/api/v1/nodes/${id}`, data)
   },
 
-  async delete(id: number | string): Promise<void> {
+  async delete(id: number | string, options?: NodeDeleteOptions): Promise<NodeDeleteResult> {
+    // 旧调用（无参数）保持原行为：普通删除，不触发设备恢复出厂。
+    if (options?.factoryReset === true) {
+      const response = await client.delete<unknown, ApiResponse<NodeDeleteResult>>(
+        `/api/v1/nodes/${id}`,
+        {
+          params: { factory_reset: true },
+          timeout: NODE_DELETE_FACTORY_RESET_TIMEOUT_MS,
+        },
+      )
+      return response?.data ?? {}
+    }
     await client.delete(`/api/v1/nodes/${id}`)
+    return {}
   },
 
   async getConfig(id: number | string): Promise<Record<string, any>> {

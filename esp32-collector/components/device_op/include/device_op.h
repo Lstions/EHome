@@ -1,30 +1,18 @@
 /**
  * @file device_op.h
- * @brief 设备运维操作：重启 / 恢复出厂（保留连通性）—— 前端可远程触发
+ * @brief 设备运维操作：重启 / 恢复出厂（保留连通性） / 完整恢复出厂 —— 前端可远程触发
  *
  * ## 需求（2026-10-06 用户提出）
  *   "要能前端操作节点设备恢复出厂（不重置 wifi 连接信息）、重启"
  *
- * ## 设计要点
- *
- * ### 1) 两档 NVS 分区，远程只能碰第二档
- *   **A 档 · 连通性与身份（远程操作【绝不】擦）**
- *     - wifi_cfg        SSID/密码（wifi_mgr.c:22）
- *     - 客户端证书/私钥  3.0 mTLS 用（设计 §4.3；目前尚未落地）
- *   为什么：这两个一旦被远程擦掉，设备**再也连不回来** —— 操作员在远端
- *   把设备变成砖，只能到现场重新配网/重签证书。物理按键路径可以擦 A 档
- *   （人就在现场），远程路径不可以。
- *
- *   **B 档 · 运行配置（远程"恢复出厂"擦这一档）**
- *     - config          config_epoch / manifest_id（config_mgr.c:19）
- *   擦掉后设备重启 → Hello 带空 manifest_id → 后端下发完整配置 → 重新配置。
- *   这正是"恢复出厂"期望的效果，且**设备仍能连上**。
- *
- * ### 2) ota 命名空间【不在】远程路径内（有意与按键路径不同）
- *   现有按键路径擦 {wifi_cfg, config, ota}（factory_reset.c:15）。
- *   远程路径只擦 {config}，**不擦 ota**：ota 存的是固件/回滚状态，不是"配置"。
- *   擦它可能触发非预期的回滚，而用户要的"恢复出厂"指的是配置。
- *   ⇒ 若确认要远程清 OTA 状态，请显式加第二个操作码，不要偷偷塞进这一档。
+ * ## 操作码（只增不改）
+ *   - 1 DEVICE_OP_REBOOT：仅重启，不擦除。
+ *   - 2 DEVICE_OP_FACTORY_RESET_KEEP_CONN：仅擦 config（B 档运行配置），保留
+ *     wifi_cfg / ota / link_cfg / link_psk / ble_auth 与连通性/身份；语义不变。
+ *   - 3 DEVICE_OP_FACTORY_RESET_FULL：擦完整出厂白名单（复用
+ *     factory_reset_namespaces.h 的 FACTORY_RESET_NAMESPACES 单一来源：
+ *     wifi_cfg / config / ota / link_cfg / link_psk / ble_auth），回到未配置
+ *     待蓝牙配网状态（GET_INFO caps=3）；用于服务端删除节点时同步恢复出厂。
  *
  * ### 3) ACK 必须在重启【之前】送出
  *   重启会断开连接。若先重启，前端永远不知道结果 —— 只能在重连后靠"设备
@@ -77,7 +65,8 @@ extern "C" {
 /* === 操作码（走线路，必须【只增不改】）=== */
 typedef enum {
     DEVICE_OP_REBOOT = 1,                   /* 仅重启 */
-    DEVICE_OP_FACTORY_RESET_KEEP_CONN = 2,  /* 恢复出厂但保留连通性与身份 */
+    DEVICE_OP_FACTORY_RESET_KEEP_CONN = 2,  /* 恢复出厂但保留连通性与身份（仅擦 config） */
+    DEVICE_OP_FACTORY_RESET_FULL = 3,       /* 完整恢复出厂（擦出厂白名单全部 6 项） */
 } device_op_t;
 
 /** 执行结果（进 ACK，前端据此显示成败）。 */
@@ -145,12 +134,16 @@ device_op_result_t device_op_execute(const device_op_io_t *io, void *io_ctx,
                                      bool *restarted_out);
 
 /**
- * 远程"恢复出厂"要擦的命名空间清单（**单一事实来源**，P4）。
- * 测试与文档都读这里，不各自维护一份副本。
- *
- * 明确【不包含】wifi_cfg（连通性）与 ota（固件状态）。
+ * op2（保留连通性恢复出厂）要擦的命名空间清单：仅 config。
+ * 测试与文档都读这里，不各自维护一份副本；明确【不包含】wifi_cfg 与 ota。
  */
 const char *const *device_op_factory_namespaces(size_t *count_out);
+
+/**
+ * op3（完整恢复出厂）要擦的命名空间清单：直接复用
+ * factory_reset_namespaces.h 的 FACTORY_RESET_NAMESPACES（6 项），不复制名单。
+ */
+const char *const *device_op_full_factory_namespaces(size_t *count_out);
 
 /** 是否处于"操作已发起"状态（用于拒绝重复触发）。 */
 bool device_op_in_progress(void);

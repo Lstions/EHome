@@ -1,4 +1,4 @@
-/* handler_device_op_tests.c —— 远程重启/恢复出厂的下行解析与上行 ACK
+/* handler_device_op_tests.c —— 远程重启/恢复出厂(op2/op3) 的下行解析与上行 ACK
  *
  * 为什么单独一个宿主测试：这层做的是"设备侧会不会把结果如实、可关联地报回去"。
  * 错法的后果不是崩溃，而是**服务端被喂了错的信息**：
@@ -152,10 +152,60 @@ static void test_factory_reset_keeps_wifi_and_acks_ok(void)
     for (int i = 0; i < s_erased_n; i++) {
         if (strcmp(s_erased[i], "wifi_cfg") == 0) has_wifi = true;
     }
-    CHECK(!has_wifi, "**wifi_cfg 被远程擦除了** —— 需求明确禁止（擦了设备永久失联）");
+    CHECK(!has_wifi, "**wifi_cfg 被 op2 擦除了** —— op2 语义要求保留连通性");
+    CHECK(s_erased_n == 1 && strcmp(s_erased[0], "config") == 0,
+          "op2 应只擦 config，实际擦了 %d 个", s_erased_n);
     CHECK(s_restart_calls == 1, "恢复出厂成功后应重启，实际 %d", s_restart_calls);
     sent_ack_t ack;
     CHECK(parse_sent_ack(&ack) && ack.result == DEVOP_OK, "恢复出厂应回 OK");
+}
+
+/* ============ 2b. op3 完整恢复出厂：0x22 op=3 可达 device_op_execute，
+ * 擦 6 项完整白名单 → ACK OK → 重启 ============ */
+static void test_full_factory_reset_erases_all_and_acks_ok(void)
+{
+    reset_all();
+    msg_handler_set_device_op_hooks(&HOOKS);
+    uint8_t buf[128];
+    size_t n = build_op(buf, sizeof(buf), DEVICE_OP_FACTORY_RESET_FULL, "rid-full-1");
+
+    feed_downlink(buf, n);
+
+    size_t cnt = 0;
+    const char *const *expected = device_op_full_factory_namespaces(&cnt);
+    CHECK(cnt == 6, "op3 完整出厂白名单应为 6 项，实际 %zu", cnt);
+    CHECK(s_erased_n == (int)cnt && cnt == 6,
+          "op3 应擦除全部 6 个命名空间，实际 %d", s_erased_n);
+    for (size_t i = 0; i < cnt && i < (size_t)s_erased_n; i++) {
+        CHECK(expected != NULL && strcmp(s_erased[i], expected[i]) == 0,
+              "op3 第 %zu 项应擦 %s，实际 %s", i,
+              expected ? expected[i] : "(null)", s_erased[i]);
+    }
+    CHECK(s_restart_calls == 1, "op3 成功后应重启，实际 %d", s_restart_calls);
+    sent_ack_t ack;
+    CHECK(parse_sent_ack(&ack), "op3 应回 ACK");
+    CHECK(ack.have_result && ack.result == DEVOP_OK, "op3 应回 OK，实际 %d", (int)ack.result);
+    CHECK(strcmp(ack.req_id, "rid-full-1") == 0, "op3 ACK 应回显 request_id");
+}
+
+/* ============ 2c. op3 擦除失败：ACK ERASE_FAILED 且不重启 ============ */
+static void test_full_factory_reset_erase_failure(void)
+{
+    reset_all();
+    msg_handler_set_device_op_hooks(&HOOKS);
+    s_erase_fail = 1;
+    uint8_t buf[128];
+    size_t n = build_op(buf, sizeof(buf), DEVICE_OP_FACTORY_RESET_FULL, "rid-full-2");
+
+    feed_downlink(buf, n);
+
+    sent_ack_t ack;
+    CHECK(parse_sent_ack(&ack), "op3 擦除失败也必须回 ACK");
+    CHECK(ack.have_result && ack.result == DEVOP_ERR_ERASE_FAILED,
+          "op3 擦除失败 ACK 应报 ERASE_FAILED，实际 %d", (int)ack.result);
+    CHECK(s_restart_calls == 0, "op3 擦除失败不应重启");
+    CHECK(s_erased_n == 1, "首项失败后不应继续擦除");
+    CHECK(!device_op_in_progress(), "op3 失败后应解除单飞，允许重试");
 }
 
 /* ============ 3. 擦除失败：ACK 报 ERASE_FAILED，且**不重启** ============ */
@@ -260,6 +310,8 @@ int main(void)
 {
     test_reboot_acks_ok_with_same_request_id();
     test_factory_reset_keeps_wifi_and_acks_ok();
+    test_full_factory_reset_erases_all_and_acks_ok();
+    test_full_factory_reset_erase_failure();
     test_erase_failure_is_reported_not_hidden();
     test_missing_op_reports_unknown();
     test_missing_request_id_is_dropped();

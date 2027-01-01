@@ -178,6 +178,9 @@ func AutoMigrate() error {
 		&certmgr.DeviceCertificate{},
 		&certmgr.DeviceBLEAuthKey{},
 		&certmgr.DeviceCertPush{},
+		// 待配网认领（设计《设备凭据加密存储与蓝牙配网方案》§2.3.1）。
+		// ⚠ 与 testutil/db.go 的 allModels 同步。
+		&models.DeviceClaim{},
 
 		// v2.2 新表 (Phase 2A-2: DB 迁移)
 		// 注意: Node 和 EdgeDevice struct 由 T-BE-RENAME-01 并行添加

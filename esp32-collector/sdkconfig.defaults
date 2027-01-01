@@ -97,13 +97,10 @@ CONFIG_LWIP_UDP_RECVMBOX_SIZE=6
 #   - STA only; no SoftAP, no DHCP server, no mDNS.
 #   - Never cut TLS/mbedTLS memory: TLS is a hard future requirement.
 #   - WPA3 Personal stays enabled; Enterprise/OWE/SAE-PK/SoftAP-SAE off.
-#   NOTE: wifi_mgr.c's no-credentials fallback still calls the SoftAP
-#   provisioning path (wifi_mgr.c:110).  It links today only because the
-#   default SSID is non-empty, which lets the compiler dead-strip the AP
-#   branch.  With CONFIG_COLLECTOR_WIFI_SSID="" + SOFTAP_SUPPORT=n the link
-#   fails on esp_netif_create_default_wifi_ap (measured, link error).
-#   WS-H/task-8 must put that path behind #if CONFIG_ESP_WIFI_SOFTAP_SUPPORT
-#   before first-boot provisioning is exercised with an empty SSID.
+#   NOTE (2026-12-31): wifi_mgr 已彻底移除编译期 WiFi 凭据回退与 SoftAP 配网页
+#   （wifi_provisioning.c/.h 已删除）。WiFi STA 凭据只来自加密 NVS wifi_cfg，
+#   由蓝牙配网 PROVISION 写入；无凭据时 wifi_mgr_start() 只启动 STA 射频不连接
+#   （BLE WIFI_SCAN 需要射频已启动），不链接任何 AP 路径。
 CONFIG_LWIP_DHCPS=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES=n
@@ -249,6 +246,14 @@ CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK=n
 # NVS is compiled in unconditionally via the nvs_flash component).  Listed here
 # it only produced an "unknown kconfig symbol" notice on every build, so it is
 # removed rather than left as documentation that lies.
+#
+# NVS 首启加密（HMAC 方案）：凭据（WiFi/PSK/ble_auth）必须落加密 NVS。
+# 三项配置必须写在本文件（所有构建入口，包括裸 `idf.py build`，都会读
+# sdkconfig.defaults）；build_firmware.sh 另有陈旧 sdkconfig 漂移守卫，
+# CMakeLists 有配置期硬断言：任何入口缺一项都会构建失败而不是静默明文落盘。
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y
+CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=0
 
 # FreeRTOS
 CONFIG_FREERTOS_HZ=1000

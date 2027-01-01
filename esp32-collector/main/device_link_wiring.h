@@ -15,7 +15,7 @@
  * 真正**有判断**的三件事被抽成纯函数，可在宿主上测（`host_tests/device_link_wiring_tests.c`）：
  *   1. `device_link_delim_bytes` —— 定界器要一次性分配多少**连续**字节；
  *   2. `device_link_check_placement` —— 这个连续块在本型号上放得下吗（P8：差异只影响放置）；
- *   3. `devlink_psk_hex_decode` / `devlink_psk_identity_valid` —— 构建期 PSK hex 与 identity 的判定。
+ *   3. `devlink_psk_hex_decode` / `devlink_psk_identity_valid` —— PSK hex（兼容/测试）与 identity 的判定。
  * 剩下的只是**胶水**（读 NVS、建任务、装配置），不产生判断。
  *
  * ## 为什么不是 `#ifdef` 掉整段实现
@@ -107,9 +107,9 @@ typedef enum {
 const char *devlink_place_name(devlink_place_t v);
 
 /**
- * 解析构建期 PSK hex（32 字节 = 64 个 hex 字符；大小写均可，不接受空白/前缀）。
- * 空串、长度不符或非 hex 字符返回 false（fail-closed：不发起 TLS 连接）。
- * 失败时不改写 out（不产生半个密钥）。
+ * 解析 PSK hex（32 字节 = 64 个 hex 字符；大小写均可，不接受空白/前缀）。
+ * 兼容/测试用纯函数：生产 PSK 来自加密 NVS（link_psk_load），不再构建期注入。
+ * 空串、长度不符或非 hex 字符返回 false（fail-closed）；失败时不改写 out。
  */
 bool devlink_psk_hex_decode(const char *hex, uint8_t out[32]);
 
@@ -280,6 +280,45 @@ struct link_cfg;      /* = link_cfg.h 的 link_cfg_t */
  *         ESP_ERR_INVALID_STATE 链路未启用
  */
 int device_link_apply_cfg(const struct link_cfg *cfg);
+
+/**
+ * §13 热生效：重新加载加密 NVS 中的 link_psk 与 link_cfg，并在链路任务安全点
+ * 重建 3.0 会话（不在 BLE worker 里直接销毁正在使用的会话）。阻塞等待链路任务
+ * 完成重载（超时返回错误），成功返回 0（ESP_OK）；未启用链路时返回 0（无需链路）；
+ * 启动窗口（init 尚未运行）也返回 0：NVS 已写入，init 启动时会读取新配置。
+ * 失败时保留/恢复旧会话（尽量），由调用方决定 apply_failed。
+ */
+int device_link_wiring_reload_psk_cfg(void);
+
+/* ── 纯判定：安全点重载动作（宿主可测，无 IDF 依赖）── */
+
+typedef enum {
+    DEVLINK_RELOAD_ACTION_NONE = 0,     /* 无挂起动作 */
+    DEVLINK_RELOAD_ACTION_RELOAD_NVS,   /* 重新加载 link_psk/link_cfg 并重建会话 */
+    DEVLINK_RELOAD_ACTION_REBUILD_CFG,  /* 按当前 PSK + 新/旧 cfg 重建会话 */
+    DEVLINK_RELOAD_ACTION_CLEAR_SESSION,/* 无有效 PSK/identity：销毁会话并等待 */
+} devlink_reload_action_t;
+
+/**
+ * 链路任务安全点的重载动作判定：
+ *   reload_nvs_pending 优先（§13 热生效）；其次 pending_cfg_valid / rebuild_pending；
+ *   psk 无效时只能清会话（等下一次热生效重载）。
+ */
+devlink_reload_action_t devlink_reload_action_decide(bool reload_nvs_pending,
+                                                     bool pending_cfg_valid,
+                                                     bool rebuild_pending,
+                                                     bool psk_valid);
+
+/* 热生效 reload 的前置判定（宿主可测）：启动窗口返回 no-op OK，init 后但任务/信号量
+ * 尚未就绪才返回 INVALID_STATE。 */
+typedef enum {
+    DEVLINK_RELOAD_GATE_OK_NOOP = 0,    /* 未启用或 init 之前：no-op 成功 */
+    DEVLINK_RELOAD_GATE_RUN,            /* 可以登记并等待安全点重载 */
+    DEVLINK_RELOAD_GATE_INVALID_STATE,  /* init 之后任务未启动/信号量缺失 */
+} devlink_reload_gate_t;
+
+devlink_reload_gate_t devlink_reload_gate(bool wanted, bool link_inited,
+                                          bool task_started, bool sem_ready);
 
 /* ── 胶水 ── */
 

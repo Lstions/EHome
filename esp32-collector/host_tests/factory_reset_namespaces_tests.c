@@ -25,12 +25,14 @@ static int s_failures = 0;
     else         { printf("  ok   %s\n", msg); } \
 } while (0)
 
-/* ① 白名单必须**恰好**是生产期望的那三个，且顺序不参与语义（用集合比较）。
+/* ① 白名单必须**恰好**是生产期望的那几项，且顺序不参与语义（用集合比较）。
  * 它凭什么会失败：把任何一项改名/增删，本用例立刻红。
  * 为什么断言具体名字：这三个名字各自对应一类设备配置，改错了会**丢用户数据**。 */
 static void test_whitelist_is_exactly_expected(void)
 {
-    static const char *const want[] = { "wifi_cfg", "config", "ota", "link_cfg" };
+    static const char *const want[] = {
+        "wifi_cfg", "config", "ota", "link_cfg", "link_psk", "ble_auth"
+    };
     const size_t want_n = sizeof(want) / sizeof(want[0]);
 
     CHECK(FACTORY_RESET_NAMESPACE_COUNT == want_n,
@@ -69,6 +71,8 @@ static void test_should_erase_rejects_others(void)
           "wifi_mgr 是**旧测试副本里的错名**（生产是 wifi_cfg）⇒ 不得擦");
     CHECK(!factory_reset_namespace_should_erase("config_mgr"),
           "config_mgr 同上，是副本里的错名 ⇒ 不得擦");
+    CHECK(!factory_reset_namespace_should_erase("link_psk2"),
+          "link_psk2 不得匹配 link_psk（必须整串相等）");
 }
 
 /* ④ 失败安全：NULL / 空串一律**不擦**。

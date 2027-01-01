@@ -1,7 +1,9 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { ElMessage } from 'element-plus'
 import NodeList from '@/views/node/NodeList.vue'
+import { describeNodeDeleteError } from '@/views/node/composables/useNodeList'
 import pageSource from '@/views/node/NodeList.vue?raw'
 import useNodeListSource from '@/views/node/composables/useNodeList.ts?raw'
 import nodeGridCardSource from '@/views/node/components/NodeGridCard.vue?raw'
@@ -28,8 +30,25 @@ const BASE_PROFILES = [
   { id: 's3p-n16', chip: 'esp32s3', chip_id: 9, flash_mb: 16, psram: true, ota_slot_bytes: 6815744, partition_table: 'partitions/ota_16m.csv', ble_default: true, display_name: 'ESP32-S3 16MB + PSRAM' },
 ]
 
-const { mockFetchNodes, mockGetCachedList, mockPush, mockRouteQuery, mockCreate, mockInfo, mockWarning, mockSuccess, mockProfileState } = vi.hoisted(() => ({
+const {
+  mockFetchNodes,
+  mockGetCachedList,
+  mockPush,
+  mockRouteQuery,
+  mockProfileState,
+  mockDeleteNode,
+  mockConfirmDanger,
+  mockFeedbackError,
+} = vi.hoisted(() => ({
   mockFetchNodes: vi.fn<(params?: NodeListParams, force?: boolean) => Promise<void>>(() => Promise.resolve()),
+  mockDeleteNode: vi.fn<
+    (id: number | string, options?: { factoryReset?: boolean }) => Promise<{
+      deleted?: boolean
+      factory_reset?: 'performed' | 'skipped_offline'
+    }>
+  >(),
+  mockConfirmDanger: vi.fn<(message: string, options?: unknown) => Promise<boolean>>(),
+  mockFeedbackError: vi.fn<(message: string) => void>(),
   mockGetCachedList: vi.fn(() => ({
     items: [
       { id: 1, node_id: 'node-1', name: 'Collector-A', model: 'ESP32', platform: 'esp32c6', hw_profile: 'c6-n8', hw_source: 'reported', status: 'online' },
@@ -59,22 +78,11 @@ const { mockFetchNodes, mockGetCachedList, mockPush, mockRouteQuery, mockCreate,
   mockPush: vi.fn(),
   // `?action=add` 深链用例要在 mount 前改这个对象, 因此必须是可变的共享引用。
   mockRouteQuery: {} as Record<string, string>,
-  mockCreate: vi.fn<(data: { node_id: string; name?: string; config?: string }) => Promise<unknown>>(),
-  mockInfo: vi.fn(),
-  mockWarning: vi.fn(),
-  mockSuccess: vi.fn(),
 }))
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mockPush }),
   useRoute: () => ({ query: mockRouteQuery }),
 }))
-// 本用例组只关心"有没有点着入口": 创建走 mock。OTAForm(被测生产组件) 内部
-// import { nodeApi } 并调用 startOTA —— 真实 nodeApi 会发 HTTP, 必须一并 mock。
-// importOriginal 保留其余 api/* 导出 (client / 类型), 不能整模块替换。
-vi.mock('@/api/node', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/node')>()
-  return { ...actual, nodeApi: { ...actual.nodeApi, create: mockCreate } }
-})
 // 成功/失败文案要能被断言, 但不要把整个 element-plus 换掉 (ElDialog 等 stub 依赖它)。
 // ElMessage 本体仍是**可调用函数**(feedback.error → ElMessage({...})), 只能挂钩子、
 // 不能整体替换成对象 —— 否则 feedback 会抛 "ElMessage is not a function"。
@@ -83,11 +91,30 @@ vi.mock('element-plus', async (importOriginal) => {
   return {
     ...actual,
     ElMessage: Object.assign((opts: unknown) => (actual.ElMessage as any)(opts), {
-      success: mockSuccess,
-      warning: mockWarning,
-      info: mockInfo,
+      success: vi.fn(),
+      warning: vi.fn(),
+      info: vi.fn(),
       error: vi.fn(),
     }),
+  }
+})
+vi.mock('@/utils/feedback', () => {
+  const feedbackMock = {
+    confirmDanger: mockConfirmDanger,
+    error: mockFeedbackError,
+    handleError: vi.fn(),
+    handleErrorWithContext: vi.fn(),
+    success: vi.fn(),
+    warning: vi.fn(),
+    info: vi.fn(),
+  }
+  return {
+    default: feedbackMock,
+    feedback: feedbackMock,
+    extractErrorMessage: vi.fn((_error: unknown, fallback = '操作失败') => fallback),
+    RESPONSE_TIMEOUT_MESSAGE: '请求超时，请检查网络后重试',
+    NETWORK_ERROR_MESSAGE: '网络连接失败，请检查网络后重试',
+    focusDangerConfirmSafeSide: vi.fn(() => true),
   }
 })
 vi.mock('@/stores/node', () => ({
@@ -96,6 +123,7 @@ vi.mock('@/stores/node', () => ({
     hasCachedList: vi.fn(() => true),
     hasFreshList: vi.fn(() => true),
     getCachedList: mockGetCachedList,
+    deleteNode: mockDeleteNode,
   }),
 }))
 vi.mock('@/stores/websocket', () => ({ useWebSocketStore: () => ({ connected: false, subscribe: vi.fn(() => vi.fn()) }) }))
@@ -104,10 +132,18 @@ vi.mock('@/events/events', () => ({ WS_EVENT: { NODE_STATUS: 'node_status' } }))
 // OTAForm(生产组件) 挂载即拉固件列表: 不 mock 会真的发 HTTP, 用例不再自洽。
 vi.mock('@/stores/firmware', () => ({ useFirmwareStore: () => ({ list: [], fetchList: vi.fn(() => Promise.resolve()) }) }))
 
+const NodeProvisioningDialogStub = {
+  name: 'NodeProvisioningDialog',
+  props: ['modelValue', 'mode', 'nodeId'],
+  emits: ['update:modelValue', 'added', 'reprovisioned'],
+  template: '<div data-test="node-provisioning-dialog-stub" :data-open="String(modelValue)" :data-mode="mode" />',
+}
+
 const stubs = {
   SkeletonCard: { template: '<div data-testid="skeleton-card" />' },
   EmptyState: { template: '<div data-testid="empty-state" />' },
   CountUp: { template: '<span data-testid="count-up">{{ $attrs.value }}</span>' },
+  NodeProvisioningDialog: NodeProvisioningDialogStub,
 }
 
 function mountList() {
@@ -123,6 +159,10 @@ describe('NodeList.vue', () => {
     mockProfileState.loading = false
     mockProfileState.error = ''
     for (const key of Object.keys(mockRouteQuery)) delete mockRouteQuery[key]
+    mockDeleteNode.mockReset()
+    mockDeleteNode.mockResolvedValue({ deleted: true, factory_reset: 'performed' })
+    mockConfirmDanger.mockReset()
+    mockConfirmDanger.mockResolvedValue(true)
   })
 
   it('renders the collector page, reads cache, and validates the list on mount', async () => {
@@ -185,6 +225,83 @@ describe('NodeList.vue', () => {
     expect(source).not.toContain('ElMessageBox')
     // 取消必须直接 return，不能继续执行删除
     expect(source).toContain('if (!confirmed) return')
+  })
+
+  it('删除节点：确认文案说明同步恢复出厂，在线成功提示设备已恢复出厂', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    mockDeleteNode.mockResolvedValueOnce({ deleted: true, factory_reset: 'performed' })
+    await vm.handleDelete({ id: 1, node_id: 'node-1', name: 'Collector-A' })
+    await flushPromises()
+
+    expect(mockConfirmDanger).toHaveBeenCalledTimes(1)
+    const confirmMessage = mockConfirmDanger.mock.calls[0][0]
+    expect(confirmMessage).toContain('同步让设备恢复出厂')
+    expect(confirmMessage).toContain('清除设备 WiFi、服务器与密钥配置并重启')
+    expect(confirmMessage).toContain('设备在线时自动执行')
+    expect(confirmMessage).toContain('离线时删除后需手动重置设备')
+    expect(mockDeleteNode).toHaveBeenCalledWith(1, { factoryReset: true })
+    expect(vi.mocked(ElMessage.success)).toHaveBeenCalledWith('节点已删除，设备已恢复出厂')
+  })
+
+  it('删除节点：设备离线时警告已删除但未执行恢复出厂，需手动重置', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    mockDeleteNode.mockResolvedValueOnce({ deleted: true, factory_reset: 'skipped_offline' })
+    await vm.handleDelete({ id: 2, node_id: 'node-2', name: 'Collector-B' })
+    await flushPromises()
+
+    expect(mockDeleteNode).toHaveBeenCalledWith(2, { factoryReset: true })
+    expect(vi.mocked(ElMessage.warning)).toHaveBeenCalledWith(
+      '节点已删除；设备当前离线，未执行恢复出厂，请手动重置设备',
+    )
+    expect(vi.mocked(ElMessage.success)).not.toHaveBeenCalledWith('节点已删除，设备已恢复出厂')
+  })
+
+  it('删除节点：取消确认不调用删除接口', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    mockConfirmDanger.mockResolvedValueOnce(false)
+    await vm.handleDelete({ id: 1, node_id: 'node-1', name: 'Collector-A' })
+    expect(mockDeleteNode).not.toHaveBeenCalled()
+    expect(mockFeedbackError).not.toHaveBeenCalled()
+  })
+
+  it('删除节点失败（设备拒绝/未确认）不删节点并显示明确中文提示', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    mockFetchNodes.mockClear()
+    mockDeleteNode.mockRejectedValueOnce(
+      Object.assign(new Error('device rejected'), {
+        status: 409,
+        errorCode: 'FACTORY_RESET_REJECTED',
+      }),
+    )
+    await vm.handleDelete({ id: 1, node_id: 'node-1', name: 'Collector-A' })
+    await flushPromises()
+
+    expect(mockFeedbackError).toHaveBeenCalledTimes(1)
+    expect(mockFeedbackError.mock.calls[0][0]).toContain('设备拒绝恢复出厂')
+    expect(mockFeedbackError.mock.calls[0][0]).toContain('节点未删除')
+    expect(mockFetchNodes).not.toHaveBeenCalled()
+    expect(vm.filteredNodes).toHaveLength(3)
+    expect(vi.mocked(ElMessage.success)).not.toHaveBeenCalledWith('节点已删除，设备已恢复出厂')
+  })
+
+  it('删除失败错误映射：设备拒绝/操作在途/未确认超时/服务端原因', () => {
+    expect(describeNodeDeleteError({ status: 409 })).toContain('设备拒绝恢复出厂')
+    expect(describeNodeDeleteError({ errorCode: 'FACTORY_RESET_IN_PROGRESS' })).toContain(
+      '正在执行其他操作',
+    )
+    expect(describeNodeDeleteError({ status: 504 })).toContain('未在限定时间内确认恢复出厂')
+    expect(
+      describeNodeDeleteError({ status: 500, response: { data: { message: '内部错误' } } }),
+    ).toContain('内部错误')
+    expect(describeNodeDeleteError(new Error('boom'))).toContain('节点未删除')
   })
 
   it('derives summary stats and profile options from the device profile catalog', () => {
@@ -366,89 +483,49 @@ describe('NodeList.vue', () => {
     expect(mockFetchNodes.mock.calls.at(-1)![0]).toMatchObject({ page: 1, page_size: 50 })
   })
 
-  // ── A1: 「添加节点」死入口 (改前 push('/node?action=add'), 全仓无消费者) ──
+  // ── A1: 节点页只有「添加节点」主入口（蓝牙配网弹窗），无手动注册入口 ──
 
-  it('A1: 「添加节点」按钮打开本页对话框, 且不再 push ?action=add', async () => {
+  it('A1: 主按钮「添加节点」打开蓝牙配网弹窗，无手动注册入口', async () => {
     const wrapper = mountList()
     await flushPromises()
     expect(wrapper.find('.el-dialog').exists()).toBe(false)
 
-    const addButton = wrapper.findAll('button').find(b => b.text().includes('添加节点'))!
-    expect(addButton, '工具栏必须有「添加节点」按钮').toBeTruthy()
-    await addButton.trigger('click')
+    const primary = wrapper.find('[data-test="node-add-node"]')
+    expect(primary, '工具栏必须有「添加节点」主按钮').toBeTruthy()
+    expect(primary.text()).toContain('添加节点')
+    await primary.trigger('click')
+    await flushPromises()
+    const provisioning = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(provisioning.exists()).toBe(true)
+    expect(provisioning.props('modelValue')).toBe(true)
+    expect(provisioning.props('mode')).toBe('add')
+    expect(mockPush).not.toHaveBeenCalledWith('/device-provisioning')
 
-    const dialog = wrapper.find('.el-dialog')
-    expect(dialog.exists()).toBe(true)
-    expect(dialog.text()).toContain('添加节点')
-    // 死入口的判据是"按钮点了什么都不发生": 既不能 push 无消费者的 query,
-    // 也不能只弹一句 ElMessage.info 假跳转。
-    expect(mockPush).not.toHaveBeenCalled()
-    expect(mockInfo).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="node-manual-add"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
+    expect(source).not.toContain('手动注册')
   })
 
-  it('A1: 带 ?action=add 挂载即打开对话框 (深链 query 现在真被消费)', async () => {
+  it('NodeProvisioningDialog 发出 added 后刷新节点列表', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    const provisioning = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    mockFetchNodes.mockClear()
+    provisioning.vm.$emit('added', 'F0F5BD02F35C')
+    await flushPromises()
+    expect(mockFetchNodes).toHaveBeenCalled()
+    expect(mockFetchNodes.mock.calls.at(-1)?.[1]).toBe(true)
+  })
+
+  it('A1: 带 ?action=add 挂载即打开添加节点弹窗 (深链 query 现在真被消费)', async () => {
     mockRouteQuery.action = 'add'
     const wrapper = mountList()
     await flushPromises()
-    expect(wrapper.find('.el-dialog').exists()).toBe(true)
-    expect(wrapper.find('.el-dialog').text()).toContain('添加节点')
+    const provisioning = wrapper.findComponent({ name: 'NodeProvisioningDialog' })
+    expect(provisioning.exists()).toBe(true)
+    expect(provisioning.props('modelValue')).toBe(true)
+    expect(provisioning.props('mode')).toBe('add')
     expect(source).toContain("route.query.action === 'add'")
-  })
-
-  it('A1: node_id 非法格式时报错且 nodeApi.create 未被调用', async () => {
-    const wrapper = mountList()
-    await flushPromises()
-    const vm = wrapper.vm as any
-
-    vm.openAddDialog()
-    await flushPromises()
-    vm.addForm.node_id = 'zzz'
-    await vm.submitAddNode()
-    await flushPromises()
-
-    expect(mockCreate).not.toHaveBeenCalled()
-    const warned = mockWarning.mock.calls.map(c => String(c[0])).join('|')
-    expect(warned).toContain('12 位十六进制')
-    // 失败必须留在对话框里让用户改, 而不是像成功那样静默关闭。
-    expect(wrapper.find('.el-dialog').exists()).toBe(true)
-  })
-
-  it('A1: 合法 node_id (去空格转大写) 才发请求, 成功后提示并关窗刷新', async () => {
-    mockCreate.mockResolvedValueOnce({ id: 9, node_id: 'F0F5BD02F35C' })
-    const wrapper = mountList()
-    await flushPromises()
-    const vm = wrapper.vm as any
-    mockFetchNodes.mockClear()
-
-    vm.openAddDialog()
-    await flushPromises()
-    vm.addForm.node_id = ' f0f5bd02f35c '
-    vm.addForm.name = '新节点'
-    await vm.submitAddNode()
-    await flushPromises()
-
-    expect(mockCreate).toHaveBeenCalledTimes(1)
-    expect(mockCreate.mock.calls[0][0]).toEqual({ node_id: 'F0F5BD02F35C', name: '新节点' })
-    expect(mockSuccess.mock.calls.map(c => String(c[0])).join('|')).toContain('节点已添加')
-    expect(wrapper.find('.el-dialog').exists()).toBe(false)
-    expect(mockFetchNodes).toHaveBeenCalled()
-  })
-
-  it('A1: 409 冲突翻成可读中文 (后端 message 是英文 node_id already exists)', async () => {
-    mockCreate.mockRejectedValueOnce(Object.assign(new Error('node_id already exists'), { status: 409 }))
-    const wrapper = mountList()
-    await flushPromises()
-    const vm = wrapper.vm as any
-
-    vm.openAddDialog()
-    await flushPromises()
-    vm.addForm.node_id = 'F0F5BD02F35C'
-    await vm.submitAddNode()
-    await flushPromises()
-
-    const shown = document.body.textContent || ''
-    expect(shown).toContain('该 node_id 已存在')
-    expect(shown).not.toContain('node_id already exists')
   })
 
   // ── A4: 「升级」死入口 (改前 push('/firmware?node=X'), FirmwareManage 不消费) ──

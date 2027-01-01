@@ -121,12 +121,37 @@ typedef struct {
     uint8_t  ota_end_sha[32];
     char     ota_end_version[32];
     uint32_t ota_status_last_error;
+
+    /* —— 蓝牙配网 0x16/0x17 —— */
+    int      prov_key_exchange_calls, provision_calls, prov_reset_calls;
+    esp_err_t prov_key_exchange_err, provision_err;
+    uint8_t  server_pub[BLE_AUTH_PUBKEY_LEN];
+    uint8_t  last_client_pub[BLE_AUTH_PUBKEY_LEN];
+    size_t   last_client_pub_len;
+    bool     provision_applied, provision_reboot;
+    uint32_t prov_request_id;
+    uint8_t  prov_iv[BLE_AUTH_GCM_IV_LEN];
+    uint8_t  prov_ct[1024];
+    size_t   prov_ct_len;
+    bool     prov_authenticated;
+    bool     prov_hmac_key_present;
+    uint8_t  prov_hmac_key[BLE_AUTH_SESSION_KEY_LEN];
+    const char *provision_error_code;
+    uint32_t info_caps;
 } mock_ops_t;
 
 static mock_ops_t g_mock;
 
 /* 前向声明：emit 回调在下方定义，mock 需要读取其计数。 */
 static int s_emit_count;
+
+/* 未配置态判定开关（回调始终非 NULL，默认 false 等价于旧 fail-closed）。 */
+static bool g_unprovisioned;
+static bool mock_device_unprovisioned(void *ctx)
+{
+    (void)ctx;
+    return g_unprovisioned;
+}
 
 static void mock_reset(void)
 {
@@ -135,6 +160,12 @@ static void mock_reset(void)
     g_mock.status_link = 1;
     g_mock.status_rssi = -55;
     g_mock.ota_status_last_error = 4;
+    g_mock.info_caps = 3;
+    g_mock.provision_applied = true;
+    g_mock.provision_reboot = true;
+    for (size_t i = 0; i < BLE_AUTH_PUBKEY_LEN; i++) {
+        g_mock.server_pub[i] = (uint8_t)(i == 0 ? 0x04 : i);
+    }
 }
 
 static esp_err_t mock_info(void *ctx, ble_info_t *out)
@@ -156,6 +187,7 @@ static esp_err_t mock_info(void *ctx, ble_info_t *out)
     out->wifi_state = 2;
     out->link_state = 1;
     out->nvs_free_entries = 42;
+    out->caps = m->info_caps;
     return ESP_OK;
 }
 
@@ -341,6 +373,67 @@ static bool mock_ota_active(void *ctx)
     return m->ota_active;
 }
 
+static esp_err_t mock_prov_key_exchange(void *ctx, const uint8_t *client_pub,
+                                        size_t client_pub_len,
+                                        uint8_t *server_pub, size_t *server_pub_len)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->prov_key_exchange_calls++;
+    m->last_client_pub_len = client_pub_len;
+    if (client_pub != NULL && client_pub_len <= sizeof m->last_client_pub) {
+        memcpy(m->last_client_pub, client_pub, client_pub_len);
+    }
+    if (m->prov_key_exchange_err != ESP_OK) {
+        return m->prov_key_exchange_err;
+    }
+    if (server_pub == NULL || server_pub_len == NULL || *server_pub_len < BLE_AUTH_PUBKEY_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(server_pub, m->server_pub, BLE_AUTH_PUBKEY_LEN);
+    *server_pub_len = BLE_AUTH_PUBKEY_LEN;
+    return ESP_OK;
+}
+
+static esp_err_t mock_provision(void *ctx, uint32_t request_id,
+                                const uint8_t iv[12],
+                                const uint8_t *ciphertext, size_t ciphertext_len,
+                                const uint8_t *hmac_session_key, bool authenticated,
+                                bool *applied, bool *reboot_required,
+                                const char **error_code)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->provision_calls++;
+    m->prov_request_id = request_id;
+    memcpy(m->prov_iv, iv, BLE_AUTH_GCM_IV_LEN);
+    m->prov_ct_len = ciphertext_len;
+    if (ciphertext_len <= sizeof m->prov_ct) {
+        memcpy(m->prov_ct, ciphertext, ciphertext_len);
+    }
+    m->prov_authenticated = authenticated;
+    m->prov_hmac_key_present = (hmac_session_key != NULL);
+    if (hmac_session_key != NULL) {
+        memcpy(m->prov_hmac_key, hmac_session_key, BLE_AUTH_SESSION_KEY_LEN);
+    }
+    if (error_code != NULL) {
+        *error_code = m->provision_error_code;
+    }
+    if (m->provision_err != ESP_OK) {
+        return m->provision_err;
+    }
+    if (applied != NULL) *applied = m->provision_applied;
+    if (reboot_required != NULL) *reboot_required = m->provision_reboot;
+    return ESP_OK;
+}
+
+static void mock_prov_session_reset(void *ctx)
+{
+    mock_ops_t *m = (mock_ops_t *)ctx;
+    m->total_calls++;
+    m->prov_reset_calls++;
+}
+
 static ble_proto_ops_t make_ops(void)
 {
     ble_proto_ops_t ops;
@@ -359,6 +452,9 @@ static ble_proto_ops_t make_ops(void)
     ops.ota_end = mock_ota_end;
     ops.ota_abort = mock_ota_abort;
     ops.ota_active = mock_ota_active;
+    ops.prov_key_exchange = mock_prov_key_exchange;
+    ops.provision = mock_provision;
+    ops.prov_session_reset = mock_prov_session_reset;
     return ops;
 }
 
@@ -401,6 +497,8 @@ static ble_proto_t *make_proto(ble_auth_t *auth, const ble_proto_ops_t *ops,
     cfg.emit_ctx = NULL;
     cfg.auth_timeout_ms = auth_timeout_ms;
     cfg.reassembly_timeout_ms = reassembly_timeout_ms;
+    cfg.device_unprovisioned = mock_device_unprovisioned;
+    cfg.device_unprovisioned_ctx = NULL;
     return ble_proto_create(&cfg);
 }
 
@@ -422,6 +520,7 @@ static void setup_default(void)
     memcpy(g_random, kDeviceNonce, sizeof g_random);
     g_key_calls = 0;
     g_now = 1000;
+    g_unprovisioned = false;
     mock_reset();
     s_emit_count = 0;
     s_rsp_len = 0;
@@ -745,7 +844,8 @@ static void test_unauthorized_gate(void)
     static const uint8_t ops[] = {
         BLE_OP_GET_INFO, BLE_OP_GET_STATUS, BLE_OP_WIFI_SCAN, BLE_OP_WIFI_SET,
         BLE_OP_GET_LINK_CFG, BLE_OP_SET_LINK_CFG, BLE_OP_REBOOT,
-        BLE_OP_FACTORY_RESET, 0x40, 0x41, 0x42, 0x43, 0x7F,
+        BLE_OP_FACTORY_RESET, BLE_OP_PROVISION, BLE_OP_PROV_KEY_EXCHANGE,
+        0x40, 0x41, 0x42, 0x43, 0x7F,
     };
     for (size_t i = 0; i < sizeof ops; i++) {
         mock_reset();
@@ -767,6 +867,519 @@ static void test_unauthorized_gate(void)
     expect_err(0xEE, 777, "unauthorized");
     CHECK(g_mock.total_calls == 0, "unknown op called ops while unauthenticated");
 
+    teardown_default();
+}
+
+/* ==================================================================== */
+/* 测试：未配置态白名单与 0x16/0x17 配网命令                              */
+/* ==================================================================== */
+
+static void compute_hmac_session_key(uint8_t out[BLE_AUTH_SESSION_KEY_LEN])
+{
+    uint8_t msg[22 + 40 + 1 + 2 * 16];
+    size_t pos = 0;
+    const char *info = BLE_AUTH_PROVISION_INFO;
+    size_t info_len = strlen(info);
+    memcpy(msg + pos, info, info_len);
+    pos += info_len;
+    memcpy(msg + pos, kNodeId, strlen(kNodeId));
+    pos += strlen(kNodeId);
+    msg[pos++] = 0x00;
+    memcpy(msg + pos, kClientNonce, 16);
+    pos += 16;
+    memcpy(msg + pos, kDeviceNonce, 16);
+    pos += 16;
+    tests_hmac_sha256(g_key, sizeof g_key, msg, pos, out);
+}
+
+static void send_provision_req(uint32_t req_id, const uint8_t *iv, size_t iv_len,
+                               const uint8_t *ct, size_t ct_len,
+                               bool with_iv, bool with_ct)
+{
+    req_begin(BLE_OP_PROVISION, req_id);
+    if (with_iv) req_bytes(2, iv, iv_len);
+    if (with_ct) req_bytes(3, ct, ct_len);
+    send_req();
+}
+
+static void test_unprovisioned_whitelist(void)
+{
+    setup_default();
+    g_unprovisioned = true;
+
+    /* 白名单：GET_INFO / WIFI_SCAN 未认证可用 */
+    mock_reset();
+    req_begin(BLE_OP_GET_INFO, 200);
+    send_req();
+    expect_ok(BLE_OP_GET_INFO, 200);
+    CHECK(g_mock.info_calls == 1, "unprovisioned GET_INFO must call info op");
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(21, &v) && v == 3, "unprovisioned caps field 21=%u",
+              (unsigned)v);
+    }
+
+    mock_reset();
+    req_begin(BLE_OP_WIFI_SCAN, 201);
+    send_req();
+    expect_ok(BLE_OP_WIFI_SCAN, 201);
+    CHECK(g_mock.scan_calls == 1, "unprovisioned WIFI_SCAN must call scan op");
+
+    /* 其余命令未配置态仍 unauthorized 且不调用任何 ops */
+    static const uint8_t blocked[] = {
+        BLE_OP_GET_STATUS, BLE_OP_WIFI_SET, BLE_OP_GET_LINK_CFG,
+        BLE_OP_SET_LINK_CFG, BLE_OP_REBOOT, BLE_OP_FACTORY_RESET,
+        BLE_OP_OTA_BEGIN, 0x7F,
+    };
+    for (size_t i = 0; i < sizeof blocked; i++) {
+        mock_reset();
+        req_begin(blocked[i], 220u + (uint32_t)i);
+        send_req();
+        expect_err(blocked[i], 220u + (uint32_t)i, "unauthorized");
+        CHECK(g_mock.total_calls == 0,
+              "unprovisioned op 0x%02x must not call ops", blocked[i]);
+    }
+
+    /* 0x17 参数非法：缺字段 / 公钥长度 != 65 */
+    uint8_t cpub[BLE_AUTH_PUBKEY_LEN];
+    for (size_t i = 0; i < sizeof cpub; i++) cpub[i] = (uint8_t)(0x30 + i);
+    uint8_t iv[BLE_AUTH_GCM_IV_LEN];
+    for (size_t i = 0; i < sizeof iv; i++) iv[i] = (uint8_t)(0x01 + i);
+    uint8_t ct[48];
+    for (size_t i = 0; i < sizeof ct; i++) ct[i] = (uint8_t)(0x90 + i);
+
+    mock_reset();
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 230);
+    send_req();
+    expect_err(BLE_OP_PROV_KEY_EXCHANGE, 230, "invalid_param");
+    CHECK(g_mock.prov_key_exchange_calls == 0, "no op call on missing client_pub");
+
+    mock_reset();
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 231);
+    req_bytes(2, cpub, sizeof cpub - 1);
+    send_req();
+    expect_err(BLE_OP_PROV_KEY_EXCHANGE, 231, "invalid_param");
+    CHECK(g_mock.prov_key_exchange_calls == 0, "no op call on 64B client_pub");
+
+    /* 0x17 成功：field3 返回 server_pub(65B) */
+    mock_reset();
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 232);
+    req_bytes(2, cpub, sizeof cpub);
+    send_req();
+    expect_ok(BLE_OP_PROV_KEY_EXCHANGE, 232);
+    {
+        const uint8_t *p = NULL;
+        size_t n = 0;
+        CHECK(resp_bytes(3, &p, &n) && n == BLE_AUTH_PUBKEY_LEN &&
+              memcmp(p, g_mock.server_pub, BLE_AUTH_PUBKEY_LEN) == 0,
+              "0x17 success field3=server_pub(65B)");
+    }
+    CHECK(g_mock.prov_key_exchange_calls == 1, "key exchange op called once");
+    CHECK(g_mock.last_client_pub_len == BLE_AUTH_PUBKEY_LEN &&
+          memcmp(g_mock.last_client_pub, cpub, sizeof cpub) == 0,
+          "client_pub passed through");
+
+    /* 断开连接：清 ECDH/配网会话状态（每会话一次性） */
+    uint32_t resets_before = (uint32_t)g_mock.prov_reset_calls;
+    ble_proto_on_disconnect(g_proto);
+    CHECK(g_mock.prov_reset_calls == (int)resets_before + 1,
+          "disconnect must reset ECDH session (got %d)", g_mock.prov_reset_calls);
+    CHECK(!ble_proto_is_authenticated(g_proto), "disconnect clears auth");
+
+    /* 重新 KEY_EXCHANGE；重组超时也必须清会话 */
+    mock_reset();
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 233);
+    req_bytes(2, cpub, sizeof cpub);
+    send_req();
+    expect_ok(BLE_OP_PROV_KEY_EXCHANGE, 233);
+    {
+        req_begin(BLE_OP_GET_INFO, 0);
+        uint8_t pad[20];
+        memset(pad, 0x5A, sizeof pad);
+        req_bytes(15, pad, sizeof pad);
+        size_t len = req_len();
+        uint8_t frame_copy[64];
+        memcpy(frame_copy, s_req, len);
+        ble_proto_frag_iter_t it;
+        ble_proto_frag_iter_init(&it, frame_copy, len, 20);
+        uint8_t frag[600];
+        size_t n1 = ble_proto_frag_iter_next(&it, frag, sizeof frag);
+        reset_rsp();
+        ble_proto_tick(g_proto, g_now);
+        CHECK(ble_proto_on_write(g_proto, frag, n1) == ESP_OK, "first frag write");
+        uint32_t rb = (uint32_t)g_mock.prov_reset_calls;
+        g_now += BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS + 1u;
+        ble_proto_tick(g_proto, g_now);
+        CHECK(g_mock.prov_reset_calls == (int)rb + 1,
+              "reassembly timeout must reset ECDH session");
+    }
+
+    /* 0x16 参数非法（在成功之前测，避免 once-only 干扰） */
+    mock_reset();
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 234);
+    req_bytes(2, cpub, sizeof cpub);
+    send_req();
+    expect_ok(BLE_OP_PROV_KEY_EXCHANGE, 234);
+
+    mock_reset();
+    send_provision_req(240, iv, BLE_AUTH_GCM_IV_LEN - 1, ct, sizeof ct, true, true);
+    expect_err(BLE_OP_PROVISION, 240, "invalid_param");
+    CHECK(g_mock.provision_calls == 0, "no provision call on 11B iv");
+
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 241);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 241, "invalid_param");
+    CHECK(g_mock.provision_calls == 0, "no provision call on missing iv");
+
+    mock_reset();
+    send_provision_req(242, iv, BLE_AUTH_GCM_IV_LEN, ct, BLE_AUTH_GCM_TAG_LEN - 1,
+                       true, true);
+    expect_err(BLE_OP_PROVISION, 242, "invalid_param");
+    CHECK(g_mock.provision_calls == 0, "no provision call on short ciphertext");
+
+    /* 0x16 未认证（未配置态）成功：未认证态传 authenticated=false / 无 HMAC key */
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 243);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_ok(BLE_OP_PROVISION, 243);
+    CHECK(g_mock.provision_calls == 1, "provision op called once");
+    CHECK(!g_mock.prov_authenticated && !g_mock.prov_hmac_key_present,
+          "unprovisioned provision must not pass HMAC session key");
+    CHECK(g_mock.prov_request_id == 243, "request_id passed through");
+    CHECK(g_mock.prov_ct_len == sizeof ct && memcmp(g_mock.prov_ct, ct, sizeof ct) == 0 &&
+          memcmp(g_mock.prov_iv, iv, sizeof iv) == 0,
+          "iv/ciphertext passed through");
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(10, &v) && v == 1, "applied field10=1");
+        CHECK(resp_varint(11, &v) && v == 1, "reboot_required field11=1");
+    }
+    CHECK(g_mock.reboot_calls == 1, "reboot triggered after PROVISION success");
+    CHECK(g_mock.emit_count_at_reboot == 1,
+          "reboot must run AFTER response emit");
+
+    /* 同会话第二次 PROVISION 必须被拒绝（每会话仅成功一次） */
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 244);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 244, "already_configured");
+    CHECK(g_mock.provision_calls == 0, "second PROVISION must not call ops");
+
+    teardown_default();
+
+    /* 0x16/0x17 ops 未接线 ⇒ unsupported（未配置态白名单内） */
+    setup_default();
+    g_unprovisioned = true;
+    {
+        ble_proto_ops_t ops = make_ops();
+        ops.prov_key_exchange = NULL;
+        ops.provision = NULL;
+        ble_auth_t *a2 = make_auth(kNodeId);
+        ble_proto_t *p = make_proto(a2, &ops, 0, 0);
+        CHECK(p != NULL, "proto create (no prov ops)");
+        ble_proto_t *saved = g_proto;
+        g_proto = p;
+        mock_reset();
+        req_begin(BLE_OP_PROV_KEY_EXCHANGE, 250);
+        req_bytes(2, cpub, sizeof cpub);
+        send_req();
+        expect_err(BLE_OP_PROV_KEY_EXCHANGE, 250, "unsupported");
+        mock_reset();
+        req_begin(BLE_OP_PROVISION, 251);
+        req_bytes(2, iv, sizeof iv);
+        req_bytes(3, ct, sizeof ct);
+        send_req();
+        expect_err(BLE_OP_PROVISION, 251, "unsupported");
+        g_proto = saved;
+        ble_proto_destroy(p);
+        ble_auth_simple_destroy(a2);
+    }
+    teardown_default();
+}
+
+static void test_provisioning_configured(void)
+{
+    const uint8_t cpub[BLE_AUTH_PUBKEY_LEN] = {0x04};
+    uint8_t iv[BLE_AUTH_GCM_IV_LEN];
+    for (size_t i = 0; i < sizeof iv; i++) iv[i] = (uint8_t)(0x11 + i);
+    uint8_t ct[64];
+    for (size_t i = 0; i < sizeof ct; i++) ct[i] = (uint8_t)(0x40 + i);
+
+    setup_default();          /* g_unprovisioned=false（已配置态） */
+    CHECK(do_handshake(), "handshake failed");
+
+    /* 0x17 仅在未配置态可用：已配置态（认证后）回 already_configured，不调用 ops */
+    mock_reset();
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 300);
+    req_bytes(2, cpub, sizeof cpub);
+    send_req();
+    expect_err(BLE_OP_PROV_KEY_EXCHANGE, 300, "already_configured");
+    CHECK(g_mock.prov_key_exchange_calls == 0, "configured 0x17 must not call ops");
+
+    /* 0x16 参数非法 */
+    mock_reset();
+    send_provision_req(310, iv, BLE_AUTH_GCM_IV_LEN - 1, ct, sizeof ct, true, true);
+    expect_err(BLE_OP_PROVISION, 310, "invalid_param");
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 311);
+    req_bytes(2, iv, sizeof iv);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 311, "invalid_param");
+    mock_reset();
+    send_provision_req(312, iv, sizeof iv, ct, BLE_AUTH_GCM_TAG_LEN - 1, true, true);
+    expect_err(BLE_OP_PROVISION, 312, "invalid_param");
+    CHECK(g_mock.provision_calls == 0, "invalid params never call provision op");
+
+    /* 0x16 已认证成功：ops 收到 authenticated=true 与 HMAC 会话密钥 */
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 320);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_ok(BLE_OP_PROVISION, 320);
+    CHECK(g_mock.provision_calls == 1, "authenticated provision called");
+    CHECK(g_mock.prov_authenticated, "authenticated flag must be true");
+    CHECK(g_mock.prov_hmac_key_present, "HMAC session key must be provided");
+    uint8_t expect_key[BLE_AUTH_SESSION_KEY_LEN];
+    compute_hmac_session_key(expect_key);
+    CHECK(memcmp(g_mock.prov_hmac_key, expect_key, sizeof expect_key) == 0,
+          "HMAC session key passed to provision op");
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(10, &v) && v == 1, "applied field10=1");
+        CHECK(resp_varint(11, &v) && v == 1, "reboot_required field11=1");
+    }
+    CHECK(g_mock.reboot_calls == 1 && g_mock.emit_count_at_reboot == 1,
+          "reboot after response emit");
+    CHECK(ble_proto_is_authenticated(g_proto), "auth remains until reboot/disconnect");
+
+    /* 同会话第二次成功 PROVISION 拒绝 */
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 321);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 321, "already_configured");
+    CHECK(g_mock.provision_calls == 0, "second success PROVISION blocked");
+
+    teardown_default();
+
+    /* 失败映射 + 失败后可重试（不置 once-only） */
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+    struct { esp_err_t err; const char *code; } cases[] = {
+        { ESP_ERR_INVALID_ARG,   "invalid_param" },
+        { ESP_ERR_INVALID_CRC,   "bad_tag" },
+        { ESP_ERR_INVALID_MAC,   "crypto_fail" },
+        { ESP_ERR_INVALID_STATE, "invalid_state" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        mock_reset();
+        g_mock.provision_err = cases[i].err;
+        req_begin(BLE_OP_PROVISION, 330u + (uint32_t)i);
+        req_bytes(2, iv, sizeof iv);
+        req_bytes(3, ct, sizeof ct);
+        send_req();
+        expect_err(BLE_OP_PROVISION, 330u + (uint32_t)i, cases[i].code);
+        CHECK(g_mock.reboot_calls == 0, "failed provision must not reboot (%s)",
+              cases[i].code);
+    }
+    /* 失败后可重试成功 */
+    mock_reset();
+    g_mock.provision_err = ESP_OK;
+    req_begin(BLE_OP_PROVISION, 335);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_ok(BLE_OP_PROVISION, 335);
+    CHECK(g_mock.reboot_calls == 1, "retry success triggers reboot");
+    teardown_default();
+}
+
+/* §13：新错误短码由 ops 经 error_code 输出参数精确透传到 field3；
+ * 成功且 reboot_required=false 时 field11=0 且不触发 reboot 回调（热生效）。 */
+static void test_provisioning_error_codes_and_hot_apply(void)
+{
+    const uint8_t iv[BLE_AUTH_GCM_IV_LEN] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    uint8_t ct[32];
+    for (size_t i = 0; i < sizeof ct; i++) ct[i] = (uint8_t)(0x60 + i);
+
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    static const char *const codes[] = {
+        "wifi_auth_failed",
+        "wifi_connect_timeout",
+        "wifi_no_ip",
+        "server_unreachable",
+        "server_tls_failed",
+        "apply_failed",
+    };
+    for (size_t i = 0; i < sizeof codes / sizeof codes[0]; i++) {
+        mock_reset();
+        g_mock.provision_err = ESP_FAIL;
+        g_mock.provision_error_code = codes[i];
+        req_begin(BLE_OP_PROVISION, 350u + (uint32_t)i);
+        req_bytes(2, iv, sizeof iv);
+        req_bytes(3, ct, sizeof ct);
+        send_req();
+        expect_err(BLE_OP_PROVISION, 350u + (uint32_t)i, codes[i]);
+        CHECK(g_mock.provision_calls == 1, "provision op called for %s", codes[i]);
+        CHECK(g_mock.reboot_calls == 0, "failure (%s) must not reboot", codes[i]);
+        CHECK(ble_proto_is_authenticated(g_proto), "auth remains after failure (%s)",
+              codes[i]);
+    }
+
+    /* 失败后可重试；成功返回 applied=1、reboot_required=0（热生效）且不调用 reboot */
+    mock_reset();
+    g_mock.provision_err = ESP_OK;
+    g_mock.provision_applied = true;
+    g_mock.provision_reboot = false;
+    req_begin(BLE_OP_PROVISION, 360);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_ok(BLE_OP_PROVISION, 360);
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(10, &v) && v == 1, "applied field10=1");
+        CHECK(resp_varint(11, &v) && v == 0, "reboot_required field11=0 (hot apply)");
+    }
+    CHECK(g_mock.reboot_calls == 0, "reboot_required=0 must not trigger reboot");
+    CHECK(g_mock.emit_count_at_reboot == 0, "no reboot callback at all");
+
+    /* 同会话再次成功 PROVISION 仍被拒绝（每会话仅成功一次） */
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 361);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 361, "already_configured");
+    CHECK(g_mock.provision_calls == 0, "second PROVISION after success blocked");
+
+    teardown_default();
+}
+
+/* 每连接 PROVISION 仅一次：超时只清 ECDH/重组状态，不清 provision_succeeded；
+ * 断开/新连接才把 provision_succeeded 一并清掉。 */
+static void test_provision_timeout_keeps_already_configured(void)
+{
+    const uint8_t iv[BLE_AUTH_GCM_IV_LEN] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    uint8_t ct[32];
+    for (size_t i = 0; i < sizeof ct; i++) ct[i] = (uint8_t)(0x70 + i);
+
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+
+    mock_reset();
+    g_mock.provision_applied = true;
+    g_mock.provision_reboot = false;   /* 热生效，不触发 reboot 干扰 */
+    req_begin(BLE_OP_PROVISION, 370);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_ok(BLE_OP_PROVISION, 370);
+    CHECK(g_mock.provision_calls == 1, "first PROVISION succeeds");
+
+    /* 触发分片重组超时：必须清 ECDH，但保留 provision_succeeded。 */
+    uint32_t resets_before = (uint32_t)g_mock.prov_reset_calls;
+    req_begin(BLE_OP_GET_INFO, 0);
+    {
+        uint8_t pad[20];
+        memset(pad, 0x5A, sizeof pad);
+        req_bytes(15, pad, sizeof pad);
+    }
+    size_t len = req_len();
+    uint8_t frame_copy[64];
+    memcpy(frame_copy, s_req, len);
+    ble_proto_frag_iter_t it;
+    ble_proto_frag_iter_init(&it, frame_copy, len, 20);
+    uint8_t frag[600];
+    size_t n1 = ble_proto_frag_iter_next(&it, frag, sizeof frag);
+    CHECK(n1 > 0, "first frag");
+    reset_rsp();
+    ble_proto_tick(g_proto, g_now);
+    CHECK(ble_proto_on_write(g_proto, frag, n1) == ESP_OK, "first frag write");
+    g_now += BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS + 1u;
+    ble_proto_tick(g_proto, g_now);
+    CHECK(g_mock.prov_reset_calls == (int)resets_before + 1,
+          "reassembly timeout must clear ECDH session");
+    CHECK(ble_proto_is_authenticated(g_proto), "auth remains after reassembly timeout");
+
+    /* 同连接（仍已认证）再次 PROVISION 必须仍被 already_configured 拒绝。 */
+    mock_reset();
+    req_begin(BLE_OP_PROVISION, 371);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 371, "already_configured");
+    CHECK(g_mock.provision_calls == 0,
+          "timeout must not clear per-connection provision_succeeded");
+
+    /* 断开连接才全清：重新握手后 PROVISION 可再次成功。 */
+    ble_proto_on_disconnect(g_proto);
+    CHECK(!ble_proto_is_authenticated(g_proto), "disconnect clears auth");
+    CHECK(do_handshake(), "re-handshake failed");
+    mock_reset();
+    g_mock.provision_applied = true;
+    g_mock.provision_reboot = false;
+    req_begin(BLE_OP_PROVISION, 372);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_ok(BLE_OP_PROVISION, 372);
+    CHECK(g_mock.provision_calls == 1, "disconnect must clear provision_succeeded");
+
+    teardown_default();
+}
+
+static void test_provisioning_ota_busy(void)
+{
+    const uint8_t cpub[BLE_AUTH_PUBKEY_LEN] = {0x04};
+    const uint8_t iv[BLE_AUTH_GCM_IV_LEN] = {0};
+    uint8_t ct[32];
+    memset(ct, 0x5A, sizeof ct);
+
+    setup_default();
+    g_unprovisioned = true;
+
+    /* 未配置态：OTA 进行中 0x16/0x17 返回 busy 且不调用 ops */
+    mock_reset();
+    g_mock.ota_active = true;
+    req_begin(BLE_OP_PROV_KEY_EXCHANGE, 400);
+    req_bytes(2, cpub, sizeof cpub);
+    send_req();
+    expect_err(BLE_OP_PROV_KEY_EXCHANGE, 400, "busy");
+    CHECK(g_mock.prov_key_exchange_calls == 0, "busy 0x17 must not call ops");
+
+    mock_reset();
+    g_mock.ota_active = true;
+    req_begin(BLE_OP_PROVISION, 401);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 401, "busy");
+    CHECK(g_mock.provision_calls == 0, "busy 0x16 must not call ops");
+
+    teardown_default();
+
+    /* 已配置态认证后同样受 OTA busy 门控 */
+    setup_default();
+    CHECK(do_handshake(), "handshake failed");
+    mock_reset();
+    g_mock.ota_active = true;
+    req_begin(BLE_OP_PROVISION, 402);
+    req_bytes(2, iv, sizeof iv);
+    req_bytes(3, ct, sizeof ct);
+    send_req();
+    expect_err(BLE_OP_PROVISION, 402, "busy");
+    CHECK(g_mock.provision_calls == 0, "authenticated busy 0x16 must not call ops");
     teardown_default();
 }
 
@@ -1151,6 +1764,18 @@ static void test_get_info_status(void)
         CHECK(resp_bytes(20, &p, &n) && n == 64 &&
               memcmp(p, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 64) == 0,
               "fw_elf_sha256 field 20");
+        CHECK(resp_varint(21, &v) && v == 3, "caps field 21=%u", (unsigned)v);
+    }
+
+    /* caps 值由 ops 提供（bit0 PROVISION 支持 / bit1 未配置可配网） */
+    g_mock.info_caps = 1;
+    req_begin(BLE_OP_GET_INFO, 49);
+    send_req();
+    expect_ok(BLE_OP_GET_INFO, 49);
+    {
+        uint32_t v = 0;
+        CHECK(resp_varint(21, &v) && v == 1, "caps field 21 passes through (got %u)",
+              (unsigned)v);
     }
 
     /* GET_STATUS */
@@ -1900,6 +2525,11 @@ int main(void)
 
     test_lifecycle();
     test_unauthorized_gate();
+    test_unprovisioned_whitelist();
+    test_provisioning_configured();
+    test_provisioning_error_codes_and_hot_apply();
+    test_provision_timeout_keeps_already_configured();
+    test_provisioning_ota_busy();
     test_handshake();
     test_timeouts();
     test_fragment_errors();

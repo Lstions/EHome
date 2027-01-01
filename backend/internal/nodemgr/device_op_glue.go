@@ -29,6 +29,8 @@ func deviceOpLabel(op frame.DeviceOp) string {
 		return "reboot"
 	case frame.DeviceOpFactoryResetKeepConn:
 		return "factory_reset"
+	case frame.DeviceOpFactoryResetFull:
+		return "factory_reset_full"
 	default:
 		return "unknown"
 	}

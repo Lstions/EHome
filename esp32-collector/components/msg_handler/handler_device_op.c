@@ -1,11 +1,14 @@
 /**
  * @file handler_device_op.c
- * @brief MSG_DEVICE_OP (0x22) 处理：远程重启 / 恢复出厂（保留连通性）
+ * @brief MSG_DEVICE_OP (0x22) 处理：远程重启 / 保留连通性恢复出厂 / 完整恢复出厂
  *
  * 契约（与后端 pkg/frame/device_op_wire.go 一一对应，字段号必须一致）：
  *   下行 0x22：field 1 = op_code (varint)，field 2 = request_id (bytes)
  *   上行 0x23：field 1 = result_code (varint)，field 2 = request_id (bytes)，
  *              field 3 = detail (bytes, 可选)
+ *
+ * op_code 原样透传给 device_op_execute（1=重启、2=保留连通性恢复出厂仅擦 config、
+ * 3=完整恢复出厂擦出厂白名单 6 项）；op 合法性/擦除清单由 device_op 统一判定。
  *
  * request_id 必须**原样回显**：服务端用它把 ACK 配到具体那一次请求上。
  * 不回显的话，一次迟到的 ACK 会被算到下一次请求头上 ⇒ 把失败报成成功。

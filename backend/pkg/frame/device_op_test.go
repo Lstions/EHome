@@ -28,6 +28,7 @@ func TestDeviceOpWireValues(t *testing.T) {
 		{"MsgDeviceOpAck", MsgDeviceOpAck, 0x23},
 		{"DeviceOpReboot", uint8(DeviceOpReboot), 1},
 		{"DeviceOpFactoryResetKeepConn", uint8(DeviceOpFactoryResetKeepConn), 2},
+		{"DeviceOpFactoryResetFull", uint8(DeviceOpFactoryResetFull), 3},
 		{"DeviceOpOK", uint8(DeviceOpOK), 0},
 		{"DeviceOpErrUnknownOp", uint8(DeviceOpErrUnknownOp), 1},
 		{"DeviceOpErrBusy", uint8(DeviceOpErrBusy), 2},
@@ -39,6 +40,45 @@ func TestDeviceOpWireValues(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("%s = %d (0x%02X), want %d (0x%02X) -- wire value changed",
 				c.name, c.got, c.got, c.want, c.want)
+		}
+	}
+}
+
+// TestDeviceOpRoundTripAllOps -- 每个已知 op（含 op3 完整恢复出厂）都必须能编码并原样解码。
+func TestDeviceOpRoundTripAllOps(t *testing.T) {
+	for _, op := range []DeviceOp{
+		DeviceOpReboot,
+		DeviceOpFactoryResetKeepConn,
+		DeviceOpFactoryResetFull,
+	} {
+		payload, err := EncodeDeviceOp(op, "req-roundtrip")
+		if err != nil {
+			t.Fatalf("EncodeDeviceOp(%d): %v", uint8(op), err)
+		}
+		got, err := DecodeDeviceOp(payload)
+		if err != nil {
+			t.Fatalf("DecodeDeviceOp(%d): %v", uint8(op), err)
+		}
+		if got.Op != op || got.RequestID != "req-roundtrip" {
+			t.Fatalf("roundtrip op=%d got %+v", uint8(op), got)
+		}
+	}
+}
+
+// TestDeviceOpRejectsInvalidValues -- 0/4/255 不是已知操作；编码与解码都必须拒绝，
+// 不能把未知操作静默当成某个已知操作执行。
+func TestDeviceOpRejectsInvalidValues(t *testing.T) {
+	for _, op := range []DeviceOp{0, 4, 99, 255} {
+		if _, err := EncodeDeviceOp(op, "req-bad"); err == nil {
+			t.Errorf("EncodeDeviceOp(%d) accepted an invalid op", uint8(op))
+		}
+	}
+	for _, op := range []uint64{0, 4, 255} {
+		enc := NewEncoder(MsgDeviceOp)
+		enc.EncodeVarint(DeviceOpFieldOp, op)
+		enc.EncodeString(DeviceOpFieldRequestID, "req-bad")
+		if _, err := DecodeDeviceOp(enc.Bytes()); err == nil {
+			t.Errorf("DecodeDeviceOp accepted invalid op %d", op)
 		}
 	}
 }

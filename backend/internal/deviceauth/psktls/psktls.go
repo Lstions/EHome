@@ -34,11 +34,68 @@ const ciphersuites = "TLS_AES_128_GCM_SHA256"
 const pollIn = 1
 const pollOut = 2
 
+// keyState 持有一个 OpenSSL PSK context 的引用计数。
+//
+// owner（Authenticator 或 ReloadableAuthenticator 的当前槽位）持有一份引用，
+// 每个在途 Handshake 再持有一份；只有最后一份释放时才真正 psk_ctx_close，
+// 因此热切换不会在握手中途释放 ctx（UAF），也不会泄漏旧 ctx。
+type keyState struct {
+	mu       sync.Mutex
+	ctx      *C.psk_ctx
+	keyCount int
+	refs     int
+	closed   bool
+}
+
+func newKeyState(ctx *C.psk_ctx, keyCount int) *keyState {
+	return &keyState{ctx: ctx, keyCount: keyCount, refs: 1}
+}
+
+// retain 在 ctx 尚未关闭时增加一份引用并返回 C 指针；关闭后返回 false。
+func (k *keyState) retain() (*C.psk_ctx, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.ctx == nil {
+		return nil, false
+	}
+	k.refs++
+	return k.ctx, true
+}
+
+// release 释放在途引用；最后一个引用消失时关闭 C ctx。
+func (k *keyState) release() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.refs > 0 {
+		k.refs--
+	}
+	if k.refs == 0 && k.ctx != nil {
+		C.psk_ctx_close(k.ctx)
+		k.ctx = nil
+	}
+}
+
+// close 释放 owner 引用；在途 Handshake 仍持有引用时延迟到最后一个释放。
+func (k *keyState) close() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed {
+		return
+	}
+	k.closed = true
+	if k.refs > 0 {
+		k.refs--
+	}
+	if k.refs == 0 && k.ctx != nil {
+		C.psk_ctx_close(k.ctx)
+		k.ctx = nil
+	}
+}
+
 // Authenticator is the psk strategy: TLS 1.3-only external PSK, no
 // certificates and no session tickets.
 type Authenticator struct {
-	ctx      *C.psk_ctx
-	keyCount int
+	state *keyState
 }
 
 // NewAuthenticator parses pskFile once and copies the keys into an immutable
@@ -49,27 +106,41 @@ func NewAuthenticator(pskFile string) (*Authenticator, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer zeroKeys(keys)
+	return NewAuthenticatorFromKeys(keys)
+}
+
+// NewAuthenticatorFromKeys copies every (identity, 32-byte key) pair into a
+// fresh immutable OpenSSL lookup table. It does NOT modify or zero the
+// caller's map (callers such as KeyManager keep it as the current key set), and
+// it takes no ownership of the slice values. The returned Authenticator owns
+// one reference to the OpenSSL context; call Close to release it.
+func NewAuthenticatorFromKeys(keys map[string][]byte) (*Authenticator, error) {
 	cs := C.CString(ciphersuites)
 	defer C.free(unsafe.Pointer(cs))
 	ctx := C.psk_ctx_new(cs)
 	if ctx == nil {
-		zeroKeys(keys)
 		return nil, errors.New("psktls: create OpenSSL TLS 1.3 PSK context failed")
 	}
 	for id, key := range keys {
+		if err := ValidateIdentity(id); err != nil {
+			C.psk_ctx_close(ctx)
+			return nil, fmt.Errorf("psktls: invalid PSK identity: %w", err)
+		}
+		if len(key) != PSKLen {
+			C.psk_ctx_close(ctx)
+			return nil, fmt.Errorf("psktls: PSK key for identity has %d bytes, want %d", len(key), PSKLen)
+		}
 		cid := C.CString(id)
 		rc := C.psk_ctx_add_key(ctx, cid, C.size_t(len(id)),
 			(*C.uchar)(unsafe.Pointer(&key[0])), C.size_t(len(key)))
 		C.free(unsafe.Pointer(cid))
 		if rc != 0 {
-			zeroKeys(keys)
-			C.psk_ctx_free(ctx)
+			C.psk_ctx_close(ctx)
 			return nil, errors.New("psktls: load PSK entry into OpenSSL context failed")
 		}
 	}
-	n := len(keys)
-	zeroKeys(keys)
-	return &Authenticator{ctx: ctx, keyCount: n}, nil
+	return &Authenticator{state: newKeyState(ctx, len(keys))}, nil
 }
 
 func zeroKeys(keys map[string][]byte) {
@@ -86,17 +157,42 @@ func (a *Authenticator) Mode() deviceauth.Mode { return deviceauth.ModePSK }
 // KeyCount reports how many identities were loaded (for startup logging; no
 // key material).
 func (a *Authenticator) KeyCount() int {
-	if a == nil {
+	if a == nil || a.state == nil {
 		return 0
 	}
-	return a.keyCount
+	return a.state.keyCount
+}
+
+// Close releases the Authenticator's owner reference to the OpenSSL context.
+// It is idempotent; in-flight Handshakes keep the context alive until they
+// finish. The Authenticator must not be used for new handshakes after Close.
+func (a *Authenticator) Close() {
+	if a == nil || a.state == nil {
+		return
+	}
+	a.state.close()
 }
 
 // Handshake runs the server side of the TLS 1.3 external PSK handshake on a
 // duplicated socket fd, polling in short slices so ctx cancellation and the
 // handshake deadline are honoured.
 func (a *Authenticator) Handshake(ctx context.Context, raw net.Conn) (*deviceauth.Conn, error) {
-	if a == nil || a.ctx == nil {
+	if a == nil || a.state == nil {
+		return nil, errors.New("psktls: authenticator is not initialized")
+	}
+	cctx, ok := a.state.retain()
+	if !ok {
+		return nil, errors.New("psktls: authenticator is closed")
+	}
+	defer a.state.release()
+	return handshakeWithCtx(ctx, raw, cctx)
+}
+
+// handshakeWithCtx drives the server handshake against one retained psk_ctx.
+// Callers must hold a keyState reference for the duration of the call; the
+// created psk_conn takes its own reference for the lifetime of the connection.
+func handshakeWithCtx(ctx context.Context, raw net.Conn, cctx *C.psk_ctx) (*deviceauth.Conn, error) {
+	if cctx == nil {
 		return nil, errors.New("psktls: authenticator is not initialized")
 	}
 	sc, ok := raw.(syscall.Conn)
@@ -120,7 +216,7 @@ func (a *Authenticator) Handshake(ctx context.Context, raw net.Conn) (*deviceaut
 	if dupErr != nil {
 		return nil, dupErr
 	}
-	cc := C.psk_conn_new(a.ctx, dupfd) // consumes dupfd even on failure
+	cc := C.psk_conn_new(cctx, dupfd) // consumes dupfd even on failure
 	if cc == nil {
 		return nil, errors.New("psktls: create TLS connection failed")
 	}

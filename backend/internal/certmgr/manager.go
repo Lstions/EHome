@@ -147,6 +147,9 @@ type Manager struct {
 
 	mu      sync.Mutex
 	waiters map[string]*pushWaiter // node id -> outstanding push
+	// bleKeyMu 串行化 EnsureBLEKey 的“查-生成-写”全过程，避免并发首次签发产生多把密钥。
+	// 仅保证单进程内原子；BLEKey/SetBLEKey 内部不取该锁，避免重入死锁。
+	bleKeyMu sync.Mutex
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -350,6 +353,9 @@ func (m *Manager) EnsureBLEKey(nodeID string) (string, error) {
 	if nodeID == "" {
 		return "", ErrNodeIDRequired
 	}
+	// 单进程内用 bleKeyMu 串行化读-生成-写；多实例并发不在该锁覆盖范围内。
+	m.bleKeyMu.Lock()
+	defer m.bleKeyMu.Unlock()
 	key, ok, err := m.BLEKey(nodeID)
 	if err != nil {
 		return "", err

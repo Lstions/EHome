@@ -3,8 +3,8 @@
  * @brief 首期鉴权实现：16 B 双向 HMAC-SHA256 握手（方案 §6.2 第 3 条）。
  *
  * 为什么不需要 PIN/按键/二维码/SMP：设备在**物理近场**（BLE 约 10 m）暴露管理面，
- * 而密钥随证书包下发、只存在于已登录平台的证书清单与设备 `certs` 分区。
- * 攻击者要执行管理命令必须同时拿到网络侧登录态（取密钥）与近场射频（连设备）。
+ * 而密钥存在设备加密 NVS（ble_auth/key，由蓝牙配网 PROVISION 下发），
+ * 攻击者要执行管理命令必须同时拿到网络侧登录态与近场射频（连设备）。
  * 方案 §10.2 明确首期不做系统配对，§8 的风险缓解是「抽象接口隔离 + 每设备密钥 +
  * 除握手外全部命令认证后执行」—— 本文件就是这三点的实现。
  *
@@ -35,6 +35,9 @@ typedef struct {
     uint8_t  server_nonce[BLE_AUTH_NONCE_LEN];
     bool     handshake_open;                   /* begin() 之后、verify 之前 */
     bool     authenticated;
+    /* 已认证态配网会话密钥 K_sess（verify 成功时派生；reset/deinit 清零）。 */
+    uint8_t  session_key[BLE_AUTH_SESSION_KEY_LEN];
+    bool     has_session_key;
 } ble_auth_simple_t;
 
 /* === 内部工具 === */
@@ -113,6 +116,8 @@ static void simple_reset_state(ble_auth_simple_t *s)
 {
     memset(s->client_nonce, 0, sizeof s->client_nonce);
     memset(s->server_nonce, 0, sizeof s->server_nonce);
+    memset(s->session_key, 0, sizeof s->session_key);
+    s->has_session_key = false;
     s->handshake_open = false;
     s->authenticated = false;
 }
@@ -200,11 +205,24 @@ static esp_err_t simple_verify_client(void *ctx, const uint8_t *client_proof,
     /* 服务端证明：nonce 顺序相反，证明「设备也持有同一密钥」。 */
     err = compute_proof(s, key, s->server_nonce, BLE_AUTH_NONCE_LEN,
                         s->client_nonce, BLE_AUTH_NONCE_LEN, server_proof);
+    if (err != ESP_OK) {
+        memset(key, 0, sizeof key);
+        simple_reset_state(s);
+        return err;
+    }
+
+    /* 已认证态配网会话密钥：
+     * HMAC-SHA256(ble_auth_key, INFO || node_id || 0x00 || client_nonce || server_nonce)。
+     * 必须在清 nonce 之前派生；失败按握手失败处理（不留下半个会话）。 */
+    err = ble_auth_session_hmac_key(s->cfg.hmac, s->cfg.hmac_ctx, key,
+                                    s->cfg.node_id, s->client_nonce,
+                                    s->server_nonce, s->session_key);
     memset(key, 0, sizeof key);
     if (err != ESP_OK) {
         simple_reset_state(s);
         return err;
     }
+    s->has_session_key = true;
 
     *server_proof_len = BLE_AUTH_PROOF_LEN;
     s->authenticated = true;
@@ -230,13 +248,27 @@ static void simple_reset(void *ctx)
     simple_reset_state(s);
 }
 
+static esp_err_t simple_get_session_key(void *ctx,
+                                        uint8_t key_out[BLE_AUTH_SESSION_KEY_LEN])
+{
+    const ble_auth_simple_t *s = (const ble_auth_simple_t *)ctx;
+    if (s == NULL || key_out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s->authenticated || !s->has_session_key) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    memcpy(key_out, s->session_key, BLE_AUTH_SESSION_KEY_LEN);
+    return ESP_OK;
+}
+
 static void simple_deinit(void *ctx)
 {
     ble_auth_simple_t *s = (ble_auth_simple_t *)ctx;
     if (s == NULL) {
         return;
     }
-    /* 擦除密钥派生中间态（本结构不存密钥本身，但 nonce 属于敏感材料）。 */
+    /* 擦除密钥派生中间态（nonce/session_key 属于敏感材料）。 */
     simple_reset_state(s);
     memset(s, 0, sizeof *s);
 }
@@ -247,6 +279,7 @@ static const ble_auth_ops_t s_simple_ops = {
     .is_authenticated = simple_is_authenticated,
     .reset = simple_reset,
     .deinit = simple_deinit,
+    .session_key = simple_get_session_key,
 };
 
 /* === 构造/销毁 === */

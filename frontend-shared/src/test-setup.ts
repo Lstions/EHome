@@ -217,6 +217,7 @@ const ElDialog = defineComponent({
     width: { type: String, default: '50%' },
     fullscreen: Boolean,
     showClose: { type: Boolean, default: true },
+    closeOnPressEscape: { type: Boolean, default: true },
     beforeClose: Function,
     appendToBody: Boolean,
     modal: { type: Boolean, default: true },

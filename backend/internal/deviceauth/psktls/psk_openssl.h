@@ -24,7 +24,16 @@ typedef struct psk_conn psk_conn;
  * are issued. Returns NULL on failure.
  */
 psk_ctx *psk_ctx_new(const char *ciphersuites);
-void psk_ctx_free(psk_ctx *ctx);
+/*
+ * Reference counting keeps the context alive while handshakes are in flight.
+ * psk_ctx_new() returns one owner reference; psk_conn_new() takes an extra
+ * reference and psk_conn_free() releases it. psk_ctx_close() releases one
+ * reference and frees the context when the last reference is gone.
+ * Every retain/close must be paired; the context pointer must not be used
+ * after the reference it was obtained through has been released.
+ */
+void psk_ctx_retain(psk_ctx *ctx);
+void psk_ctx_close(psk_ctx *ctx);
 
 /*
  * Copy one identity/key pair into the context's immutable lookup table.

@@ -55,6 +55,10 @@ payload 字段号（10 起）见 `src/services/ble/types.ts`。
 0x22 CERT_COMMIT、0x23 CERT_STATUS、0x30 REBOOT、0x31 FACTORY_RESET。除 0x01/0x02 外未握手一律拒绝。
 BLE OTA 命令见下节。
 
+未配置配网（节点页「添加节点」弹窗 `NodeProvisioningDialog`，方案 2026-12-31 §2/§5.4/§10）：新增 0x16 PROVISION（密文下发 WiFi/服务器/链路 PSK/ble_auth_key）、0x17 PROV_KEY_EXCHANGE（P-256 ECDH 公钥交换）。未配置模式（GET_INFO 字段 21 `caps` bit1=1）免 HMAC 握手，仅允许 GET_INFO / WIFI_SCAN / PROV_KEY_EXCHANGE / PROVISION；caps 缺失或 bit0=0 提示升级固件。会话密钥 `K_sess = HKDF-SHA256(salt=client_pub||server_pub, ikm=ECDH(priv,peer_pub), info="EHOME-BLE-PROVISION-V1"||node_id)`；PROVISION 请求 field1=request_id、field2=iv(12B)、field3=AES-256-GCM(cipher||tag)，AAD=`"EHOME-BLE-PROVISION-V1"||0x16||request_id_le32`；内层 TLV 10 ssid/11 password/12 host/13 port/14 psk(32B)/15 ble_auth_key(16B)。页面在点击手势内先 `navigator.bluetooth.requestDevice`（发现用 namePrefix=EHome-，重新配网用精确 name=EHome-<node_id>），再创建配网会话/获取配网材料并下发；配网材料只在内存使用、不缓存/不打印/不写 localStorage。
+
+已配置设备重新配网（节点页「添加节点」弹窗（已是节点）或蓝牙本地管理页「重新配网」→ `NodeProvisioningDialog`）：单连接编排——若未握手 GET_INFO 返回 unauthorized 或 caps bit1=0，不重连，在同一 GATT 连接内用 `ble_auth_key` 走 AUTH_HELLO/AUTH_PROOF 双向握手，再用握手 nonce 派生 `K_sess = HMAC-SHA256(ble_auth_key, "EHOME-BLE-PROVISION-V1" || node_id || 0x00 || client_nonce || server_nonce)` 加密下发 PROVISION（与固件 `ble_auth_session_hmac_key` 对齐）；蓝牙本地管理页打开重新配网弹窗前会把数字 DB id 解析为真实 node_id，并静默断开、复位本页已有的 BLE 连接（避免与配网会话争用同一蓝牙适配器）。
+
 握手（HMAC-SHA256，WebCrypto）：
 `client_proof = trunc16(HMAC(key, "EHOME-BLE-AUTH-V1" || node_id || client_nonce || device_nonce))`；
 `server_proof = trunc16(HMAC(key, "EHOME-BLE-AUTH-V1" || node_id || device_nonce || client_nonce))`；
@@ -75,7 +79,8 @@ CERT_COMMIT 由设备校验→试连→激活，失败自动回滚 ACTIVE 槽。
 - 证书推送：选择 CA/设备证书/私钥文件 → 字节流 → 分片上传 → 进度条 → 结果；
 - 固件升级（BLE OTA）：选择 `.bin` 裸镜像 → 显示文件名/大小/SHA-256/设备当前版本 → 二次确认 →
   进度/速度/耗时 → 取消 → 成功后提示重启（调用现有 REBOOT，不自动重连）；
-- 重启；恢复出厂（`confirmDanger` 二次确认，默认保留证书槽与 BLE 鉴权密钥）。
+- 重启；恢复出厂（`confirmDanger` 二次确认：清除 WiFi、服务器地址、链路 PSK 与 BLE 鉴权密钥，设备重启后需重新配网（在节点页「添加节点」或本页「重新配网」）；固件与 eFuse 密钥保留，旧证书固件的证书槽不清理）。
+- 运维操作卡提供「重新配网」入口（页面其它 BLE 操作进行中或固件升级期间禁用）：点击后优先从已连接设备的握手身份/设备信息/广播名解析真实 `node_id`，否则用节点详情 API 解析数字 DB id；解析成功后先静默断开并复位本页已有 BLE 连接，再在本页打开 `NodeProvisioningDialog`（`src/components/node/NodeProvisioningDialog.vue`，传入真实 `node_id`）。已有节点调用 `POST /api/v1/nodes/:id/provisioning-bundle` 获取配网材料后按同一 BLE 逐环节校验流程下发，节点记录保持不变。
 
 ## 固件升级（BLE OTA，协议 0x40~0x43）
 

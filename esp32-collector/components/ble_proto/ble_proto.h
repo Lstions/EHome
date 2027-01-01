@@ -42,6 +42,8 @@
  * | 0x13 WIFI_SET   | 2:ssid, 3:password | — |
  * | 0x14 GET_LINK_CFG | — | 10 host,11 port,12 source(0=编译默认,1=NVS) |
  * | 0x15 SET_LINK_CFG | 2:host, 3:port | 4:applied |
+ * | 0x16 PROVISION  | 2:iv(12B), 3:ciphertext(内层TLV+16B tag) | 成功: 10:applied, 11:reboot_required；失败 field3 error |
+ * | 0x17 PROV_KEY_EXCHANGE | 2:client_pub(65B P-256 未压缩) | 成功 field3=server_pub(65B)；失败 field3=error |
  * | 0x30 REBOOT     | — | — （先回响应再重启） |
  * | 0x31 FACTORY_RESET | 2:confirm(必须=1) | — |
  * | 0x40 OTA_BEGIN  | 2:total_size(varint), 3:sha256(hex64), 4:version(可选), 5:confirm(必须=1) | 10:chunk_max, 11:window_bytes, 12:max_image_size, 13:partition_size |
@@ -51,10 +53,16 @@
  *
  * OTA 期间（ops.ota_active()==true，即接收/校验态）除只读查询、OTA_STATUS、
  * OTA_ABORT、AUTH 外，其它管理命令（WIFI_SCAN/WIFI_SET/SET_LINK_CFG/
- * FACTORY_RESET/REBOOT）一律返回 `busy`。
+ * FACTORY_RESET/REBOOT/PROVISION/PROV_KEY_EXCHANGE）一律返回 `busy`。
  *
- * 除 0x01/0x02 外，任何命令在鉴权成功前一律回 `status=1, error="unauthorized"`，
- * 且**不会调用任何 ops**（宿主测试用「ops 调用计数必须为 0」锁定这一点）。
+ * 鉴权/门控：
+ *   - 已配置态：除 0x01/0x02 外，任何命令在鉴权成功前一律回
+ *     `status=1, error="unauthorized"`，且**不会调用任何 ops**；0x16/0x17 仍只在
+ *     已配置态 HMAC 认证后可用（0x17 在已配置态回 already_configured）。
+ *   - 未配置态（device_unprovisioned 回调返回 true）：仅白名单
+ *     GET_INFO(0x10)、WIFI_SCAN(0x12)、PROVISION(0x16)、PROV_KEY_EXCHANGE(0x17)
+ *     可在未认证时调用；其余命令仍回 unauthorized 且不调用 ops。
+ *     device_unprovisioned 为 NULL 时默认按已配置态处理（fail-closed）。
  *
  */
 #ifndef EHOME_BLE_PROTO_H
@@ -94,6 +102,8 @@ extern "C" {
 #define BLE_OP_WIFI_SET        0x13u
 #define BLE_OP_GET_LINK_CFG    0x14u
 #define BLE_OP_SET_LINK_CFG    0x15u
+#define BLE_OP_PROVISION       0x16u
+#define BLE_OP_PROV_KEY_EXCHANGE 0x17u
 #define BLE_OP_REBOOT          0x30u
 #define BLE_OP_FACTORY_RESET   0x31u
 #define BLE_OP_OTA_BEGIN       0x40u
@@ -129,6 +139,8 @@ typedef struct {
     uint8_t  wifi_state;        /* 0 断开 / 1 连接中 / 2 已连接 / 3 失败（wifi_mgr_state_t） */
     uint8_t  link_state;        /* device_link 会话状态 */
     uint32_t nvs_free_entries;
+    /* 21: caps（bit0=支持加密 PROVISION；bit1=当前未配置/可蓝牙配网）。旧固件缺失 */
+    uint32_t caps;
 } ble_info_t;
 
 /** GET_STATUS(0x11) 的 payload 来源。 */
@@ -238,6 +250,42 @@ typedef struct {
      *   实现方应创建任务/定时器异步触发并立即返回 ESP_OK。
      */
     esp_err_t (*factory_reset)(void *ctx);
+
+    /**
+     * PROV_KEY_EXCHANGE(0x17)：未配置态 ECDH P-256 会话建立。
+     * 实现方生成临时密钥对、与 client_pub(65B) 做 ECDH、派生并保存会话密钥，
+     * 写回 server_pub(65B) 与 *server_pub_len；未配置态才调用（调用方已门控）。
+     */
+    esp_err_t (*prov_key_exchange)(void *ctx, const uint8_t *client_pub,
+                                   size_t client_pub_len,
+                                   uint8_t *server_pub, size_t *server_pub_len);
+
+    /**
+     * PROVISION(0x16)：按会话密钥解密内层 TLV、校验并顺序落盘。
+     *
+     * @param request_id    请求 request_id（参与 AAD 的 little-endian 32 位）
+     * @param iv            GCM IV（12 B）
+     * @param ciphertext    内层 TLV 密文 + 16 B tag
+     * @param hmac_session_key 已认证态（authenticated=true）的 HMAC 会话密钥（32 B）；
+     *                     未配置态为 NULL，实现方使用 0x17 建立的 ECDH 会话密钥。
+     * @param authenticated true=已配置态 HMAC 会话；false=未配置态 ECDH 会话
+     * @param applied / reboot_required 成功时回写（失败不重启、可重试）
+     * @param error_code 失败时可选输出协议短码字符串（如 wifi_auth_failed /
+     *        server_tls_failed / apply_failed）；调用方初始化为 NULL，若实现设置
+     *        非 NULL 则响应 field3 直接使用该字符串，否则回落到通用 esp_err 映射。
+     */
+    esp_err_t (*provision)(void *ctx, uint32_t request_id,
+                           const uint8_t iv[12],
+                           const uint8_t *ciphertext, size_t ciphertext_len,
+                           const uint8_t *hmac_session_key, bool authenticated,
+                           bool *applied, bool *reboot_required,
+                           const char **error_code);
+
+    /**
+     * 清除未配置态 ECDH 会话（断开/超时/连接重置时调用）。可 NULL。
+     * 已认证态 HMAC 会话密钥由 ble_auth_reset() 清除。
+     */
+    void (*prov_session_reset)(void *ctx);
 } ble_proto_ops_t;
 
 /* === 响应发送 === */
@@ -257,6 +305,12 @@ typedef struct {
     void *emit_ctx;
     uint32_t auth_timeout_ms;        /* 0 = BLE_PROTO_DEFAULT_AUTH_TIMEOUT_MS */
     uint32_t reassembly_timeout_ms;  /* 0 = BLE_PROTO_DEFAULT_REASSEMBLY_TIMEOUT_MS */
+    /**
+     * 未配置态判定回调：true = 设备尚无有效 ble_auth_key（待蓝牙配网）。
+     * NULL 一律视为 false（已配置态，fail-closed）；ble_mgr_config_t 透传。
+     */
+    bool (*device_unprovisioned)(void *ctx);
+    void *device_unprovisioned_ctx;
 } ble_proto_config_t;
 
 /** 不透明实例（内部含 2 KB 重组缓冲 + 1 KB 发送缓冲）。 */

@@ -344,6 +344,49 @@ func TestEnsureBLEKeyGeneratesPersistsAndRotates(t *testing.T) {
 	}
 }
 
+// 并发首次 EnsureBLEKey 必须原子：所有调用返回同一把 key，数据库仅一行。
+func TestEnsureBLEKeyConcurrentCallsShareSingleKey(t *testing.T) {
+	db := newTestDB(t)
+	mgr, err := NewManager(db, nil, Options{})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	const workers = 16
+	keys := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			keys[idx], errs[idx] = mgr.EnsureBLEKey("node-concurrent")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("EnsureBLEKey worker %d: %v", i, errs[i])
+		}
+		if keys[i] == "" || keys[i] != keys[0] {
+			t.Fatalf("EnsureBLEKey worker %d key = %q, want %q", i, keys[i], keys[0])
+		}
+	}
+	var count int64
+	if err := db.Model(&DeviceBLEAuthKey{}).Where("node_id = ?", "node-concurrent").Count(&count).Error; err != nil {
+		t.Fatalf("count BLE keys: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("device_ble_auth_keys rows = %d, want 1", count)
+	}
+	stored, ok, err := mgr.BLEKey("node-concurrent")
+	if err != nil || !ok || stored != keys[0] {
+		t.Fatalf("stored key = (%q, %v, %v), want %q", stored, ok, err, keys[0])
+	}
+}
+
 func TestImportValidatesBundleAndEpoch(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()

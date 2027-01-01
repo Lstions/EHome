@@ -417,6 +417,27 @@ describe('BleClient 握手与命令', () => {
     await expect(client2.connect()).rejects.toMatchObject({ code: 'auth-failed' })
   })
 
+  it('设备未保存 BLE 鉴权密钥（no_key）：提示在节点页「重新配网」后重试，不再提构建期注入密钥', async () => {
+    const device = new FakeDevice(key, nodeId)
+    device.requestHandler = (opcode, requestId) => {
+      if (opcode === BLE_OPCODES.AUTH_HELLO) return device.err(opcode, requestId, 'no_key')
+      return null
+    }
+    const client = makeClient(device)
+    let caught: unknown
+    try {
+      await client.connect()
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({ code: 'auth-failed', detail: 'no_key' })
+    const message = (caught as Error).message
+    expect(message).toContain('设备未保存 BLE 鉴权密钥')
+    expect(message).toMatch(/恢复出厂|尚未配网/)
+    expect(message).toContain('重新配网')
+    expect(message).not.toContain('构建期注入')
+  })
+
   it('未连接时拒绝管理命令', async () => {
     const device = new FakeDevice(key, nodeId)
     const client = makeClient(device)
@@ -746,7 +767,7 @@ describe('BleClient 握手与命令', () => {
     const client = makeClient(device)
     await client.connect()
     const before = device.written.length
-    await expect(client.setLinkConfig('bad_host', 8883)).rejects.toMatchObject({
+    await expect(client.setLinkConfig('bad host', 8883)).rejects.toMatchObject({
       code: 'invalid-argument',
     })
     await expect(client.setLinkConfig('ehome.example.com', 70000)).rejects.toMatchObject({
@@ -1045,5 +1066,56 @@ describe('BleClient 连接重试状态机与诊断', () => {
     expect(events[0]).toMatchObject({ stage: 'request-device', attempt: 1 })
     expect(events[0].elapsedMs).toBeGreaterThanOrEqual(0)
     expect(events.some((e) => e.stage === 'handshake')).toBe(true)
+  })
+})
+
+describe('BleClient 通知处理器登记与优雅断开（Chrome/BlueZ 重连兼容）', () => {
+  it('支持 setNotificationHandler 的传输层在 connect 前登记处理器且不再重复 subscribe；disconnectGracefully 先 stopNotifications 再 disconnect', async () => {
+    const device = new FakeDevice(key, nodeId)
+    const base = device.asTransport()
+    const calls: string[] = []
+    const subscribeSpy = vi.fn()
+    const transport: BleTransport = {
+      get connected() {
+        return base.connected
+      },
+      get onDisconnect() {
+        return base.onDisconnect
+      },
+      set onDisconnect(value) {
+        base.onDisconnect = value
+      },
+      onStage: null,
+      setNotificationHandler: vi.fn((handler) => {
+        calls.push('set-handler')
+        base.subscribe?.(handler)
+      }),
+      stopNotifications: vi.fn(async () => {
+        calls.push('stop')
+      }),
+      async connect(options) {
+        calls.push('connect')
+        return base.connect(options)
+      },
+      disconnect: () => {
+        calls.push('disconnect')
+        base.disconnect()
+      },
+      write: (packet) => base.write(packet),
+      subscribe: subscribeSpy,
+    }
+    const client = new BleClient({
+      transport,
+      nodeId,
+      authMode: 'provision',
+      authKeyProvider: async () => key,
+    })
+    await client.connect()
+    expect(calls.slice(0, 2)).toEqual(['set-handler', 'connect'])
+    expect(subscribeSpy).not.toHaveBeenCalled()
+    calls.length = 0
+    await client.disconnectGracefully()
+    expect(calls).toEqual(['stop', 'disconnect'])
+    expect(client.state).toBe('disconnected')
   })
 })

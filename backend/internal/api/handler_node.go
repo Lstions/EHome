@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"ehome/backend/internal/drivers"
 	"ehome/backend/internal/models"
 	"ehome/backend/internal/nodemgr"
+	"ehome/backend/pkg/frame"
 	"ehome/backend/pkg/logger"
 
 	"github.com/gin-gonic/gin"
@@ -266,14 +268,82 @@ func registerNodeRoutes(v1 *gin.RouterGroup, db *gorm.DB, nodeMgr *nodemgr.Manag
 			Error(c, http.StatusNotFound, "node not found")
 			return
 		}
+		// factory_reset 严格解析：未提供按 false 保持旧行为；提供则必须是合法布尔值。
+		factoryReset := false
+		if raw, provided := c.GetQuery("factory_reset"); provided {
+			parsed, parseErr := strconv.ParseBool(raw)
+			if parseErr != nil {
+				ErrorWithCode(c, http.StatusBadRequest, "INVALID_QUERY",
+					"factory_reset must be a boolean (true/false/1/0)")
+				return
+			}
+			factoryReset = parsed
+		}
 		nodeIDStr := node.NodeID
-		if err := db.Delete(node).Error; err != nil {
-			Error(c, http.StatusInternalServerError, err.Error())
+		deleteNode := func() bool {
+			if err := db.Delete(node).Error; err != nil {
+				Error(c, http.StatusInternalServerError, err.Error())
+				return false
+			}
+			nodemgr.InvalidateNodeIDCache(nodeIDStr)
+			nodemgr.EmitConfigChange(c, eventBus, nodemgr.CfgChangeNode, nodemgr.CfgActionDelete, nodeIDStr, nodeIDStr)
+			return true
+		}
+		// false/缺省：保持原行为（直接软删除，响应 data=null/message=deleted）。
+		if !factoryReset {
+			if deleteNode() {
+				SuccessMsg(c, nil, "deleted")
+			}
 			return
 		}
-		nodemgr.InvalidateNodeIDCache(nodeIDStr)
-		nodemgr.EmitConfigChange(c, eventBus, nodemgr.CfgChangeNode, nodemgr.CfgActionDelete, nodeIDStr, nodeIDStr)
-		SuccessMsg(c, nil, "deleted")
+		// factory_reset=true：先向在线设备下发 op3 完整恢复出厂（清 WiFi/服务器/密钥）。
+		// 设备已不在线（OfflineDetector 按 last_seen 判定）时不尝试下发：残留的 TCP 半开
+		// session 会让 Publish 表面成功、实际等满 15s 才报未确认；按“离线允许删除节点、
+		// 手动重置设备”的口径直接允许删除并标记 skipped_offline。
+		if node.Status != "online" {
+			if deleteNode() {
+				SuccessMsg(c, gin.H{"deleted": true, "factory_reset": "skipped_offline"}, "deleted")
+			}
+			return
+		}
+		// 离线、无 live session、发布失败、未配置 deviceOps 等非 in-flight 本地错误按离线降级：
+		// 仍允许删除节点并标记 skipped_offline，由用户手动重置设备。
+		outcome, sendErr := nodeMgr.SendDeviceOp(nodeIDStr, frame.DeviceOpFactoryResetFull, 0)
+		if sendErr != nil {
+			if errors.Is(sendErr, nodemgr.ErrDeviceOpInFlight) {
+				ErrorWithCode(c, http.StatusConflict, "DEVICE_OP_IN_FLIGHT",
+					"a device operation is already in flight for this node")
+				return
+			}
+			if deleteNode() {
+				SuccessMsg(c, gin.H{"deleted": true, "factory_reset": "skipped_offline"}, "deleted")
+			}
+			return
+		}
+		switch {
+		case outcome.Acked && outcome.Result == frame.DeviceOpOK:
+			if deleteNode() {
+				SuccessMsg(c, gin.H{"deleted": true, "factory_reset": "performed"}, "deleted")
+			}
+		case outcome.Acked:
+			// 设备明确拒绝：不删除节点，错误码携带设备结果名。
+			ErrorWithCode(c, http.StatusConflict,
+				"device_rejected:"+frame.DeviceOpResultName(outcome.Result),
+				"the device refused the factory reset: "+frame.DeviceOpResultName(outcome.Result))
+		default:
+			// 已送达但未确认：若等待期间节点已被判定离线（例如旧 TCP session 半开残留，
+			// 设备实际已掉线），与“离线时允许删除节点”一致降级为删除 + skipped_offline；
+			// 否则不能确认设备是否已执行，不删除节点并返回 504。
+			var fresh models.Node
+			if err := db.First(&fresh, node.ID).Error; err == nil && fresh.Status != "online" {
+				if deleteNode() {
+					SuccessMsg(c, gin.H{"deleted": true, "factory_reset": "skipped_offline"}, "deleted")
+				}
+				return
+			}
+			ErrorWithCode(c, http.StatusGatewayTimeout, "DEVICE_OP_UNACKED",
+				"the factory reset request was delivered but the device did not acknowledge it; retry to delete if the device is offline")
+		}
 	})
 
 	// Get channels for node

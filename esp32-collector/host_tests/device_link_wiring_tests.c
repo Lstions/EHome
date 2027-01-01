@@ -192,7 +192,7 @@ static void test_coexist_is_guarded_not_just_single_block(void)
           "tls_in_bytes=0 时超单笔界仍应报 CONTIGUOUS");
 }
 
-/* ════════ 4. 构建期 PSK / identity 判定（纯函数，fail-closed）════════ */
+/* ════════ 4. PSK hex（兼容/测试）/ identity 判定（纯函数，fail-closed）════════ */
 static void test_psk_hex_and_identity(void)
 {
     static const char *kKeyHex = "000102030405060708090a0b0c0d0e0f"
@@ -483,6 +483,49 @@ static void test_buf_place_is_only_about_psram(void)
 }
 
 
+/* §13：安全点重载动作判定（纯函数） */
+static void test_reload_action_decide(void)
+{
+    CHECK(devlink_reload_action_decide(false, false, false, true) ==
+              DEVLINK_RELOAD_ACTION_NONE, "no pending -> NONE");
+    CHECK(devlink_reload_action_decide(true, false, false, true) ==
+              DEVLINK_RELOAD_ACTION_RELOAD_NVS,
+          "热生效 reload_nvs 优先（即使无 PSK/有 pending）");
+    CHECK(devlink_reload_action_decide(true, true, true, false) ==
+              DEVLINK_RELOAD_ACTION_RELOAD_NVS, "reload_nvs 优先级最高");
+    CHECK(devlink_reload_action_decide(false, true, false, true) ==
+              DEVLINK_RELOAD_ACTION_REBUILD_CFG, "pending cfg + psk -> rebuild");
+    CHECK(devlink_reload_action_decide(false, true, false, false) ==
+              DEVLINK_RELOAD_ACTION_CLEAR_SESSION, "pending cfg without psk -> clear");
+    CHECK(devlink_reload_action_decide(false, false, true, true) ==
+              DEVLINK_RELOAD_ACTION_REBUILD_CFG, "rebuild pending + psk -> rebuild");
+    CHECK(devlink_reload_action_decide(false, false, true, false) ==
+              DEVLINK_RELOAD_ACTION_CLEAR_SESSION, "rebuild pending without psk -> clear");
+}
+
+/* §13 启动窗口热生效门控：init 之前 reload 是 no-op 成功（NVS 已写，init 会读新配置），
+ * init 之后才因任务未启动/信号量缺失报 INVALID_STATE。 */
+static void test_reload_gate_startup_window(void)
+{
+    CHECK(devlink_reload_gate(false, false, false, false) ==
+              DEVLINK_RELOAD_GATE_OK_NOOP,
+          "link disabled -> reload no-op OK");
+    CHECK(devlink_reload_gate(true, false, false, false) ==
+              DEVLINK_RELOAD_GATE_OK_NOOP,
+          "before init -> reload no-op OK (startup window; init reads new NVS)");
+    CHECK(devlink_reload_gate(true, true, false, false) ==
+              DEVLINK_RELOAD_GATE_INVALID_STATE,
+          "after init but task not started -> INVALID_STATE");
+    CHECK(devlink_reload_gate(true, true, true, false) ==
+              DEVLINK_RELOAD_GATE_INVALID_STATE,
+          "after init but semaphore missing -> INVALID_STATE");
+    CHECK(devlink_reload_gate(true, true, false, true) ==
+              DEVLINK_RELOAD_GATE_INVALID_STATE,
+          "after init but task not started (sem present) -> INVALID_STATE");
+    CHECK(devlink_reload_gate(true, true, true, true) == DEVLINK_RELOAD_GATE_RUN,
+          "after init with task+semaphore -> proceed with reload");
+}
+
 int main(void)
 {
     test_delim_bytes_matches_wire_constants();
@@ -500,6 +543,8 @@ int main(void)
     test_frame_max_payload_boundary_is_accepted();
     test_frame_round_trips_through_the_wire_decoder();
     test_buf_place_is_only_about_psram();   /* task-34 */
+    test_reload_action_decide();            /* task-9 §13 热生效 */
+    test_reload_gate_startup_window();      /* 启动窗口热生效 no-op */
 
     if (s_failures) { printf("device_link_wiring_tests: %d FAILURE(S)\n", s_failures); return 1; }
     printf("device_link_wiring_tests: all checks passed\n");

@@ -132,6 +132,9 @@ type DeviceOp uint8
 const (
 	DeviceOpReboot               DeviceOp = 1 // reboot only
 	DeviceOpFactoryResetKeepConn DeviceOp = 2 // factory reset, keep connectivity/identity
+	// DeviceOpFactoryResetFull 完整恢复出厂：清除 WiFi/服务器/密钥，回到未配置待配网状态。
+	// 删除节点时由 DELETE /nodes/:id?factory_reset=true 下发。
+	DeviceOpFactoryResetFull DeviceOp = 3
 )
 
 // DeviceOp results (wire values -- append only).

@@ -51,19 +51,10 @@ menu "EHome Collector Configuration"
                 menus. Disabled: these EHome BLE application components are
                 compiled out (no ble_mgr/ble_ota sources or objects).
 
-        config EHOME_DEVICE_BLE_AUTH_KEY_HEX
-            string "BLE auth key (32 hex chars = 16 bytes; empty = fail-closed)"
-            default ""
-            help
-                Per-device 16-byte BLE local-management auth key as 32 hex
-                characters (lower/upper case). It must equal the backend's
-                device_ble_auth_keys entry for this device's node_id.
-                Inject the real value at build time via an out-of-repo
-                EXTRA_SDKCONFIG_DEFAULTS file; never commit it and never log it.
-                Empty (default) or malformed => the BLE auth provider reports
-                has_key=false and BLE authentication is fail-closed (no
-                handshake, no crash). This is not provisioned over BLE/TLS in
-                this firmware; no cert_store/NVS/certs partition is read.
+        # ⭐ 2026-12-31：EHOME_DEVICE_BLE_AUTH_KEY_HEX **已删除**。
+        #   16B BLE 鉴权密钥不再构建期注入：由蓝牙配网 PROVISION 写入加密 NVS
+        #   （ble_auth/key key）；未配置时 has_key=false（握手 fail-closed），
+        #   同时设备进入"待蓝牙配网"白名单态。见 ble_auth_key_store.c / main.c。
 
     endmenu
 
@@ -180,12 +171,13 @@ menu "EHome Collector Configuration"
                 Device authentication is TLS 1.3 external PSK only. The device
                 has no CA, client certificate, private key, cert_store or
                 certs partition; nothing is read from NVS/certs for device
-                identity. The PSK and identity (node_id) come from
-                CONFIG_EHOME_DEVICE_LINK_PSK_HEX injected at build time and
-                must match the backend's /certs/link-psk.keys entry.
-                If the PSK is empty/malformed or node_id is invalid the link
-                does not initiate a TLS connection (fail-closed, local config
-                error). SNTP remains optional for logging/time grading.
+                identity. The PSK and identity (node_id) come from encrypted
+                NVS (namespace link_psk / key psk) written by the BLE
+                provisioning PROVISION command, and must match the backend's
+                /certs/link-psk.keys entry. If the PSK is missing/corrupt or
+                node_id is invalid the link does not initiate a TLS connection
+                (fail-closed, local config error). SNTP remains optional for
+                logging/time grading.
 
         config EHOME_DEVICE_LINK_HOST
             string "Backend host (SNI)"
@@ -264,19 +256,10 @@ menu "EHome Collector Configuration"
                 never chose.  Set it explicitly per deployment.
                 Examples: "pool.ntp.org", "ntp.aliyun.com".
 
-        config EHOME_DEVICE_LINK_PSK_HEX
-            string "Device link PSK (64 hex chars = 32 bytes; empty = no connection)"
-            depends on EHOME_DEVICE_LINK_ENABLED
-            default ""
-            help
-                Per-device 32-byte external PSK as exactly 64 hex characters
-                (lower/upper case, no prefix/whitespace). It is the TLS 1.3
-                external PSK for this device and must match the backend's
-                /certs/link-psk.keys entry for the same identity (node_id).
-                Inject the real value at build time via an out-of-repo
-                EXTRA_SDKCONFIG_DEFAULTS file; never commit it and never log it.
-                Empty (default) or malformed => no TLS connection is initiated
-                (fail-closed, local config error; no cert/TLS1.2 fallback).
+        # ⭐ 2026-12-31：EHOME_DEVICE_LINK_PSK_HEX **已删除**。
+        #   32B 设备链路 PSK 不再构建期注入：由蓝牙配网 PROVISION 写入加密 NVS
+        #   （link_psk / psk）；读取失败/缺失时 device_link_wiring 不发起 TLS 连接
+        #   （fail-closed）。见 components/link_psk。
 
         # ⭐ 2026-10-08（§194）：EHOME_DEVICE_LINK_MQTT_FALLBACK **已删除**。
         #   MQTT 已彻底移除（用户明令）⇒ 不存在"兜底给谁"这个问题。

@@ -1,7 +1,7 @@
 # EHomeSystem 文档中心
 
 > **版本**: v3.4（v3.3 已交付 + v3.4 已落地：时序化 5/5 / 告警引擎 3/4 / Redis 退役 4/4）
-> **更新**: 2026-12-31（鉴权增强与公网安全方案文档同步）
+> **更新**: 2027-01-01（蓝牙配网评审问题修复：删除后重新添加闭环、配网中断/会话释放、WiFi 重连定时器、错误映射与前端共享化；删除节点同步恢复出厂、配网失败重试修复、蓝牙配网流程修正与添加节点交互同步）
 > **规范**: [规范/文档规范.md](规范/文档规范.md) — 所有文档的命名/目录/状态强制约束
 > **术语基准**: [设计/术语表.md](设计/术语表.md)
 
@@ -26,6 +26,31 @@
 | [archive/](archive/) | 历史归档（已取代/已实施，不再更新） | 已过时 |
 
 ## 变更清单
+
+### 2027-01-01（**蓝牙配网评审问题修复** —— 已实施，未提交）
+
+- **文档**：[设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md](设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md) 新增 §16（评审问题修复：软删重加语义、配网中断/会话释放、WiFi 重连定时器、启动窗口热生效、超时预算、op3 ACK 失败重启、错误映射、前端共享化与接口清理）；[验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md](验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md) 新增 §11；接口与部署配置未变。
+- **修复**：删除节点（软删除+op3 恢复出厂）后可再次通过「添加节点」配网同一设备（配网存在性只认活跃节点，Hello 复活采用本次会话名称）；配网下发中禁止关闭弹窗并以操作代际隔离旧续体，会话仅在确认未生效时自动释放（disconnected/timeout 结果不确定不释放）；WiFi 自动重连移入 esp_timer 不再阻塞事件循环，候选校验/存储 RAM 失败 fail-closed，关联状态修复 ignore-leave；链路 init 前热生效视为 no-op（init 读取新 NVS）；探针等待 9s（总预算 41s<45s）并在任务内清零 PSK；op3 ACK 失败仍重启；回滚快照逐步校验；EnsureBLEKey 单进程互斥；factory_reset 非法值 400；复用会话保留名称；遗留 claim 接口清理；前端错误映射按 error.code 分流并补 bad_tag 等短码，NodeProvisioningDialog/useNodeProvisioning 迁至 components/node 与 composables，BluetoothManage 开弹窗前静默断开。
+- **验证**：后端定向 `go test`（含 -race）全过、vet 与 CGO=0 构建通过；前端 typecheck、定向 14 文件 448 测试、全量 3396 passed / 1 skipped（仅 2 个既有无关失败）；固件宿主 116/116、s3p-n16 构建/内存门禁/包自检 PASS（artifact sha256 `e11a0506…`），`pack_firmware.py --verify` OK。**沙箱部署与真实操作复验**（`.dsbx-evidence/fix-verify/REPORT.md`）：最新后端/前端部署到 user-verify 沙箱，后端真实 API/DB/TLS1.3-PSK Hello 74/74、前端部署/静态/HTTPS 40/40、USB S3 刷入新固件并联动修复后会话接口的真机失败路径 31/31 PASS（新 ELF `82666f10…`、错误 WiFi 13.0s `wifi_connect_timeout`、不落盘/不重启/caps=3、NVS 差异 33B 仅启动计数、明文 0）；用户提供 WiFi 后完成真机成功配网闭环 28/28 PASS（11.0s 热生效不重启、Hello 上线复活软删节点并采用新名称、HMAC caps=1、在线删除 0.1s `performed` 并重启回 caps=3）。**Chrome/BlueZ 重连通知兼容修复**（验证记录 §14）：前端每次连接先 `stopNotifications` 再 `startNotifications`、监听提前到订阅前、断开优雅清理、GET_INFO 首包超时自动重连重试最多 3 次；typecheck、定向 164 测试、全量 3402 passed / 1 skipped（仅 2 个既有无关失败）与构建部署通过。未验证：Chrome 实机复验（刷新新构建后尚未触发配网）、离线已配置设备上的 WiFi 重连定时器真机行为、op3 ACK 发送失败仍重启的真机路径。
+
+### 2027-01-01（**删除节点同步恢复出厂与配网失败重试修复** —— 已实施，未提交）
+
+- **文档**：[设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md](设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md) 新增 §15；[验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md](验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md) 新增 §10；[设计/节点.md](设计/节点.md) 补删除节点/恢复出厂与 0x22/0x23 协议要点；[设计/节点页面-功能需求与业务逻辑-2026-11-19.md](设计/节点页面-功能需求与业务逻辑-2026-11-19.md) §3.6/§3.7/G7、[操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md](操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md) §3.3 与沙箱 RUNBOOK 同步。
+- **配网重试修复**：前端 `ProvisioningSession.provision` 任意失败（含校验/设备逐环节校验/`applied=false`）都清空缓存的已选蓝牙设备，弹窗同步清空已选并提示重新点击「选择蓝牙设备」再试（保留表单输入），不再复用失效 Web Bluetooth 句柄导致 GATT 连接失败；固件 `on_wifi_state_cb` 增加 `WIFI_MGR_DISCONNECTED → LED_STATE_WIFI_NO_CREDS` 并在未配置首启补一次回调，修复失败后 LED 红/青残留。
+- **删除节点恢复出厂**：固件新增 `DEVICE_OP_FACTORY_RESET_FULL = 3`（复用 6 项出厂白名单 `wifi_cfg/config/ota/link_cfg/link_psk/ble_auth`，擦除→ACK→重启；op2 保留连通性语义不变）；后端 `pkg/frame` 增加 op3 编解码，`DELETE /api/v1/nodes/:id?factory_reset=true` 在线先下发 op3 等 ACK（OK 才软删除并返回 `performed`）、离线允许删除返回 `skipped_offline`、设备拒绝/在途/未确认返回错误且不删除，旧无参数 DELETE 兼容；前端删除确认/成功/离线警告/错误映射同步（超时 20s）。
+- **验证**：后端 `go test ./pkg/frame ./internal/nodemgr ./internal/api ./cmd/server` 全过、CGO=1 构建通过；固件宿主 `ctest` 116/116 PASS（排除既有 bus_dma_tests），s3p-n16 构建/包自检 PASS（app `929cb1ba…`、ehfw `bc3fee04…`）；前端 `pnpm typecheck`、定向 645 测试、全量 3375 passed / 1 skipped（仅既有 2 个无关失败）、`pnpm build` 通过；沙箱 API/静态 35/35 PASS（离线删除 `skipped_offline`、旧 DELETE 兼容、旧 device-claims 404、构建无“手动注册”）；新固件已刷 USB S3（ELF `457820af…`，未配置 `caps=3`），后端已替换并重启就绪，DB/PSK 清零。未验证：真实浏览器“失败→重选设备→重试成功”交互与在线删除恢复出厂真机闭环（本机无 WiFi AP；由后端/固件单测覆盖分支），需用户实机复验。后续实机删除暴露 504：固件 ACK 后立即复位导致 0x23 未发出、后端未按离线状态降级；已修正（固件复位前等待 1000ms；后端离线状态直接删除 `skipped_offline`、未确认后重查离线也降级）并重建刷机（app `3a5a4e49…`、ELF `44093115…`），后端新增 2 个回归测试、沙箱 API/静态 35/35。未提交。
+
+### 2027-01-01（**节点页“添加节点”弹窗与认领概念移除** —— 已实施，未提交）
+
+- **文档**：[设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md](设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md) 新增 §14（添加节点交互、设备接入页/待配网管理移除、内部短时添加会话）；[验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md](验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md) 新增 §9；[操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md](操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md)、[操作/ESP32刷机指南.md](操作/ESP32刷机指南.md)、[操作/部署-容器与非容器-2026-12-31.md](操作/部署-容器与非容器-2026-12-31.md)、[设计/数据库表清单与数据字典.md](设计/数据库表清单与数据字典.md)、[设计/节点.md](设计/节点.md) 与沙箱 RUNBOOK 同步。
+- **实现**：节点列表页主按钮改为「添加节点」，点击打开弹窗（不再有“设备接入”页/菜单/路由与待配网列表、角标、取消操作）；弹窗打开即调用 `GET /api/v1/device-provisioning/defaults` 预填当前 `device.public_host/public_port` 作为服务器地址/端口，可修改。添加成功等待 Hello 节点出现并刷新列表；失败显示步骤与错误短码、保留输入与 WiFi 密码可直接重试。后端新增 `GET /api/v1/device-provisioning/lookup`、`POST /api/v1/device-provisioning/sessions`、`DELETE /api/v1/device-provisioning/sessions/:id`，移除全部对外 `/api/v1/device-claims*` 路由；`device_claims` 表仅作短时内部添加会话（Hello 消费名称、失败自动释放、TTL 清理）；已有节点改从蓝牙本地管理页「重新配网」打开同一弹窗（`/nodes/:id/provisioning-bundle`）。随后按需求移除节点页“手动注册”入口/弹窗、`useNodeList` 手动提交逻辑与前端 `nodeApi.create`（节点仅通过「添加节点」蓝牙配网后由 Hello 创建；后端 `POST /api/v1/nodes` 保留为兼容/仿真用途，无产品入口）。
+- **验证**：后端 `go test` 相关包全过；前端 typecheck/build 通过，全量 3362 passed / 1 skipped（仅 2 个既有无关失败；并行负载下 3 个 bleClient 超时用例 flake，单文件复跑 43/43 通过；移除手动注册后定向 NodeList 等 39/39 通过，构建 chunk 无“手动注册”/`node-manual-add`）；沙箱 API 34/34、前端构建静态 27/27（70 个 chunk 扫描无旧文案/旧路由/device-claims；白名单保留）、真机新会话失败路径 38/38（错误 WiFi 返回 `wifi_connect_timeout`、不重启、caps=3、NVS 差异 33B 仅启动计数、候选明文 0、无 Node 创建）；最终清理 PSK/BLE key/DB 为空、后端重启就绪、设备未配置 `caps=3`。用户实机 UI 复验（09:52–09:57）：两次尝试失败自动释放会话（无取消认领界面），第三次成功添加 → 设备 Hello → Node 上线 → 随后用户删除节点（证据 `evidence/user-ui-success-20270101.json`）；10:03 已重置为干净未配置 `caps=3`。未验证：真机 409 与 `wifi_auth_failed`/`wifi_no_ip`/`server_*`。未提交。
+
+### 2027-01-01（**设备凭据加密存储与仅蓝牙一键配网（流程修正）** —— 已实施，未提交）
+
+- **文档**：新增 [设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md](设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md)（§13 流程修正：逐环节校验、失败不落盘、热生效不重启）与 [验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md](验证/设备凭据加密存储与蓝牙配网-验证记录-2026-12-31.md)（§8 流程修正真机验证）；[操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md](操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md)、[操作/ESP32刷机指南.md](操作/ESP32刷机指南.md)、[操作/部署-容器与非容器-2026-12-31.md](操作/部署-容器与非容器-2026-12-31.md)、[设计/数据库表清单与数据字典.md](设计/数据库表清单与数据字典.md) 同步。
+- **实现**：首次配网复用单条 `0x16` 加密帧，设备按“参数格式→候选 WiFi（关联并等待 IP，上限 20s）→服务器 host/port + TLS 1.3 PSK 握手探针（8s，不发 Hello、不建 Node）→全部通过才写加密 NVS 并热生效”顺序校验；失败不写配置 NVS、不重启、保持原配置/原 WiFi/旧链路且保留 BLE 连接可重试（未配置仍 `caps=3`，已配置仍 `caps=1`），成功 `applied=1,reboot_required=0` 不重启；错误短码 `wifi_auth_failed`/`wifi_connect_timeout`/`wifi_no_ip`/`server_unreachable`/`server_tls_failed`/`apply_failed`/`invalid_param`；已配置设备同一 GATT 连接升级 HMAC 后重配；前端步骤条/错误映射、失败保留输入与 WiFi 密码、成功不显示重启。候选 WiFi 校验切 `WIFI_STORAGE_RAM`，避免 ESP-IDF 默认 FLASH 存储把候选写入 `nvs.net80211`。
+- **验证**：固件宿主 116/116、s3p-n16 构建/内存门禁/包自检 PASS；前端 typecheck/build 与全量 3390 passed（2 个既有无关失败）；真机 USB S3（30EDA0A9A808）未配置/已配置失败路径均通过（唯一严格 NVS 字节相等检查因 `boot_guard` 每启动写计数不适用，实际差异 66/64B 单页、候选明文 0、旧 key/旧链路保持、不重启、可重试）；TLS-PSK 探针主机侧 18/18。未验证：真机 `wifi_auth_failed`/`wifi_no_ip`/`server_unreachable`/`server_tls_failed` 及成功热生效+Hello（无 WiFi AP/设备到 100.64.0.9 不可达）。未提交。
 
 ### 2026-12-31（**鉴权增强与公网安全方案** —— 已实施，待验收）
 

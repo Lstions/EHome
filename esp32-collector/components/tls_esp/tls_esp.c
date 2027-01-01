@@ -77,8 +77,10 @@ static bool action_is_hard_fatal(tls_action_t a)
     }
 }
 
-void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
+static void *tls_esp_connect_impl(void *io_ctx, bool *hard_fatal,
+                                  tls_esp_probe_result_t *fail_class)
 {
+    if (fail_class != NULL) *fail_class = TLS_ESP_PROBE_OK;
     if (hard_fatal != NULL) *hard_fatal = false;
 
     tls_esp_config_t *cfg = (tls_esp_config_t *)io_ctx;
@@ -86,6 +88,7 @@ void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
         s_stats.connects_failed++;
         s_stats.connects_hard_fatal++;
         if (hard_fatal != NULL) *hard_fatal = true;
+        if (fail_class != NULL) *fail_class = TLS_ESP_PROBE_LOCAL_CONFIG;
         return NULL;
     }
 
@@ -98,6 +101,7 @@ void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
         ESP_LOGE(TAG, "PSK 配置缺失/非法（需 32 字节 PSK + 非空 identity）-> %s（不发起握手）",
                  tls_action_name(a));
         if (hard_fatal != NULL) *hard_fatal = action_is_hard_fatal(a);
+        if (fail_class != NULL) *fail_class = TLS_ESP_PROBE_LOCAL_CONFIG;
         return NULL;
     }
 
@@ -107,6 +111,7 @@ void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
         s_stats.connects_failed++;
         s_stats.connects_soft++;
         ESP_LOGE(TAG, "esp_tls_init 失败（内存？）");
+        if (fail_class != NULL) *fail_class = TLS_ESP_PROBE_OTHER;
         return NULL;   /* 内存类 -> 可重试 */
     }
 
@@ -166,6 +171,10 @@ void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
 
         tls_action_t action = tls_guard_note(time_trusted, f);
         bool hard = action_is_hard_fatal(action);
+        if (fail_class != NULL) {
+            *fail_class = tls_esp_probe_classify(last_error, esp_tls_code,
+                                                 esp_tls_flags);
+        }
 
         s_stats.connects_failed++;
         if (hard) s_stats.connects_hard_fatal++; else s_stats.connects_soft++;
@@ -186,6 +195,7 @@ void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
         esp_tls_conn_destroy(tls);
         s_stats.connects_failed++;
         s_stats.connects_soft++;
+        if (fail_class != NULL) *fail_class = TLS_ESP_PROBE_OTHER;
         return NULL;
     }
     conn->tls = tls;
@@ -194,6 +204,43 @@ void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
     ESP_LOGI(TAG, "TLS 1.3 PSK 连接建立 -> %s:%u (identity=%s)",
              cfg->host, (unsigned)cfg->port, cfg->psk_identity);
     return conn;
+}
+
+void *tls_esp_connect(void *io_ctx, bool *hard_fatal)
+{
+    return tls_esp_connect_impl(io_ctx, hard_fatal, NULL);
+}
+
+void *tls_esp_connect_ex(void *io_ctx, bool *hard_fatal,
+                         tls_esp_probe_result_t *fail_class)
+{
+    return tls_esp_connect_impl(io_ctx, hard_fatal, fail_class);
+}
+
+tls_esp_probe_result_t tls_esp_probe(const tls_esp_config_t *cfg)
+{
+    if (cfg == NULL || cfg->host == NULL) {
+        return TLS_ESP_PROBE_LOCAL_CONFIG;
+    }
+    tls_esp_config_t *c = tls_esp_config_new(cfg);
+    if (c == NULL) {
+        return TLS_ESP_PROBE_OTHER;
+    }
+    bool hard_fatal = false;
+    tls_esp_probe_result_t fail_class = TLS_ESP_PROBE_OTHER;
+    void *conn = tls_esp_connect_ex(c, &hard_fatal, &fail_class);
+    tls_esp_probe_result_t result;
+    if (conn != NULL) {
+        /* 只握手，不读写业务数据；成功后立即关闭。 */
+        tls_esp_close(conn);
+        result = TLS_ESP_PROBE_OK;
+    } else if (fail_class == TLS_ESP_PROBE_OK) {
+        result = TLS_ESP_PROBE_OTHER;
+    } else {
+        result = fail_class;
+    }
+    tls_esp_config_free(c);
+    return result;
 }
 
 int tls_esp_read(void *handle, uint8_t *buf, size_t cap)

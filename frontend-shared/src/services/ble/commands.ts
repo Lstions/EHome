@@ -17,6 +17,9 @@ import {
   BLE_STATUS,
   AUTH_HELLO_REQUEST_FIELDS,
   AUTH_PROOF_REQUEST_FIELDS,
+  BLE_ECDH_PUBLIC_KEY_BYTES,
+  BLE_PROVISION_IV_BYTES,
+  BLE_PROVISION_TAG_BYTES,
   CERT_BEGIN_REQUEST_FIELDS,
   CERT_COMMIT_RESPONSE_FIELDS,
   CERT_DATA_CHUNK_BYTES,
@@ -28,6 +31,10 @@ import {
   FACTORY_RESET_REQUEST_FIELDS,
   INFO_FIELDS,
   LINK_CFG_FIELDS,
+  PROVISION_REQUEST_FIELDS,
+  PROVISION_RESPONSE_FIELDS,
+  PROV_KEY_EXCHANGE_REQUEST_FIELDS,
+  PROV_KEY_EXCHANGE_RESPONSE_FIELDS,
   SET_LINK_CFG_REQUEST_FIELDS,
   SET_LINK_CFG_RESPONSE_FIELDS,
   STATUS_FIELDS,
@@ -41,6 +48,7 @@ import {
   type DeviceInfo,
   type DeviceStatus,
   type LinkConfig,
+  type ProvisionResult,
   type SetLinkConfigResult,
   type WifiAp,
   type WifiScanResult,
@@ -134,6 +142,43 @@ export function encodeSetLinkConfig(requestId: number, host: string, port: numbe
   })
 }
 
+/** 编码 PROV_KEY_EXCHANGE（0x17）：field 2 = 客户端 65B 未压缩 P-256 公钥。 */
+export function encodeProvKeyExchange(requestId: number, clientPublicKey: Uint8Array): Uint8Array {
+  if (
+    clientPublicKey.length !== BLE_ECDH_PUBLIC_KEY_BYTES ||
+    clientPublicKey[0] !== 0x04
+  ) {
+    throw new BleError(
+      'invalid-argument',
+      `ECDH 客户端公钥必须为 ${BLE_ECDH_PUBLIC_KEY_BYTES} 字节未压缩 P-256 公钥（0x04 开头）`,
+    )
+  }
+  return encodeRequest(BLE_OPCODES.PROV_KEY_EXCHANGE, requestId, (writer) =>
+    writer.writeBytes(PROV_KEY_EXCHANGE_REQUEST_FIELDS.clientPublicKey, clientPublicKey),
+  )
+}
+
+/** 编码 PROVISION（0x16）：field 2 = IV(12B)，field 3 = 密文 + 16B tag。 */
+export function encodeProvision(
+  requestId: number,
+  iv: Uint8Array,
+  ciphertext: Uint8Array,
+): Uint8Array {
+  if (iv.length !== BLE_PROVISION_IV_BYTES) {
+    throw new BleError('invalid-argument', `PROVISION 的 IV 必须为 ${BLE_PROVISION_IV_BYTES} 字节`)
+  }
+  if (ciphertext.length < BLE_PROVISION_TAG_BYTES) {
+    throw new BleError(
+      'invalid-argument',
+      `PROVISION 密文至少包含 ${BLE_PROVISION_TAG_BYTES} 字节 GCM tag`,
+    )
+  }
+  return encodeRequest(BLE_OPCODES.PROVISION, requestId, (writer) => {
+    writer.writeBytes(PROVISION_REQUEST_FIELDS.iv, iv)
+    writer.writeBytes(PROVISION_REQUEST_FIELDS.ciphertext, ciphertext)
+  })
+}
+
 export function encodeCertBegin(
   requestId: number,
   totalLength: number,
@@ -185,6 +230,31 @@ export function decodeDeviceInfo(reader: TlvReader): DeviceInfo {
     // 字段 19/20 是方案新增：旧固件不发即 undefined，页面据此禁用 BLE 升级。
     hwProfile: reader.has(INFO_FIELDS.hwProfile) ? reader.getString(INFO_FIELDS.hwProfile, '') : undefined,
     fwElfSha256: reader.has(INFO_FIELDS.fwElfSha256) ? reader.getString(INFO_FIELDS.fwElfSha256, '') : undefined,
+    // 字段 21 是配网能力位：旧固件不发即 undefined，页面据此提示升级（不默认当作 0 静默）。
+    caps: reader.has(INFO_FIELDS.caps) ? reader.getVarint(INFO_FIELDS.caps, 0) : undefined,
+  }
+}
+
+/** 解码 PROV_KEY_EXCHANGE 响应（0x97）：field 3 = 设备 65B 未压缩 P-256 公钥。 */
+export function decodeProvKeyExchange(reader: TlvReader): Uint8Array {
+  const serverPublicKey = reader.getBytes(PROV_KEY_EXCHANGE_RESPONSE_FIELDS.serverPublicKey)
+  if (
+    serverPublicKey.length !== BLE_ECDH_PUBLIC_KEY_BYTES ||
+    serverPublicKey[0] !== 0x04
+  ) {
+    throw new BleError(
+      'protocol-error',
+      `设备返回的 ECDH 公钥非法：期望 ${BLE_ECDH_PUBLIC_KEY_BYTES} 字节未压缩 P-256 公钥，实际 ${serverPublicKey.length} 字节`,
+    )
+  }
+  return serverPublicKey
+}
+
+/** 解码 PROVISION 响应（0x96）：field 10 = applied，field 11 = reboot_required。 */
+export function decodeProvisionResult(reader: TlvReader): ProvisionResult {
+  return {
+    applied: reader.getVarint(PROVISION_RESPONSE_FIELDS.applied, 0) !== 0,
+    rebootRequired: reader.getVarint(PROVISION_RESPONSE_FIELDS.rebootRequired, 0) !== 0,
   }
 }
 
@@ -360,7 +430,7 @@ export function planCertChunks(
 /* === 本地校验（保存前先拒，避免把非法配置写进设备 NVS）=== */
 
 const HOSTNAME_RE =
-  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/
+  /^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$/
 const MAX_HOST_BYTES = 63
 
 function isIpv4(host: string): boolean {
@@ -379,7 +449,7 @@ export function validateLinkHost(raw: string): string | null {
   if (isIpv4(host)) return null
   if (/^[\d.]+$/.test(host)) return 'IPv4 地址不合法（每段需在 0~255 之间）'
   if (!HOSTNAME_RE.test(host)) {
-    return '服务器地址不合法：只允许字母、数字、连字符与点，且不能以连字符开头或结尾'
+    return '服务器地址不合法：只允许字母、数字、下划线、连字符与点，且不能以连字符开头或结尾'
   }
   return null
 }

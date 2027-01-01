@@ -73,7 +73,12 @@ func (w *Writer) Write(event Event) (err error) {
 func containsSensitiveKey(metadata map[string]interface{}) bool {
 	for key, value := range metadata {
 		normalized := strings.ToLower(key)
-		for _, sensitive := range []string{"password", "token", "authorization", "secret"} {
+		// 配网材料相关字段（ble_auth_key/link_psk）整键禁止进入审计；
+		// 裸 "key" 单独按精确匹配，避免把 model_key 这类既有非密钥元数据误杀。
+		if normalized == "key" {
+			return true
+		}
+		for _, sensitive := range []string{"password", "token", "authorization", "secret", "ble_auth_key", "link_psk"} {
 			if strings.Contains(normalized, sensitive) {
 				return true
 			}

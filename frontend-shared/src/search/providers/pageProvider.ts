@@ -5,7 +5,7 @@ import type { SearchItem, SearchProvider } from '../searchTypes'
 
 /**
  * 路径 → 别名表。标题严格取自 NAV_DESTINATIONS.title，别名覆盖旧 8 组关键词与常见口语叫法。
- * 菜单项增删改 path 时这里若漏配，只会少别名兜底，单测会用 title 反查保证 13 项全覆盖。
+ * 菜单项增删改 path 时这里若漏配，只会少别名兜底，单测会用 title 反查保证全部导航项都覆盖。
  */
 export const PAGE_ALIASES: Readonly<Record<string, readonly string[]>> = {
   '/dashboard': ['dashboard', '首页', '总览'],

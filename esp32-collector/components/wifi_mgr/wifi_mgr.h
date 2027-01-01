@@ -1,6 +1,10 @@
 /**
  * @file wifi_mgr.h
- * @brief WiFi Manager - STA mode with auto-reconnect and NVS persistence
+ * @brief WiFi Manager - STA only, auto-reconnect + encrypted NVS persistence.
+ *
+ * 仅 STA：无 SoftAP/配网页、无编译期 WiFi 凭据回退。凭据由蓝牙配网
+ * PROVISION 写入 NVS wifi_cfg；无凭据时 wifi_mgr_start() 只启动 STA 射频
+ * （供 BLE WIFI_SCAN 使用）但不连接，等待配网热生效后连接。
  */
 
 #ifndef WIFI_MGR_H
@@ -69,15 +73,45 @@ int wifi_mgr_get_rssi_dbm(void);
 /* === Credentials (NVS) === */
 bool wifi_mgr_save_credentials(const char *ssid, const char *password);
 bool wifi_mgr_load_credentials(char *ssid, size_t ssid_len, char *password, size_t pwd_len);
-void wifi_mgr_clear_credentials(void);
+/** 清空 WiFi 凭据并取消挂起的自动重连；返回是否确实擦除/提交成功。 */
+bool wifi_mgr_clear_credentials(void);
 bool wifi_mgr_has_credentials(void);
+
+/* === 蓝牙配网候选 WiFi 校验（§13，不先写 NVS） ===
+ *
+ * 用候选 SSID/密码尝试 STA 关联并等待获取 IP（等待上限 20s）。候选与 NVS 当前凭据
+ * 完全相同且当前已连接时直接复用当前连接；失败时若已有旧 NVS 凭据则自动恢复旧
+ * 凭据并重新连接（已配置设备），无旧凭据则断开回待配网态；成功时保留候选连接，
+ * 由 apply 阶段写 NVS 后调用 wifi_mgr_candidate_commit() 提交，或失败时调用
+ * wifi_mgr_candidate_abort() 回滚。NVS 写入始终在 apply 阶段完成。 */
+#define WIFI_MGR_CANDIDATE_TIMEOUT_MS 20000u
+
+typedef enum {
+    WIFI_MGR_CAND_OK = 0,
+    WIFI_MGR_CAND_INVALID_PARAM,   /* SSID 空/超长或密码超长（格式校验应已拦截） */
+    WIFI_MGR_CAND_AUTH_FAILED,     /* 认证/4-way 握手失败 → wifi_auth_failed */
+    WIFI_MGR_CAND_CONNECT_TIMEOUT, /* 未关联/未找到 AP/超时 → wifi_connect_timeout */
+    WIFI_MGR_CAND_NO_IP,           /* 已关联但未获取 IP → wifi_no_ip */
+    WIFI_MGR_CAND_STORAGE_UNSAFE,  /* WiFi 存储未能锁定 RAM（init 切入 RAM 失败）→ fail-closed，不写配置 */
+} wifi_mgr_candidate_result_t;
+
+/** 断开原因是否属于认证/握手失败（供候选分类与宿主测试）。 */
+bool wifi_mgr_reason_is_auth_failure(uint8_t reason);
+
+/**
+ * @brief 候选 WiFi 连接校验（不写 NVS）。
+ * @return WIFI_MGR_CAND_OK 或具体失败分类；失败时已自动恢复旧凭据/待配网态。
+ */
+wifi_mgr_candidate_result_t wifi_mgr_candidate_connect(const char *ssid, const char *password);
+
+/** 应用成功后提交候选连接（保持候选连接，恢复普通自动重连与事件处理）。 */
+void wifi_mgr_candidate_commit(void);
+
+/** 校验/应用失败回滚：恢复旧 NVS 凭据并重连；无旧凭据则断开回待配网态。 */
+void wifi_mgr_candidate_abort(void);
 
 /* === Callbacks === */
 void wifi_mgr_register_state_cb(wifi_mgr_state_cb_t cb, void *ctx);
-
-/* === Provisioning === */
-void wifi_mgr_start_provisioning(void);
-void wifi_mgr_stop_provisioning(void);
 
 #ifdef __cplusplus
 }

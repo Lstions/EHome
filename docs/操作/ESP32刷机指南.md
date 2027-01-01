@@ -3,6 +3,7 @@
 > **状态**: 已实现
 > **版本**: v2.0
 > **日期**: 2026-12-22
+> **2026-12-31 更新**：仅蓝牙一键配网、通用镜像、HMAC 加密 NVS、移除 SoftAP 与编译期 PSK/BLE key/WiFi 凭据；旧明文 NVS 升级必须现场擦 NVS
 > **关联**: [../发布/README.md](../发布/README.md) | [../设计/ESP32固件架构.md](../设计/ESP32固件架构.md) | [../设计/固件OTA.md](../设计/固件OTA.md) | [../设计/节点.md](../设计/节点.md)
 
 本指南覆盖 ESP32 采集器固件从构建、GitHub Actions 出货、平台上传到 USB 烧录与现场验证的操作流程。设备到平台的后端地址是编译期常量，构建前必须提供真实地址；档位列表、烧录工具和发布工作流都以同一份档位目录为准。
@@ -21,6 +22,8 @@
 | `s3p-n16` | ESP32-S3 | 16 MB | 是 | 开 |
 
 档位目录唯一来源是 `backend/internal/deviceprofile/profiles.json`，可用 `python3 esp32-collector/tools/profile_catalog.py list` 查看。默认 BLE 来自目录的 `ble_default`；构建时可用 `EHOME_BLE=0` 或 `EHOME_BLE=1` 覆盖，`s3-*` 没有 BLE 片段（`EHOME_BLE=1` 会报错），`all` 同样不接受 `EHOME_BLE=1`。
+
+**自 2026-12-31（凭据入加密 NVS + 仅蓝牙配网）起**，固件不再编译期注入 PSK、BLE 鉴权 key 或 WiFi 凭据：没有 BLE 的 `s3-n8`/`s3-n16` 无法完成首配网，不能再作为新设备固件发放；BLE 配网支持的档位为 `c6-*` 与 `s3p-*`（`s3-*` 需先补 BLE defaults 并完成真机内存验证，否则应下架或不构建）。
 
 ### 1.2 工具链与串口
 
@@ -46,7 +49,7 @@
 
 ### 3.1 编译期后端地址（必须提供真实值）
 
-- `CONFIG_EHOME_DEVICE_LINK_HOST` / `CONFIG_EHOME_DEVICE_LINK_PORT` 是编译进固件的出厂默认连接地址；默认值要重新构建才能改变（支持 BLE 的档位可在现场通过 BLE 本地管理改写并持久化到 NVS）。Kconfig 默认值 `192.0.2.1` 属 RFC 5737 TEST-NET-1 占位地址，用它构建出的固件无法连接后端，只能视为不可用产物。
+- `CONFIG_EHOME_DEVICE_LINK_HOST` / `CONFIG_EHOME_DEVICE_LINK_PORT` 仍保留为编译期出厂默认连接地址；**首次蓝牙配网时由 `PROVISION` 下发的 `link_host`/`link_port` 写入 NVS `link_cfg` 并优先使用**（材料来自后端 `device.public_host`/`device.public_port`）。Kconfig 默认值 `192.0.2.1` 属 RFC 5737 TEST-NET-1 占位地址；构建仍应提供真实值，占位固件在缺省回退时无法连接后端，只能视为不可用产物。
 - GitHub Actions 固件工作流强制校验仓库变量，校验失败直接中止，不会产出指向无效地址的固件：
   - `EHOME_DEVICE_LINK_HOST` 必填，只裁剪首尾空白并拒绝内部空白；必须是 IPv4 或域名，总长 ≤63 字节，不能带端口，不接受 IPv6。域名以点分段，每段 1..63 字符，只允许 `A-Za-z0-9_-`，段首尾不能是 `-`，不能有空段（连续点或首尾点都拒绝）。`0.0.0.0`、`127.0.0.0/8`、`localhost`、RFC 5737 TEST-NET-1/2/3 网段（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）均拒绝。
   - `EHOME_DEVICE_LINK_PORT` 省略时默认 `8443`，必须是 1–65535 的整数。
@@ -62,6 +65,8 @@ export EXTRA_SDKCONFIG_DEFAULTS="$PWD/.fwbuild-conf/prod_host.defaults"
 ```
 
 `.fwbuild*` 已在 `.gitignore` 中排除。带 `EXTRA_SDKCONFIG_DEFAULTS` 构建时脚本会删除该档位的派生 `sdkconfig` 并按默认值链重新生成；要改后端地址就带上真实文件重新构建，并在构建后用 `CONFIG_EHOME_DEVICE_LINK_HOST/PORT` 核对 `esp32-collector/build/<profile>/sdkconfig`。
+
+- **不再注入设备凭据**：`CONFIG_EHOME_DEVICE_LINK_PSK_HEX`、`CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX` 与 `CONFIG_COLLECTOR_WIFI_SSID/PASSWORD` 已删除；同一档位固件对所有设备通用，PSK/BLE key/WiFi 凭据由蓝牙配网下发（禁止再往镜像/defaults 里塞设备密钥）。
 
 ### 3.2 构建命令
 
@@ -139,6 +144,7 @@ esp32-collector/dist/<version>/
 - 兼容闸门按硬件档位判定：节点 `hw_profile` 与固件 `profile` 不匹配、节点档位来源为 `unknown`/`mismatch` 等硬件类不匹配不可 `force`，`mismatch` 需现场重刷正确档位；只有“非升级方向”和“低于最低可升级版本”两条可带原因 `force` 并留审计。
 - **BLE 本地升级**（前端 BLE 升级页）发送的是含合法 `EHOMEID1` 身份块的裸应用 `.bin`，不是 `.ehfw`；不升级 bootloader/分区表、无断点续传、不写平台升级历史。仅默认启用 BLE 的档位（`c6-*`、`s3p-*`）可用，`s3-*` 没有 BLE；设备固件缺少 `hw_profile`（旧固件）时禁止 BLE 升级，需先通过平台 HTTP OTA 升级到支持档位校验的版本。BLE 允许同版本重刷与降级，但界面要求显式确认。
 - 新板首次烧录、设备无法联网恢复、bootloader 升级、硬件档位 `mismatch` 修复、需要明确降级时，用 §6 的 USB 烧录。
+- **升级到加密 NVS 固件（2026-12-31 起）**：旧固件的明文 NVS（WiFi 连接凭据/link_cfg）在 NVS 加密开启后不可读，**不能通过 OTA 或保留 NVS 的 USB 重刷无损迁移**；必须现场 USB 擦除 NVS 分区（或 `--erase` 整片擦除）后重新蓝牙配网。OTA 到该固件同样会因旧明文 NVS 不可读而降级，现场升级前需评估。
 
 ## 6. USB 烧录
 
@@ -155,7 +161,7 @@ python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root e
 - `--build-root` 的默认值是 `esp32-collector/build`（也可用 `BUILD_ROOT` 环境变量），工具在其下找 `<profile>/`。用下载的 artifact 时改为 `<解压目录>/factory/<version>`。
 - 其他参数：`--port` 指定串口（省略时自动探测）；`--baud` 烧录波特率；`--monitor N` 烧录后抓 N 秒启动日志并判定 `BOOT_OK`/`BOOT_FAIL`（可加 `--no-reset`）；`--erase` 烧录前执行整片擦除。
 - **烧录前校验（`--dry-run` 也执行）**：镜像文件齐全且非空；`flash_args` 声明的 flash 容量与档位一致；最终 `ehome_collector.bin` 的身份块 `EHOMEID1` 与档位、`sdkconfig`、镜像头版本一致（复用打包器 `gate_bin`）。真实烧录前还会用 esptool 读取实际的芯片型号与 Flash 容量，必须与档位匹配，否则拒绝烧录。
-- **NVS 保留**：默认不做整片擦除，只按镜像清单写入；NVS 中的 Wi-Fi 凭据/配置/链路设置保留，`certs` 分区不再使用但默认不读写、不擦除；只有显式 `--erase` 才会整片擦除，之后需要重新配网（链路 PSK 与 BLE 鉴权密钥为构建期注入，无需下发证书）。
+- **NVS 保留与迁移**：默认不做整片擦除，只按镜像清单写入；已启用加密 NVS 的设备再次刷写通用镜像会保留 Wi-Fi/服务器配置与密钥（需与板上 eFuse HMAC key 匹配）。但从旧明文 NVS 固件升级或给已有旧 NVS 数据的板子刷本轮固件时，**必须先擦除 NVS 分区**（按分区表确认偏移/大小，常见 16MB/8MB 档位为从 `0x9000` 起 `0x4000`；最省事是 `--erase` 整片擦除），否则启动后旧 NVS 不可读、设备无法配网；擦除后需在节点页「添加节点」重新蓝牙配网。`certs` 分区已不再使用，默认不读写、不擦除；PSK 与 BLE 鉴权 key 由配网材料下发，不再构建期注入。
 - 退出码：`0` 成功；`1` 运行期错误（esptool 失败、串口打开失败等）；`2` 参数或校验错误（档位非法、缺镜像、芯片/容量不匹配、身份块不符、档位目录读取失败等）；`3` `--monitor` 判定 `BOOT_FAIL`。
 - 工具不依赖 `PATH` 中的 esptool，改用选定 Python 的 `-m esptool`；无法找到带 esptool 的解释器时会给出明确错误，按 §1.2 设置 `IDF_PYTHON_ENV_PATH`。
 
@@ -163,15 +169,15 @@ python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root e
 
 ### 7.1 配网与恢复出厂
 
-- 首次上电没有 Wi-Fi 凭据：设备自启 SoftAP 与 HTTP 配网页，提交后凭据写入 NVS；之后自动重连。
-- 支持 BLE 的档位（默认 `c6-*`/`s3p-*`）提供 BLE 本地管理：可配置 Wi-Fi、读写服务器 host/port（写入 NVS，缺省回退编译期默认）、重启与恢复出厂；纯 PSK 固件不再提供证书上传/推送 UI 与命令。
-- 恢复出厂：**BOOT 键长按 5 秒**（S3 GPIO0 / C6 GPIO9）清除 NVS 并重启（含 Wi-Fi 凭据与同步元数据）。
-- 现场改过服务器 host/port 的 BLE 配置会持久化；重新烧录默认不会清除 NVS，只有 `--erase` 或恢复出厂会清掉。
+- **仅蓝牙一键配网**（2026-12-31 起，无 SoftAP/WiFi 热点/网页配网）：刷入通用镜像后首启广播 BLE `EHome-<node_id>`；登录平台后在节点列表页点击「添加节点」打开弹窗：选择该蓝牙设备，填写节点名称、WiFi SSID/密码与服务器地址/端口（默认当前服务器配置，可修改）后点击「添加节点」；后端创建内部添加会话并下发配网材料（BLE key、PSK、host/port），Web/APP 通过 ECDH/HMAC 会话加密下发 WiFi SSID/密码、服务器 host/port、PSK 与 BLE 鉴权 key；设备逐环节校验（参数 → 候选 WiFi 关联并获取 IP → 服务器 TLS 1.3 PSK 握手探针）全部通过后才写入加密 NVS 并热生效（不重启），连上 WiFi 后以 TLS 1.3 PSK 上报 Hello，节点自动出现在节点列表（名称生效）；校验失败不落盘、不重启、原配置保持，输入保留可直接重试，无待配网/取消认领操作。
+- 已配置设备使用 BLE 本地管理需 HMAC 握手（BLE 鉴权 key 已存 NVS）；重置后的设备回到未配置 ECDH 配网流程。节点列表页提供「添加节点」主入口；已有节点可在节点详情→蓝牙本地管理页点「重新配网」。添加失败时前端自动释放本次内部会话，无待配网列表/取消认领操作；未上线的内部会话由服务端 TTL 自动清理。
+- 恢复出厂：**BOOT 键长按 5 秒**（S3 GPIO0 / C6 GPIO9）或已认证的 BLE `FACTORY_RESET` 清除 NVS 白名单 6 个命名空间（`wifi_cfg`/`config`/`ota`/`link_cfg`/`link_psk`/`ble_auth`）并重启；eFuse 中的 NVS 加密 key 与 `certs` 分区保留；后端 Node/BLE key/PSK 不自动删除。重置后需重新蓝牙配网。
+- 现场配网写入的 WiFi/服务器 host/port 与各类密钥均持久化在加密 NVS；重新烧录默认不清 NVS，只有 `--erase`、擦 NVS 或恢复出厂会清掉。NVS 加密要求 eFuse `BLOCK_KEY0` 为 HMAC key（首启自动烧写，不可逆）；`BLOCK_KEY0` 被占用或旧明文 NVS 未擦时设备不可配网。
 
 ### 7.2 上线验证
 
 1. LED 状态灯：不同颜色/快闪代表启动、连接、OTA、异常等阶段，按固件 RGB 状态机对照。
-2. Wi-Fi：设备获得 IP（SoftAP 配网页或日志）。
+2. Wi-Fi：设备通过 BLE 配网写入的 STA 凭据获得 IP（串口/系统日志可见连接结果）。
 3. Hello 握手：平台节点列表出现该节点并显示 online；Hello 上报固件版本与硬件档位/Flash/PSRAM/ELF 摘要（新固件字段 10–13）。
 4. 数据：配置总线/通道与边缘设备后，节点数据面板有数据。
 5. 心跳：StatusReport 约 1 秒一次；服务端 3 秒无心跳判离线（检测 tick 1 秒），最坏可见离线时延约 5 秒。
@@ -192,7 +198,10 @@ python3 esp32-collector/tools/flash_firmware.py --profile s3p-n16 --build-root e
 | Release 已存在 | 工作流拒绝覆盖 `fw-vX.Y.Z` 并失败；提升根 `VERSION` 后打新 tag 重新发布，不复用旧 tag |
 | 本地或 CI 报构建目录配置了另一个 ESP-IDF 或 Python | 删除对应档位的构建目录（`rm -rf esp32-collector/build/<profile>`）或换新的 `BUILD_ROOT`，并统一使用 ESP-IDF v6.1.1 |
 | ccache 警告 `ccache not found on PATH; using IDF_CCACHE_ENABLE=0 for this build` | 本次自动回退为不使用 ccache，构建可继续；安装 ccache 后可恢复；需要彻底关闭时显式设置 `IDF_CCACHE_ENABLE=0` |
-| 固件烧录后一直连不上平台 | 检查 `build/<profile>/sdkconfig` 的 `CONFIG_EHOME_DEVICE_LINK_HOST/PORT`；本地构建必须用真实 `EXTRA_SDKCONFIG_DEFAULTS`，`192.0.2.1` 占位固件不可用；工作流构建需先配置仓库变量。支持 BLE 的档位可在现场通过 BLE 本地管理改 host/port |
+| 固件烧录后一直连不上平台 | 确认已完成蓝牙配网并通过逐环节校验（节点页添加节点→配网→已生效）；检查后端 `device.public_host/public_port` 是否为设备可达的链路地址；确认 `config.yaml` 的 `psk_file` 与设备配网拿到的 PSK 一致；旧明文 NVS 未擦或 eFuse `BLOCK_KEY0` 被占用时先擦 NVS 再刷；BLE 配网支持档位为 `c6-*`/`s3p-*` |
+| 蓝牙配网提示 `wifi_auth_failed`/`wifi_connect_timeout`/`wifi_no_ip`/`server_unreachable`/`server_tls_failed`/`apply_failed` | 按错误码检查 WiFi 密码/覆盖与 AP DHCP、服务器 host/port 可达性与防火墙、服务器 PSK/TLS 1.3 配置；失败不会写入设备配置也不会重启，修正后在同一连接直接重试 |
+| 刷入后启动日志显示 NVS 初始化失败/设备无法配网 | 旧明文 NVS 未擦、`BLOCK_KEY0` 被其他用途占用或 eFuse HMAC key 不匹配：USB 擦除 NVS 分区（或 `--erase` 整片擦除）后重刷通用镜像，再在节点页「添加节点」蓝牙配网；正常日志应出现 `NVS ready: encrypted (HMAC key protection, eFuse auto-provisioned if empty)` |
+| 节点页「添加节点」发现不了/不能配网 | 确认档位为 `c6-*` 或 `s3p-*`（`s3-n8`/`s3-n16` 无 BLE，不能首配网）；确认固件 `GET_INFO` 上报 `caps` bit0/bit1；已配置设备可在节点详情→蓝牙本地管理页点「重新配网」（同一 GATT 连接 HMAC 握手），无需先恢复出厂；恢复出厂后回未配置态走 ECDH 首次配网；确认浏览器支持 Web Bluetooth 且蓝牙适配器可用 |
 | 烧录工具退出码 2（参数或校验错误） | 核对 `--profile` 是否在六档位列表中、`--build-root` 是否指向包含 `<profile>/` 的目录、构建产物是否齐全、flash 容量是否与档位一致；身份块不符时按提示检查 profile 与 sdkconfig |
 | 身份块校验失败（`EHOMEID1` 缺失/不一致） | `ehome_collector.bin`、`sdkconfig` 与档位必须来自同一次构建；下载的 `factory/<version>/<profile>/` 含 `sdkconfig`，不要混用不同构建的 sdkconfig/镜像，重新构建或重新下载 |
 | 找不到带 esptool 的 Python 解释器，或监控提示 pyserial 不可用 | 先 source ESP-IDF 的 `export.sh` 或设置 `IDF_PYTHON_ENV_PATH` 指向 IDF 的 Python 环境；确认该环境已装 esptool 与 pyserial |

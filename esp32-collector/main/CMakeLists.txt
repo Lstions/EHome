@@ -39,8 +39,8 @@ idf_component_register(SRCS "main.c"
                        esp_app_format
                        bus_worker bus_manager log_stream gpio_ctrl pwm_ctrl periph_owner
                        esp_driver_dma netpolicy report_stats
-                       # 服务器连接信息运行期配置。BLE 本地管理组件在注册后按开关显式链接（见下）。
-                       link_cfg esp_wifi
+                       # 服务器连接信息运行期配置 / 设备链路 PSK 加密 NVS / 蓝牙配网落盘。
+                       link_cfg link_psk device_provisioning esp_wifi
                        LDFRAGMENTS "linker.lf")
 
 # ESP-IDF 6 在生成 sdkconfig 之前会先用脚本模式做组件依赖早展开，那时

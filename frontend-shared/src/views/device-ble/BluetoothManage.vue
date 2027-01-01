@@ -248,12 +248,19 @@
         <div class="ble-actions">
           <el-button :loading="busy === 'reboot'" :disabled="!connected || otaActive" data-test="ble-reboot" @click="handleReboot">重启设备</el-button>
           <el-button type="danger" :loading="busy === 'factory'" :disabled="!connected || otaActive" data-test="ble-factory-reset" @click="handleFactoryReset">恢复出厂</el-button>
+          <el-button :loading="resolvingProvisioning" :disabled="!nodeId.trim() || otaActive || resolvingProvisioning || busy !== ''" data-test="ble-reprovision-entry" @click="openReprovisionDialog">重新配网</el-button>
         </div>
         <p class="ble-hint">
-          恢复出厂只清业务配置（WiFi、服务器地址等），保留 BLE 鉴权密钥与固件内链路 PSK；旧证书固件的证书槽也不清除。
+          恢复出厂会清除设备的 WiFi、服务器地址、链路 PSK 与 BLE 鉴权密钥并重启设备；重启后需重新配网（可在节点页「添加节点」或本页「重新配网」）。固件与 eFuse 密钥保留；旧证书固件的证书槽也不清除。
         </p>
       </el-card>
     </div>
+
+    <NodeProvisioningDialog
+      v-model="reprovisionDialogVisible"
+      mode="reprovision"
+      :node-id="reprovisionNodeId"
+    />
   </div>
 </template>
 
@@ -261,9 +268,11 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHeader from '@/components/common/PageHeader.vue'
+import NodeProvisioningDialog from '@/components/node/NodeProvisioningDialog.vue'
 import FirmwareUpgrade from './components/FirmwareUpgrade.vue'
 import feedback from '@/utils/feedback'
 import { isBleAuthKeyHex, nodeBleAuthKeyApi } from '@/api/nodeBleAuthKey'
+import { nodeApi } from '@/api/node'
 import { useDeviceProfileStore } from '@/stores/deviceProfile'
 import {
   chipPlatformText,
@@ -280,6 +289,7 @@ import {
   detectBleEnvironment,
   encodeCertBundle,
   fromHex,
+  parseNodeIdFromDeviceName,
   type BleAuthKeyMaterial,
   type BleClient,
   type BleConnectionState,
@@ -311,6 +321,9 @@ const deviceName = ref('')
 const fragmentBytes = ref(20)
 const authenticated = ref(false)
 const busy = ref('')
+const resolvingProvisioning = ref(false)
+const reprovisionDialogVisible = ref(false)
+const reprovisionNodeId = ref('')
 const otaActive = ref(false)
 const lastError = ref('')
 const lastDiagnostic = ref<BleDiagnostic | null>(null)
@@ -558,10 +571,14 @@ async function handleConnect(): Promise<void> {
   }
 }
 
-function handleDisconnect(): void {
-  if (otaActive.value) return
-  client.value?.disconnect()
+/** 断开并复位本页 BLE 连接状态（不弹提示，供「断开」与「重新配网」共用）。 */
+function resetBleConnection(): void {
+  const instance = client.value
   client.value = null
+  if (instance) {
+    if (typeof instance.disconnectGracefully === 'function') void instance.disconnectGracefully()
+    else instance.disconnect()
+  }
   authenticated.value = false
   lastDiagnostic.value = null
   stateDetail.value = ''
@@ -572,6 +589,11 @@ function handleDisconnect(): void {
   wifiAps.value = []
   certProgress.value = 0
   certResult.value = null
+}
+
+function handleDisconnect(): void {
+  if (otaActive.value) return
+  resetBleConnection()
   feedback.info('已断开蓝牙连接')
 }
 
@@ -687,7 +709,7 @@ async function handleFactoryReset(): Promise<void> {
   if (!client.value?.isAuthenticated) return
   if (otaActive.value) return
   const confirmed = await feedback.confirmDanger(
-    '将清除设备的业务配置（WiFi、服务器地址等），保留 BLE 鉴权密钥与固件内链路 PSK（旧证书固件的证书槽也不清除）。此操作不可撤销。',
+    '将清除设备的 WiFi、服务器地址、链路 PSK 与 BLE 鉴权密钥并重启设备，之后需重新配网（可在节点页「添加节点」或本页「重新配网」）。此操作不可撤销。',
     { title: '恢复出厂设置', confirmText: '恢复出厂' },
   )
   if (!confirmed) return
@@ -703,12 +725,58 @@ async function handleFactoryReset(): Promise<void> {
   }
 }
 
+/** 解析真实 node_id：优先已连接设备的握手身份/GET_INFO/广播名，否则用节点详情 API 解析数字 DB id。 */
+async function resolveProvisioningNodeId(raw: string): Promise<string | null> {
+  const fromClient = client.value?.nodeId?.trim()
+  if (fromClient) return fromClient
+  const fromInfo = info.value?.nodeId?.trim()
+  if (fromInfo) return fromInfo
+  const fromName = parseNodeIdFromDeviceName(client.value?.deviceName ?? deviceName.value)
+  if (fromName) return fromName
+  try {
+    const node = await nodeApi.getDetail(raw)
+    const resolved = typeof node?.node_id === 'string' ? node.node_id.trim() : ''
+    return resolved || null
+  } catch {
+    return null
+  }
+}
+
+/** 已配置节点重新配网：解析真实 node_id，静默断开并复位本页已有 BLE 连接后在本页打开重新配网弹窗。 */
+async function openReprovisionDialog(): Promise<void> {
+  if (otaActive.value || resolvingProvisioning.value || busy.value) return
+  const raw = nodeId.value.trim()
+  if (!raw) {
+    feedback.warning('请先填写节点 ID 或数字 ID')
+    return
+  }
+  resolvingProvisioning.value = true
+  try {
+    const resolved = await resolveProvisioningNodeId(raw)
+    if (!resolved) {
+      feedback.warning('无法解析真实 node_id：请先连接设备或确认节点 ID 后重试')
+      return
+    }
+    // 配网会话会独占蓝牙适配器：打开弹窗前先静默断开并复位本页连接，避免两套连接互相争用。
+    resetBleConnection()
+    reprovisionNodeId.value = resolved
+    reprovisionDialogVisible.value = true
+  } finally {
+    resolvingProvisioning.value = false
+  }
+}
+
 onMounted(() => {
   void profileStore.ensureLoaded()
 })
 
 onBeforeUnmount(() => {
-  client.value?.disconnect()
+  const instance = client.value
+  client.value = null
+  if (instance) {
+    if (typeof instance.disconnectGracefully === 'function') void instance.disconnectGracefully()
+    else instance.disconnect()
+  }
 })
 </script>
 

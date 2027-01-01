@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,12 +40,37 @@ import (
 type deviceTransport struct {
 	server   *transport.Server
 	stopFunc context.CancelFunc
+	// keyMgr 仅在 auth_mode=psk 时非 nil；ownKeyMgr 表示由本函数创建（需在 stop 时关闭）。
+	// main.go 的 KeyManager 由自己持有并传给 startDeviceTransport，避免重复加载/双份状态。
+	keyMgr    *psktls.KeyManager
+	ownKeyMgr bool
+}
+
+// openDeviceKeyManager 为 auth_mode=psk 构造启动期 KeyManager（允许空/仅注释 key 文件，
+// 缺失/不可读/非法 fail-closed）；其他模式或设备监听未启用时返回 (nil, nil)。
+// main.go 必须在 ClaimManager 与设备监听启动前调用，并把同一实例传给 startDeviceTransport。
+func openDeviceKeyManager(cfg *config.Config) (*psktls.KeyManager, error) {
+	if cfg == nil || !cfg.Device.Enabled {
+		return nil, nil
+	}
+	mode, err := deviceauth.ResolveMode(cfg.Device.AuthMode)
+	if err != nil {
+		return nil, fmt.Errorf("device transport: %w", err)
+	}
+	if mode != deviceauth.ModePSK {
+		return nil, nil
+	}
+	km, err := psktls.OpenKeyManager(cfg.Device.PSKFile)
+	if err != nil {
+		return nil, fmt.Errorf("device transport: load PSK key file: %w", err)
+	}
+	return km, nil
 }
 
 // startDeviceTransport loads the configured authentication material, starts
 // the listener and returns a bridge that prefers it. Returns (nil, nil) when
 // the feature is disabled.
-func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, reg *transport.Registry) (*deviceTransport, error) {
+func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, reg *transport.Registry, keyManagers ...*psktls.KeyManager) (*deviceTransport, error) {
 	if !cfg.Device.Enabled {
 		return nil, nil
 	}
@@ -66,6 +92,8 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 	var auth deviceauth.Authenticator
 	var identify func(protoframe.Header, []byte) (string, error)
 	caFiles := cfg.Device.EffectiveClientCAFiles()
+	var keyMgr *psktls.KeyManager
+	ownKeyMgr := false
 
 	switch mode {
 	case deviceauth.ModePSK:
@@ -73,12 +101,25 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 			logger.Warnf("Device transport: auth_mode=psk ignores configured certificate material " +
 				"(cert_file/key_file/client_ca_file/client_ca_files); PSK authenticates devices without TLS certificates")
 		}
-		a, err := psktls.NewAuthenticator(cfg.Device.PSKFile)
-		if err != nil {
-			return nil, fmt.Errorf("device transport: load PSK key file: %w", err)
+		// 复用 main.go 构造好的 KeyManager（热切换实例）；未传入时自行打开（保持
+		// startDeviceTransport 对单测的既有调用签名兼容）。
+		if len(keyManagers) > 0 && keyManagers[0] != nil {
+			keyMgr = keyManagers[0]
+		} else {
+			keyMgr, err = psktls.OpenKeyManager(cfg.Device.PSKFile)
+			if err != nil {
+				return nil, fmt.Errorf("device transport: load PSK key file: %w", err)
+			}
+			ownKeyMgr = true
 		}
-		auth = a
-		logger.Infof("Device transport auth: auth_mode=psk psk_entries=%d", a.KeyCount())
+		if keyMgr.Authenticator() == nil {
+			if ownKeyMgr {
+				keyMgr.Close()
+			}
+			return nil, errors.New("device transport: PSK authenticator is unavailable")
+		}
+		auth = keyMgr.Authenticator()
+		logger.Infof("Device transport auth: auth_mode=psk psk_entries=%d", keyMgr.Authenticator().KeyCount())
 
 	case deviceauth.ModeTLS, deviceauth.ModeMTLS:
 		if mode == deviceauth.ModeTLS && len(caFiles) > 0 {
@@ -116,9 +157,15 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 		OnFrame:          onFrame,
 	})
 	if err != nil {
+		if ownKeyMgr && keyMgr != nil {
+			keyMgr.Close()
+		}
 		return nil, fmt.Errorf("device transport: %w", err)
 	}
 	if err := srv.Listen(); err != nil {
+		if ownKeyMgr && keyMgr != nil {
+			keyMgr.Close()
+		}
 		return nil, err
 	}
 
@@ -137,8 +184,10 @@ func startDeviceTransport(cfg *config.Config, onFrame transport.FrameCallback, r
 	}
 
 	return &deviceTransport{
-		server:   srv,
-		stopFunc: cancel,
+		server:    srv,
+		stopFunc:  cancel,
+		keyMgr:    keyMgr,
+		ownKeyMgr: ownKeyMgr,
 	}, nil
 }
 
@@ -156,6 +205,9 @@ func (d *deviceTransport) stop() {
 		} else {
 			logger.Infof("Device transport stopped")
 		}
+	}
+	if d.ownKeyMgr && d.keyMgr != nil {
+		d.keyMgr.Close()
 	}
 }
 

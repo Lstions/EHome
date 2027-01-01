@@ -32,11 +32,14 @@ struct psk_ctx {
     psk_entry *entries;
     size_t count;
     size_t cap;
+    pthread_mutex_t ref_mu;
+    int refs;
 };
 
 struct psk_conn {
     SSL *ssl;
     int fd;
+    psk_ctx *ctx;
     char identity[65];
     unsigned long last_err;
     int last_ssl_err;
@@ -120,8 +123,14 @@ psk_ctx *psk_ctx_new(const char *ciphersuites)
 
     psk_ctx *c = (psk_ctx *)calloc(1, sizeof(*c));
     if (c == NULL) return NULL;
+    if (pthread_mutex_init(&c->ref_mu, NULL) != 0) {
+        free(c);
+        return NULL;
+    }
+    c->refs = 1;
     c->ctx = SSL_CTX_new(TLS_server_method());
     if (c->ctx == NULL) {
+        pthread_mutex_destroy(&c->ref_mu);
         free(c);
         return NULL;
     }
@@ -130,6 +139,7 @@ psk_ctx *psk_ctx_new(const char *ciphersuites)
         SSL_CTX_set_max_proto_version(c->ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_ciphersuites(c->ctx, ciphersuites) != 1) {
         SSL_CTX_free(c->ctx);
+        pthread_mutex_destroy(&c->ref_mu);
         free(c);
         return NULL;
     }
@@ -141,9 +151,25 @@ psk_ctx *psk_ctx_new(const char *ciphersuites)
     return c;
 }
 
-void psk_ctx_free(psk_ctx *c)
+void psk_ctx_retain(psk_ctx *c)
 {
     if (c == NULL) return;
+    pthread_mutex_lock(&c->ref_mu);
+    if (c->refs > 0) c->refs++;
+    pthread_mutex_unlock(&c->ref_mu);
+}
+
+void psk_ctx_close(psk_ctx *c)
+{
+    if (c == NULL) return;
+    int last = 0;
+    pthread_mutex_lock(&c->ref_mu);
+    if (c->refs > 0) {
+        c->refs--;
+        last = (c->refs == 0);
+    }
+    pthread_mutex_unlock(&c->ref_mu);
+    if (!last) return;
     if (c->entries != NULL) {
         for (size_t i = 0; i < c->count; i++) {
             OPENSSL_cleanse(c->entries[i].key, sizeof(c->entries[i].key));
@@ -152,6 +178,7 @@ void psk_ctx_free(psk_ctx *c)
         free(c->entries);
     }
     if (c->ctx != NULL) SSL_CTX_free(c->ctx);
+    pthread_mutex_destroy(&c->ref_mu);
     free(c);
 }
 
@@ -226,9 +253,12 @@ psk_conn *psk_conn_new(psk_ctx *c, int fd)
         return NULL;
     }
     conn->fd = fd;
+    psk_ctx_retain(c);
+    conn->ctx = c;
     conn->ssl = SSL_new(c->ctx);
     if (conn->ssl == NULL) {
         close(fd);
+        psk_ctx_close(c);
         free(conn);
         return NULL;
     }
@@ -237,6 +267,7 @@ psk_conn *psk_conn_new(psk_ctx *c, int fd)
     if (bio == NULL) {
         SSL_free(conn->ssl);
         close(fd);
+        psk_ctx_close(c);
         free(conn);
         return NULL;
     }
@@ -255,6 +286,10 @@ void psk_conn_free(psk_conn *conn)
     if (conn->fd >= 0) {
         close(conn->fd);
         conn->fd = -1;
+    }
+    if (conn->ctx != NULL) {
+        psk_ctx_close(conn->ctx);
+        conn->ctx = NULL;
     }
     OPENSSL_cleanse(conn->identity, sizeof(conn->identity));
     free(conn);

@@ -1371,7 +1371,7 @@ describe('monitor API', () => {
 })
 
 // ─── node ───
-import { nodeApi } from '../node'
+import { nodeApi, NODE_DELETE_FACTORY_RESET_TIMEOUT_MS } from '../node'
 
 describe('nodeApi', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -1448,8 +1448,35 @@ describe('nodeApi', () => {
 
   it('delete calls delete', async () => {
     mockClient.delete.mockResolvedValue(undefined)
-    await nodeApi.delete(1)
+    const result = await nodeApi.delete(1)
     expect(mockClient.delete).toHaveBeenCalledWith('/api/v1/nodes/1')
+    expect(result).toEqual({})
+  })
+
+  it('delete with factoryReset sends params + 20s timeout and returns factory_reset result', async () => {
+    mockClient.delete.mockResolvedValue({ data: { deleted: true, factory_reset: 'performed' } })
+    const result = await nodeApi.delete(7, { factoryReset: true })
+    expect(mockClient.delete).toHaveBeenCalledWith('/api/v1/nodes/7', {
+      params: { factory_reset: true },
+      timeout: NODE_DELETE_FACTORY_RESET_TIMEOUT_MS,
+    })
+    expect(NODE_DELETE_FACTORY_RESET_TIMEOUT_MS).toBe(20000)
+    expect(result).toEqual({ deleted: true, factory_reset: 'performed' })
+  })
+
+  it('delete with factoryReset skipped_offline returns result', async () => {
+    mockClient.delete.mockResolvedValue({ data: { deleted: true, factory_reset: 'skipped_offline' } })
+    await expect(nodeApi.delete(7, { factoryReset: true })).resolves.toEqual({
+      deleted: true,
+      factory_reset: 'skipped_offline',
+    })
+  })
+
+  it('delete with factoryReset=false keeps legacy call', async () => {
+    mockClient.delete.mockResolvedValue(undefined)
+    const result = await nodeApi.delete(1, { factoryReset: false })
+    expect(mockClient.delete).toHaveBeenCalledWith('/api/v1/nodes/1')
+    expect(result).toEqual({})
   })
 
   it('getConfig returns data', async () => {

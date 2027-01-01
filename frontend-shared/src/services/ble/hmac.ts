@@ -70,7 +70,8 @@ export function fromHex(hex: string): Uint8Array {
     throw new BleError('invalid-argument', '鉴权密钥为空')
   }
   if (normalized.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(normalized)) {
-    throw new BleError('invalid-argument', `鉴权密钥不是合法的十六进制字符串：${hex}`)
+    // 不把原始输入拼入错误消息，避免密钥片段进入 toast/日志。
+    throw new BleError('invalid-argument', '鉴权密钥不是合法的十六进制字符串：应为偶数长度的 0-9a-f 字符')
   }
   const out = new Uint8Array(normalized.length / 2)
   for (let i = 0; i < out.length; i += 1) {

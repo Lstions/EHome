@@ -5,7 +5,7 @@
  * 设备链路认证为纯 TLS 1.3 external PSK：
  *   - 不加载 CA / 客户端证书 / 私钥，不回退 TLS 1.2；
  *   - PSK 与 identity（node_id）由调用方提供（main/device_link_wiring.c 从
- *     构建期 CONFIG_EHOME_DEVICE_LINK_PSK_HEX 解析）；
+ *     加密 NVS link_psk 读取，经蓝牙配网写入）；
  *   - PSK 配置缺失/非法 ⇒ 本地配置错误（hard_fatal=true），不发起握手；
  *   - 对端拒绝 PSK/identity/版本/套件 ⇒ TLS_FAIL_PSK_AUTH，可重试退避。
  *
@@ -74,6 +74,20 @@ void tls_esp_config_free(tls_esp_config_t *cfg);
  *   - 网络 / 超时 / 未归类错误 -> hard_fatal = **false**（退避重试）
  */
 void *tls_esp_connect(void *io_ctx, bool *hard_fatal);
+
+/**
+ * 与 tls_esp_connect 相同的连接实现，额外输出失败分类（供配网服务器探针区分
+ * server_unreachable / server_tls_failed）。成功时 *fail_class=TLS_ESP_PROBE_OK。
+ */
+void *tls_esp_connect_ex(void *io_ctx, bool *hard_fatal,
+                         tls_esp_probe_result_t *fail_class);
+
+/**
+ * 配网服务器探针：按 cfg（host/port/psk/identity/timeout）建立 TLS 1.3 PSK 会话，
+ * 成功后立即 tls_esp_close（不读写业务数据、不发 Hello）；内部复用
+ * tls_esp_config_new + tls_esp_connect_ex + tls_esp_close。失败返回分类。
+ */
+tls_esp_probe_result_t tls_esp_probe(const tls_esp_config_t *cfg);
 
 /** 读（link_tcp_io_t.read 的实现）：四态由 tls_io + tls_link_adapt 决定。 */
 int tls_esp_read(void *handle, uint8_t *buf, size_t cap);

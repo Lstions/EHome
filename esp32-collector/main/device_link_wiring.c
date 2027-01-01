@@ -35,9 +35,6 @@
 #ifndef CONFIG_EHOME_DEVICE_LINK_RX_BUF
 #define CONFIG_EHOME_DEVICE_LINK_RX_BUF 2048
 #endif
-#ifndef CONFIG_EHOME_DEVICE_LINK_PSK_HEX
-#define CONFIG_EHOME_DEVICE_LINK_PSK_HEX ""
-#endif
 #ifndef CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS
 #define CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS 10000
 #endif
@@ -61,10 +58,11 @@ const char *devlink_place_name(devlink_place_t v)
     }
 }
 
-/* ── 构建期 PSK / identity 判定（纯函数，宿主可测）──
+/* ── PSK hex / identity 判定（纯函数，宿主可测）──
  *
- * PSK 来自 CONFIG_EHOME_DEVICE_LINK_PSK_HEX（64 位 hex = 32 字节），
- * 空串/非法一律拒绝（不发起 TLS 连接，fail-closed）。
+ * 生产 PSK 来自加密 NVS（link_psk_load，由蓝牙配网写入），空/损坏一律拒绝
+ * （不发起 TLS 连接，fail-closed）。devlink_psk_hex_decode 保留为兼容/测试用
+ * 纯函数，不再有构建期注入路径。
  * identity = node_id（可打印 ASCII、无空白、1..64 字符，与服务端 key 文件一致）。
  */
 static int devlink_hex_nibble(char c)
@@ -348,6 +346,33 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
     return v;
 }
 
+devlink_reload_action_t devlink_reload_action_decide(bool reload_nvs_pending,
+                                                     bool pending_cfg_valid,
+                                                     bool rebuild_pending,
+                                                     bool psk_valid)
+{
+    if (reload_nvs_pending) return DEVLINK_RELOAD_ACTION_RELOAD_NVS;
+    if (pending_cfg_valid) {
+        return psk_valid ? DEVLINK_RELOAD_ACTION_REBUILD_CFG
+                         : DEVLINK_RELOAD_ACTION_CLEAR_SESSION;
+    }
+    if (rebuild_pending) {
+        return psk_valid ? DEVLINK_RELOAD_ACTION_REBUILD_CFG
+                         : DEVLINK_RELOAD_ACTION_CLEAR_SESSION;
+    }
+    return DEVLINK_RELOAD_ACTION_NONE;
+}
+
+devlink_reload_gate_t devlink_reload_gate(bool wanted, bool link_inited,
+                                          bool task_started, bool sem_ready)
+{
+    if (!wanted) return DEVLINK_RELOAD_GATE_OK_NOOP;
+    /* 启动窗口：init 尚未运行，NVS 已写入新配置，init 启动时自然读取。 */
+    if (!link_inited) return DEVLINK_RELOAD_GATE_OK_NOOP;
+    if (!task_started || !sem_ready) return DEVLINK_RELOAD_GATE_INVALID_STATE;
+    return DEVLINK_RELOAD_GATE_RUN;
+}
+
 /* ══════════════════════════ IDF 胶水（宿主构建不含）══════════════════════════ */
 #ifndef DEVICE_LINK_HOST_TEST
 
@@ -363,6 +388,7 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "nvs_flash.h"
 
 #include <time.h>
@@ -389,6 +415,7 @@ devlink_rx_verdict_t devlink_rx_handle(uint8_t header_type, uint16_t payload_len
 #include "sntp_mgr.h"     /* IDF 无关的头（组件约束 C2），只在这里被胶水用到 */
 #include "tls_guard.h"    /* 「时间是否可信」的单一来源（P4）—— 不再写第二份阈值 */
 #include "link_cfg.h"     /* host/port 运行期配置（task-2） */
+#include "link_psk.h"     /* 设备链路 PSK 的加密 NVS 存储（蓝牙配网写入） */
 
 static const char *TAG = "DEV_LINK";
 
@@ -727,11 +754,21 @@ static bool       s_link_cfg_valid;
 static link_cfg_t s_pending_cfg;
 static bool       s_pending_cfg_valid;
 static bool       s_rebuild_pending;
+/* §13 热生效：BLE 配网成功后登记，由链路任务在安全点重载 link_psk/link_cfg 并重建。 */
+static bool       s_reload_psk_pending;
 static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
 static tls_esp_config_t *s_tls_cfg;
 static uint8_t s_psk[32];
 static bool    s_psk_valid;
 static char    s_psk_identity[65];
+static bool    s_link_task_started;
+static SemaphoreHandle_t s_reload_done;
+static esp_err_t s_reload_result;
+/* init 入口置位：用于区分“启动窗口（init 前）”与“init 后任务/信号量缺失”。 */
+static bool    s_link_inited;
+
+#define DEVLINK_RELOAD_WAIT_MS \
+    (((CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS) > 0 ? (CONFIG_EHOME_DEVICE_LINK_TIMEOUT_MS) : 10000) + 2000)
 
 /** 读生效连接配置（NVS 覆盖值优先，否则编译期默认；失败也回退默认）。 */
 static void devlink_load_link_cfg(void)
@@ -807,6 +844,97 @@ static sntp_mgr_state_t s_sntp_last = SNTP_MGR_DISABLED;
 static bool s_hello_sent;        /* **本连接代际**内是否已发过 Hello */
 static session_state_t s_prev_state = SESSION_DOWN;  /* 用于判链路重建 */
 static uint32_t s_hello_nonce;   /* 每次连接代际换一个新的 nonce */
+
+/**
+ * 安全点热生效重载：读取加密 NVS 的新 link_psk/link_cfg，先构造新 tls/session；
+ * 构造成功才解绑/销毁旧会话并切换（失败保留旧会话不动，尽量可回退）。
+ * 仅在链路任务上下文调用；返回 ESP_OK 或错误码（由调用方回传给等待者）。
+ */
+static esp_err_t devlink_reload_psk_cfg_safe(void)
+{
+    uint8_t new_psk[32];
+    memset(new_psk, 0, sizeof new_psk);
+    esp_err_t psk_err = link_psk_load(new_psk);
+    if (psk_err != ESP_OK) {
+        ESP_LOGW(TAG, "热生效重载失败：link_psk 读取/校验失败（%s）",
+                 esp_err_to_name(psk_err));
+        return psk_err;
+    }
+
+    app_state_t *ps = app_state_get();
+    const char *node_id = (ps != NULL) ? ps->node_id : NULL;
+    if (!devlink_psk_identity_valid(node_id)) {
+        ESP_LOGE(TAG, "热生效重载失败：node_id 不可用/非法（PSK identity 必须为 1..64 可打印 ASCII）");
+        memset(new_psk, 0, sizeof new_psk);
+        return ESP_ERR_INVALID_STATE;
+    }
+    char new_identity[65];
+    memset(new_identity, 0, sizeof new_identity);
+    size_t nid_len = strlen(node_id);
+    memcpy(new_identity, node_id, nid_len);
+
+    link_cfg_t new_cfg;
+    esp_err_t cfg_err = link_cfg_load(&new_cfg);
+    if (cfg_err != ESP_OK) {
+        ESP_LOGW(TAG, "热生效重载：link_cfg_load 失败（%s），回退编译期默认值",
+                 esp_err_to_name(cfg_err));
+        if (link_cfg_load_defaults(&new_cfg) != ESP_OK) {
+            memset(new_psk, 0, sizeof new_psk);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    /* 保存旧状态（构建新会话失败时回退；旧会话此刻未被 poll，共享缓冲不受影响）。 */
+    uint8_t old_psk[32];
+    bool old_psk_valid = s_psk_valid;
+    char old_identity[65];
+    link_cfg_t old_cfg;
+    memset(old_psk, 0, sizeof old_psk);
+    memcpy(old_psk, s_psk, sizeof old_psk);
+    memcpy(old_identity, s_psk_identity, sizeof old_identity);
+    old_cfg = s_link_cfg;
+
+    memcpy(s_psk, new_psk, sizeof s_psk);
+    s_psk_valid = true;
+    memcpy(s_psk_identity, new_identity, sizeof s_psk_identity);
+    s_link_cfg = new_cfg;
+
+    tls_esp_config_t *new_tls = devlink_tls_config_build(&s_link_cfg);
+    session_t *new_session = (new_tls != NULL) ? devlink_session_build(new_tls) : NULL;
+    if (new_tls == NULL || new_session == NULL) {
+        ESP_LOGE(TAG, "热生效重载失败：构造新 tls/session 失败（内存？）—— 保留旧会话");
+        if (new_session != NULL) session_destroy(new_session);
+        if (new_tls != NULL) tls_esp_config_free(new_tls);
+        memcpy(s_psk, old_psk, sizeof s_psk);
+        s_psk_valid = old_psk_valid;
+        memcpy(s_psk_identity, old_identity, sizeof s_psk_identity);
+        s_link_cfg = old_cfg;
+        memset(new_psk, 0, sizeof new_psk);
+        memset(old_psk, 0, sizeof old_psk);
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* 安全点切换顺序：解绑 transport → 销毁旧会话 → 换新会话 → 绑定新会话。 */
+    devlink_notify_session(NULL);
+    if (s_session != NULL) {
+        session_destroy(s_session);
+        s_session = NULL;
+    }
+    if (s_tls_cfg != NULL) {
+        tls_esp_config_free(s_tls_cfg);
+        s_tls_cfg = NULL;
+    }
+    s_tls_cfg = new_tls;
+    s_session = new_session;
+    s_prev_state = SESSION_DOWN;
+    s_hello_sent = false;
+    devlink_notify_session(s_session);
+    ESP_LOGI(TAG, "热生效重载成功：host=%s port=%u（PSK 来自加密 NVS，无需重启）",
+             s_link_cfg.host, (unsigned)s_link_cfg.port);
+    memset(new_psk, 0, sizeof new_psk);
+    memset(old_psk, 0, sizeof old_psk);
+    return ESP_OK;
+}
 
 const char *device_link_wiring_state_name(void)
 {
@@ -1007,8 +1135,9 @@ static bool devlink_send_frame(const uint8_t *frame, size_t len, const char *wha
 
 static void devlink_task(void *arg)
 {
-    session_t *s = (session_t *)arg;
-    session_state_t last = session_state(s);
+    (void)arg;
+    session_t *s = s_session;
+    session_state_t last = (s != NULL) ? session_state(s) : SESSION_DOWN;
     s_state_txt = session_state_name(last);
 
     ESP_LOGI(TAG, "3.0 链路任务启动：host=%s port=%d max_payload=%d 初始状态=%s",
@@ -1051,27 +1180,79 @@ static void devlink_task(void *arg)
             }
         }
 
-        /* ── 安全点：应用挂起的连接配置 ──
-         * 由 BLE SET_LINK_CFG 等登记；在这里拆旧会话再重建，避免在调用方
-         * 上下文里销毁正在被 session_poll 使用的会话。配置变化后重置握手
-         * 代际，让 Hello 在新会话重发。 */
+        /* ── 安全点（统一动作判定）：§13 热生效重载 / 挂起配置重建 / 无 PSK 清会话 ──
+         * 动作判定走纯函数 devlink_reload_action_decide（宿主可测）；在链路任务
+         * 上下文拆旧会话再重建，避免在 BLE worker / 调用方销毁正在被
+         * session_poll 使用的会话。§13：BLE worker 写 NVS 后经
+         * device_link_wiring_reload_psk_cfg() 登记并等待 ack。 */
         {
-            bool do_cfg = false;
+            bool reload_pending = false;
+            bool cfg_valid = false;
+            bool rebuild_pending = false;
+            bool psk_valid = false;
+            bool have_cfg = false;
             link_cfg_t new_cfg;
             memset(&new_cfg, 0, sizeof(new_cfg));
+
             portENTER_CRITICAL(&s_link_lock);
-            if (s_pending_cfg_valid) {
-                new_cfg = s_pending_cfg;
-                s_pending_cfg_valid = false;
-                do_cfg = true;
-            } else if (s_rebuild_pending) {
-                s_rebuild_pending = false;
-                new_cfg = s_link_cfg;
-                do_cfg = true;
+            reload_pending = s_reload_psk_pending;
+            cfg_valid = s_pending_cfg_valid;
+            rebuild_pending = s_rebuild_pending;
+            psk_valid = s_psk_valid;
+            devlink_reload_action_t act = devlink_reload_action_decide(
+                reload_pending, cfg_valid, rebuild_pending, psk_valid);
+            if (act == DEVLINK_RELOAD_ACTION_RELOAD_NVS) {
+                s_reload_psk_pending = false;
+            } else if (act == DEVLINK_RELOAD_ACTION_REBUILD_CFG ||
+                       act == DEVLINK_RELOAD_ACTION_CLEAR_SESSION) {
+                /* 优先消费配置更新；否则按当前配置重试失败的重建。 */
+                if (cfg_valid) {
+                    new_cfg = s_pending_cfg;
+                    s_pending_cfg_valid = false;
+                    have_cfg = true;
+                } else if (rebuild_pending) {
+                    new_cfg = s_link_cfg;
+                    s_rebuild_pending = false;
+                    have_cfg = true;
+                }
             }
             portEXIT_CRITICAL(&s_link_lock);
 
-            if (do_cfg) {
+            if (act == DEVLINK_RELOAD_ACTION_RELOAD_NVS) {
+                esp_err_t r = devlink_reload_psk_cfg_safe();
+                portENTER_CRITICAL(&s_link_lock);
+                s_reload_result = r;
+                portEXIT_CRITICAL(&s_link_lock);
+                if (s_reload_done != NULL) {
+                    xSemaphoreGive(s_reload_done);
+                }
+                if (r == ESP_OK) {
+                    s = s_session;
+                    last = SESSION_DOWN;
+                    s_prev_state = SESSION_DOWN;
+                    s_hello_sent = false;
+                    s_state_txt = (s_session != NULL)
+                                      ? session_state_name(session_state(s_session))
+                                      : "NONE";
+                }
+            } else if (act == DEVLINK_RELOAD_ACTION_CLEAR_SESSION) {
+                /* 无有效 PSK/identity：拆会话等待下一次热生效（不再空转重试）。 */
+                ESP_LOGW(TAG, "安全点清空链路会话（无有效 PSK/identity）—— 等待热生效");
+                devlink_notify_session(NULL);
+                if (s_session != NULL) {
+                    session_destroy(s_session);
+                    s_session = NULL;
+                    s = NULL;
+                }
+                if (s_tls_cfg != NULL) {
+                    tls_esp_config_free(s_tls_cfg);
+                    s_tls_cfg = NULL;
+                }
+                last = SESSION_DOWN;
+                s_prev_state = SESSION_DOWN;
+                s_hello_sent = false;
+                s_state_txt = "NONE";
+            } else if (act == DEVLINK_RELOAD_ACTION_REBUILD_CFG && have_cfg) {
                 ESP_LOGI(TAG, "重建设备链路：cfg_change=1");
                 /* task-13：先让 session transport 解绑旧会话（同步等待在途
                  * send/is_connected 退出），再销毁旧 session。否则 transport
@@ -1260,8 +1441,8 @@ static void devlink_task(void *arg)
                      (unsigned)session_reconnect_attempt(s));
             if (st == SESSION_FATAL) {
                 ESP_LOGE(TAG, "FATAL：重试无意义（本地配置类）。"
-                              "请检查构建期 PSK 配置（CONFIG_EHOME_DEVICE_LINK_PSK_HEX，"
-                              "需 64 位 hex）与 node_id；时间源状态见上面的 SNTP 日志（now_epoch=%s）",
+                              "请检查加密 NVS 中的设备链路 PSK（link_psk，经蓝牙配网写入）"
+                              "与 node_id；时间源状态见上面的 SNTP 日志（now_epoch=%s）",
                          (s_sntp != NULL) ? sntp_mgr_state_name(sntp_mgr_state(s_sntp))
                                           : "sntp_mgr 未创建");
             }
@@ -1285,6 +1466,7 @@ void device_link_wiring_init(void)
     static bool s_inited = false;
     if (s_inited) return;
     s_inited = true;
+    s_link_inited = true;
 
     if (!devlink_wanted()) {
         ESP_LOGI(TAG, "3.0 设备侧链路**未启用**（CONFIG_EHOME_DEVICE_LINK_ENABLED=n）："
@@ -1296,35 +1478,38 @@ void device_link_wiring_init(void)
      * 与 link=n 的同名读数逐项对比即可看出"哪一步开始不一样"。 */
     log_link_heap("init:enter");
 
-    /* ── 0) PSK 配置（构建期注入；无/非法 ⇒ 不发起 TLS 连接，fail-closed）── */
-    s_psk_valid = devlink_psk_hex_decode(CONFIG_EHOME_DEVICE_LINK_PSK_HEX, s_psk);
-    if (!s_psk_valid) {
-        if (CONFIG_EHOME_DEVICE_LINK_PSK_HEX[0] == '\0') {
-            ESP_LOGW(TAG, "未配置设备链路 PSK（CONFIG_EHOME_DEVICE_LINK_PSK_HEX 为空）——"
-                          "不发起 TLS 连接（fail-closed；不尝试证书/TLS1.2）");
-        } else {
-            ESP_LOGE(TAG, "设备链路 PSK 配置非法（需 64 位 hex = 32 字节）——"
-                          "本地配置错误，不发起握手");
-        }
-        memset(s_psk, 0, sizeof(s_psk));
-        devlink_load_link_cfg();
-        return;
-    }
+    /* ── 0) node_id identity + PSK 配置（加密 NVS link_psk）──
+     * 无/非法 PSK 不再提前 return：链路任务仍常驻（无 session 等待），
+     * 首次蓝牙配网成功后由 device_link_wiring_reload_psk_cfg() 在安全点热生效。 */
     app_state_t *ps = app_state_get();
     const char *node_id = (ps != NULL) ? ps->node_id : NULL;
+    memset(s_psk_identity, 0, sizeof s_psk_identity);
     if (!devlink_psk_identity_valid(node_id)) {
         ESP_LOGE(TAG, "设备 node_id 不可用/非法（PSK identity 必须为 1..64 可打印 ASCII）——"
-                      "本地配置错误，不发起握手");
-        memset(s_psk, 0, sizeof(s_psk));
-        s_psk_valid = false;
-        devlink_load_link_cfg();
-        return;
+                      "本地配置错误，暂不建立链路会话");
+    } else {
+        size_t nid_len = strlen(node_id);
+        memcpy(s_psk_identity, node_id, nid_len);
+        s_psk_identity[nid_len] = '\0';
     }
-    size_t nid_len = strlen(node_id);
-    memcpy(s_psk_identity, node_id, nid_len);
-    s_psk_identity[nid_len] = '\0';
-    ESP_LOGI(TAG, "设备链路认证：TLS 1.3 external PSK（identity=%s，构建期注入）",
-             s_psk_identity);
+    {
+        esp_err_t psk_err = link_psk_load(s_psk);
+        s_psk_valid = (psk_err == ESP_OK);
+        if (!s_psk_valid) {
+            memset(s_psk, 0, sizeof(s_psk));
+            if (psk_err == ESP_ERR_NOT_FOUND) {
+                ESP_LOGW(TAG, "未配置设备链路 PSK（加密 NVS link_psk 为空）——"
+                              "链路任务常驻等待蓝牙配网热生效写入");
+            } else {
+                ESP_LOGE(TAG, "设备链路 PSK 读取/校验失败（%s）——"
+                              "不发起 TLS 连接（fail-closed；不尝试证书/TLS1.2）",
+                         esp_err_to_name(psk_err));
+            }
+        } else if (s_psk_identity[0] != '\0') {
+            ESP_LOGI(TAG, "设备链路认证：TLS 1.3 external PSK（identity=%s，来源=加密NVS）",
+                     s_psk_identity);
+        }
+    }
 
     /* ── 1) 放置判定（P8：型号差异只影响资源摆放）── */
     devlink_place_t place = device_link_check_placement(
@@ -1415,30 +1600,42 @@ void device_link_wiring_init(void)
     /* ── 4) 连接配置（NVS link_cfg 覆盖值，无则编译期默认）── */
     devlink_load_link_cfg();
 
-    /* ── 5) tls_esp 配置 ──
+    /* ── 5) 初始会话（仅在 PSK+identity 都可用时）；无 PSK 也创建任务等待热生效 ──
      * now_epoch 接到 SNTP。取不到时间时它返回 **0**（而不是"看起来合理"的
-     * 时间），于是 tls_guard 把证书类失败判为**可自愈**而不是致命 ——
-     * 见 §52.2 的分级意图。 */
-    tls_esp_config_t *tls_cfg = devlink_tls_config_build(&s_link_cfg);
-    if (tls_cfg == NULL) {
-        ESP_LOGE(TAG, "tls_esp_config_new 失败（内存？）");
-        return;
+     * 时间），于是 tls_guard 把证书类失败判为**可自愈**而不是致命。 */
+    if (s_psk_valid && s_psk_identity[0] != '\0') {
+        tls_esp_config_t *tls_cfg = devlink_tls_config_build(&s_link_cfg);
+        if (tls_cfg == NULL) {
+            ESP_LOGE(TAG, "tls_esp_config_new 失败（内存？）—— 任务仍常驻等待热生效");
+        } else {
+            s_tls_cfg = tls_cfg;
+            log_link_heap("tls_cfg:new");
+            s_session = devlink_session_build(tls_cfg);
+            if (s_session == NULL) {
+                ESP_LOGE(TAG, "session_create 失败（参数/内存）—— 任务仍常驻等待热生效");
+                tls_esp_config_free(tls_cfg);
+                s_tls_cfg = NULL;
+            } else {
+                log_link_heap("session:create");
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "暂不建立链路会话（无有效 PSK/identity）——任务常驻等待蓝牙配网热生效");
     }
-    s_tls_cfg = tls_cfg;
-    log_link_heap("tls_cfg:new");
 
-    /* ── 6) session ── */
-    s_session = devlink_session_build(tls_cfg);
-    if (s_session == NULL) {
-        ESP_LOGE(TAG, "session_create 失败（参数/内存）");
-        tls_esp_config_free(tls_cfg);
-        s_tls_cfg = NULL;
-        return;
+    /* §13：重载完成信号量（device_link_wiring_reload_psk_cfg 等待安全点重载 ack）。 */
+    if (s_reload_done == NULL) {
+        s_reload_done = xSemaphoreCreateBinary();
+        if (s_reload_done == NULL) {
+            ESP_LOGE(TAG, "热生效重载信号量创建失败（内存？）—— 不启动链路任务");
+            if (s_session != NULL) { session_destroy(s_session); s_session = NULL; }
+            if (s_tls_cfg != NULL) { tls_esp_config_free(s_tls_cfg); s_tls_cfg = NULL; }
+            return;
+        }
     }
-    log_link_heap("session:create");
 
     BaseType_t ok = xTaskCreate(devlink_task, "dev_link", DEVLINK_TASK_STACK,
-                                s_session, DEVLINK_TASK_PRIO, NULL);
+                                NULL, DEVLINK_TASK_PRIO, NULL);
     /* ⭐ task-34：**这一行直接回答了"栈是否吃 largest"**。
      * 真机已证：把栈从 8192 缩到 6144，largest 一字不变。
      * 本探针把这一步单独隔离出来 —— 若此处 largest **不掉**（只掉 free），
@@ -1451,17 +1648,35 @@ void device_link_wiring_init(void)
                  DEVLINK_TASK_STACK,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        session_destroy(s_session);
-        s_session = NULL;
-        tls_esp_config_free(tls_cfg);
-        s_tls_cfg = NULL;
+        if (s_session != NULL) { session_destroy(s_session); s_session = NULL; }
+        if (s_tls_cfg != NULL) { tls_esp_config_free(s_tls_cfg); s_tls_cfg = NULL; }
         return;
     }
-
-    s_state_txt = session_state_name(session_state(s_session));
+    s_link_task_started = true;
+    s_state_txt = (s_session != NULL) ? session_state_name(session_state(s_session)) : "NONE";
     ESP_LOGI(TAG, "3.0 设备侧链路已接线：tls_esp -> session(link_tcp/link_rx_adapt/rx_pump/wire)");
     /* 注意：s_psk / s_psk_identity 为静态存储，tls_esp 浅拷贝持有这些指针；
      * 必须活到连接生命周期结束（tls_esp.h 的契约）。 */
+}
+
+int device_link_wiring_reload_psk_cfg(void)
+{
+    devlink_reload_gate_t gate = devlink_reload_gate(devlink_wanted(), s_link_inited,
+                                                     s_link_task_started,
+                                                     s_reload_done != NULL);
+    if (gate == DEVLINK_RELOAD_GATE_OK_NOOP) return ESP_OK;
+    if (gate == DEVLINK_RELOAD_GATE_INVALID_STATE) return ESP_ERR_INVALID_STATE;
+    /* 清掉可能残留的旧 ack，再登记重载并等待链路任务安全点完成。 */
+    while (xSemaphoreTake(s_reload_done, 0) == pdTRUE) { }
+    portENTER_CRITICAL(&s_link_lock);
+    s_reload_psk_pending = true;
+    s_reload_result = ESP_ERR_INVALID_STATE;
+    portEXIT_CRITICAL(&s_link_lock);
+    if (xSemaphoreTake(s_reload_done, pdMS_TO_TICKS(DEVLINK_RELOAD_WAIT_MS)) != pdTRUE) {
+        ESP_LOGW(TAG, "热生效重载等待链路任务超时（%d ms）", DEVLINK_RELOAD_WAIT_MS);
+        return ESP_ERR_TIMEOUT;
+    }
+    return s_reload_result;
 }
 
 #endif /* !DEVICE_LINK_HOST_TEST */

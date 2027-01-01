@@ -36,7 +36,7 @@ CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_MAX_CCCDS=1
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
 
-# EHOME_BLE_MGR_* 调优项（广播间隔 100~150 ms、worker 栈 4096、队列深度 4）
+# EHOME_BLE_MGR_* 调优项（广播间隔 100~150 ms、worker 栈 8192、队列深度 4）
 # 使用 components/ble_mgr/Kconfig 的默认值，这里不再重复以免与 Kconfig 双源漂移；
 # 需要按板调整时在项目配置或 Kconfig 中覆盖。
 # S3P 有 8MB PSRAM：NimBLE host 的 MBUF/MSYS/ACL/EVT 池改从外部 RAM 分配，

@@ -308,6 +308,48 @@ describe('WebBluetoothTransport connect 串行化', () => {
   })
 })
 
+describe('WebBluetoothTransport 通知重订阅与监听时序（Chrome/BlueZ 重连兼容）', () => {
+  it('setNotificationHandler 在 startNotifications 前绑定；每次 connect 先 stopNotifications 再 startNotifications', async () => {
+    const fixture = makeTrackedBluetooth()
+    const order: string[] = []
+    const originalStart = fixture.tx.startNotifications!.bind(fixture.tx)
+    fixture.tx.startNotifications = vi.fn(async () => {
+      order.push('start')
+      return originalStart()
+    })
+    fixture.tx.stopNotifications = vi.fn(async () => {
+      order.push('stop')
+      return fixture.tx
+    })
+    fixture.tx.addEventListener = vi.fn((type: string) => {
+      order.push('listener:' + type)
+    })
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    transport.setNotificationHandler(() => {})
+    await transport.connect()
+    expect(order).toEqual(['listener:characteristicvaluechanged', 'stop', 'start'])
+
+    transport.disconnect()
+    order.length = 0
+    transport.setNotificationHandler(() => {})
+    await transport.connect({ reuseDevice: true })
+    expect(order).toEqual(['listener:characteristicvaluechanged', 'stop', 'start'])
+  })
+
+  it('stopNotifications 调用特征 stopNotifications，失败不抛出', async () => {
+    const fixture = makeTrackedBluetooth()
+    const transport = new WebBluetoothTransport({ bluetooth: fixture.bluetooth })
+    await transport.connect()
+    const callsBefore = (fixture.tx.stopNotifications as ReturnType<typeof vi.fn>).mock.calls.length
+    await transport.stopNotifications()
+    expect((fixture.tx.stopNotifications as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsBefore + 1)
+    fixture.tx.stopNotifications = vi.fn(async () => {
+      throw networkError('Not notifying')
+    })
+    await expect(transport.stopNotifications()).resolves.toBeUndefined()
+  })
+})
+
 describe('WebBluetoothTransport 瞬时 busy 重试', () => {
   it('connect 前两次 busy 后成功（退避 80/160ms）', async () => {
     const fixture = makeTrackedBluetooth({ busy: { connect: 2 } })
@@ -652,5 +694,69 @@ describe('WebBluetoothTransport BULK 特征与可写长度探测（OTA）', () =
     await transport.connect({ reuseDevice: true })
     await expect(transport.probeBulkChunk()).resolves.toBe(253)
     expect(fixture.bulkWrites).toEqual([253, 253])
+  })
+})
+
+describe('WebBluetoothTransport.pickDevice（未配置配网在点击手势内先选设备）', () => {
+  function makePickFixture(deviceName = 'EHome-node-2') {
+    const fake = makeFakeBluetooth(async () => {})
+    // makeFakeBluetooth 默认 server.connected=true（模拟已连接）；pickDevice 不建立连接。
+    fake.server.connected = false
+    const device = {
+      id: 'dev-2',
+      name: deviceName,
+      gatt: fake.server,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    const requestDevice = vi.fn(async (_options: unknown) => device)
+    const transport = new WebBluetoothTransport({
+      bluetooth: { requestDevice } as unknown as BluetoothLike,
+    })
+    return { transport, requestDevice, device }
+  }
+
+  it('默认按 namePrefix=EHome- 过滤并保存所选设备（不建立 GATT 连接）', async () => {
+    const { transport, requestDevice } = makePickFixture()
+    const picked = await transport.pickDevice()
+    expect(requestDevice).toHaveBeenCalledWith({
+      filters: [{ namePrefix: 'EHome-' }],
+      optionalServices: [BLE_GATT.service],
+    })
+    expect(picked).toEqual({ deviceId: 'dev-2', deviceName: 'EHome-node-2' })
+    expect(transport.connected).toBe(false)
+  })
+
+  it('继续配网用精确 name 过滤（EHome-<node_id>）', async () => {
+    const { transport, requestDevice } = makePickFixture('EHome-node-2')
+    await transport.pickDevice({ name: 'EHome-node-2' })
+    expect(requestDevice).toHaveBeenCalledWith({
+      filters: [{ name: 'EHome-node-2' }],
+      optionalServices: [BLE_GATT.service],
+    })
+  })
+
+  it('选完设备后 connect({reuseDevice:true}) 复用同一设备，不再 requestDevice；disconnect 保留已选设备', async () => {
+    const { transport, requestDevice } = makePickFixture()
+    await transport.pickDevice({ namePrefix: 'EHome-' })
+    const connection = await transport.connect({ reuseDevice: true })
+    expect(connection.deviceName).toBe('EHome-node-2')
+    expect(requestDevice).toHaveBeenCalledTimes(1)
+    transport.disconnect()
+    await transport.connect({ reuseDevice: true })
+    expect(requestDevice).toHaveBeenCalledTimes(1)
+  })
+
+  it('用户取消选择（NotFoundError）收敛为 user-cancelled，且没有保存设备', async () => {
+    const requestDevice = vi.fn(async () => {
+      throw nameError('NotFoundError', 'User cancelled the requestDevice() chooser.')
+    })
+    const transport = new WebBluetoothTransport({
+      bluetooth: { requestDevice } as unknown as BluetoothLike,
+    })
+    await expect(transport.pickDevice()).rejects.toMatchObject({ code: 'user-cancelled' })
+    await expect(transport.connect({ reuseDevice: true })).rejects.toMatchObject({
+      detail: 'no-device',
+    })
   })
 })

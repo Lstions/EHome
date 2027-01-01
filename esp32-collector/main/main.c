@@ -31,11 +31,14 @@
 #include "wifi_mgr.h"
 #include "esp_wifi.h"
 #include "link_cfg.h"
+#include "link_psk.h"
 /* BLE 本地管理仅在 CONFIG_EHOME_BLE_ENABLED 打开时编入；关闭时连头文件也不
  * 引入，与 main/CMakeLists.txt 不链接 ble_mgr/ble_ota 的开关保持一致。 */
 #if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
 #include "ble_mgr.h"
 #include "ble_ota.h"
+#include "device_provisioning.h"
+#include "tls_esp.h"
 #endif
 #include "transport.h"
 #include "bus_dma.h"
@@ -837,9 +840,15 @@ void on_modbus_scan_req_received(const char *request_id,
  * 时最需要 OTA/远程恢复"的那一类。
  *
  * 现在的策略：**永不自动擦**。记录精确错误码后按降级模式继续启动 —— 各子系统
- * 读 NVS 失败会各自记录并用编译期默认值运行（WiFi 有编译期默认凭据，链路地址
- * 有 Kconfig 默认值），设备仍可上线/可被串口访问（开启 BLE 时还包括 BLE 本地
- * 管理入口）。整片擦除只能是明确的运维动作（恢复出厂），见 factory_reset.c。
+ * 读 NVS 失败会各自记录并降级运行（WiFi 无凭据时仅启动 STA 射频不连接、链路地址
+ * 回退 Kconfig 默认值、BLE 管理对未配置设备开放待配网白名单），设备仍可被串口
+ * 访问/蓝牙配网（开启 BLE 时）。整片擦除只能是明确的运维动作（恢复出厂），
+ * 见 factory_reset.c。
+ *
+ * 加密 NVS（配置固定在 sdkconfig.defaults，CMakeLists 有配置期硬断言）：首启 nvs_flash_init() 在 HMAC 方案下
+ * 自动生成并烧写 eFuse HMAC key（BLOCK_KEY0，purpose HMAC_UP）派生 XTS 密钥并初始化
+ * 加密 NVS；无需代码自造 key，也**绝不自动擦**（旧明文 NVS 启用加密后不可读，
+ * 只能通过物理刷机/显式恢复出厂擦除迁移）。eFuse 烧写不可逆，失败按降级/fail-closed 处理。
  *
  * 启动成功后统计 NVS 用量；空闲 entry 低于保留水位时只**告警**，不再自动擦除
  * 任何命名空间（评审 P2 #8）。
@@ -912,14 +921,22 @@ static void nvs_reclaim_if_needed(void)
  */
 static void nvs_boot_init(void)
 {
+    /* 加密 NVS（HMAC 方案，配置固定在 sdkconfig.defaults）：
+     * 首启且 eFuse BLOCK_KEY0 为空时，nvs_flash_init() 会自动生成并烧写 HMAC key
+     * （purpose HMAC_UP）派生 XTS 密钥后初始化加密 NVS —— 不需要代码自造 key。
+     * 失败（eFuse 已被占用 / 旧明文 NVS 与加密格式不匹配 / 新版本格式）不自动擦：
+     * 旧明文 NVS 启用加密后不可读，只能物理刷机/显式恢复出厂迁移。 */
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) {
         s_nvs_ready = false;
         ESP_LOGE(TAG, "NVS init FAILED: %s (0x%x); NOT erasing the partition — "
                       "wifi_cfg / phy / config are preserved. "
+                      "If NVS encryption was just enabled: old plaintext NVS is "
+                      "unreadable and BLOCK_KEY0 must be free for the HMAC scheme; "
+                      "a physical reflash / explicit factory erase is required. "
                       "Continuing in DEGRADED mode: subsystems fall back to "
-                      "compiled-in defaults and the device stays reachable for "
-                      EHOME_NVS_RECOVERY_HINT ".",
+                      "compiled-in defaults / BLE provisioning and the device stays "
+                      "reachable for " EHOME_NVS_RECOVERY_HINT ".",
                  esp_err_to_name(err), (unsigned)err);
         if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
             ESP_LOGE(TAG, "NVS partition has no free pages: needs an explicit "
@@ -934,6 +951,11 @@ static void nvs_boot_init(void)
     }
 
     s_nvs_ready = true;
+#if defined(CONFIG_NVS_ENCRYPTION) && (CONFIG_NVS_ENCRYPTION == 1)
+    ESP_LOGI(TAG, "NVS ready: encrypted (HMAC key protection, eFuse auto-provisioned if empty)");
+#else
+    ESP_LOGI(TAG, "NVS ready: PLAINTEXT (CONFIG_NVS_ENCRYPTION not enabled)");
+#endif
     nvs_reclaim_if_needed();
 }
 
@@ -944,13 +966,42 @@ static void nvs_boot_init(void)
 static transport_t *s_sess_transport;
 static SemaphoreHandle_t s_sess_bind_lock;
 
+/* 在锁内确保 3.0 session transport 存在并跟随当前会话。
+ * §13：未配置首启时 device_link_wiring_init() 可能没有 session（无 PSK），
+ * 首次蓝牙配网热生效后新 session 出现 ⇒ 这里延迟创建并注册 transport，避免
+ * s_sess_transport 永久为 NULL（否则首次配网后仍无上行）。 */
+static void session_transport_ensure_locked(session_t *sess)
+{
+    if (sess == NULL) {
+        if (s_sess_transport != NULL) {
+            session_transport_rebind(s_sess_transport, NULL);
+        }
+        return;
+    }
+    if (s_sess_transport == NULL) {
+        transport_t *t3 = session_transport_create(sess);
+        if (t3 == NULL) {
+            /* MQTT 已移除 ⇒ 注册失败就是完全没有可用上行，必须响亮报错。 */
+            ESP_LOGE(TAG, "3.0 transport 注册失败 ⇒ **没有任何可用上行**（MQTT 已移除，无兜底）");
+            return;
+        }
+        s_sess_transport = t3;
+        ESP_LOGI(TAG, "3.0 session transport registered (late session creation / hot apply)");
+        /* 创建时已绑定初始 sess；再 rebind 一次确保与此刻 session 一致。 */
+        session_transport_rebind(t3, sess);
+    } else {
+        session_transport_rebind(s_sess_transport, sess);
+    }
+}
+
 static void on_devlink_session_change(struct session *new_session, void *ctx)
 {
     (void)ctx;
-    if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
-    if (s_sess_transport != NULL) {
-        session_transport_rebind(s_sess_transport, (session_t *)new_session);
+    if (s_sess_bind_lock == NULL) {
+        s_sess_bind_lock = xSemaphoreCreateMutex();
     }
+    if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
+    session_transport_ensure_locked((session_t *)new_session);
     if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
 }
 
@@ -960,12 +1011,19 @@ static void on_devlink_session_change(struct session *new_session, void *ctx)
  * 本地管理编入固件时存在。开关关闭时 main/CMakeLists.txt 也不再链接
  * ble_mgr/ble_ota（开启时经 idf_component_optional_requires 补上），两侧必须
  * 同步，否则会链接到未编译的符号。
- * BLE 鉴权密钥来自构建期 Kconfig 配置（不读证书分区/NVS）。 */
+ * BLE 鉴权密钥 / 链路 PSK 存于加密 NVS（由蓝牙配网写入）；不读证书分区。 */
 #if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
 
 /* — BLE 本地管理 ops（ble_proto_ops_t）— */
 
 static bool s_ble_inited;
+
+/* 敏感缓冲清零（volatile 写，避免编译器在释放/返回前把 memset 优化掉）。 */
+static void ble_secure_zero(void *p, size_t n)
+{
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (v != NULL && n-- > 0) *v++ = 0;
+}
 
 /* WIFI_SCAN：直接调 esp_wifi（wifi_mgr 无扫描 API）。记录数组走堆，避免
  * NimBLE host task（栈 4096 B）的栈帧超限。 */
@@ -1146,6 +1204,455 @@ static esp_err_t ble_ops_link_cfg_set(void *ctx, const char *host, uint16_t port
     return ESP_OK;
 }
 
+/* ── 蓝牙配网（未配置态 ECDH / 已配置态 HMAC + 加密 PROVISION）────────── */
+
+/* 未配置态判定：加密 NVS 中无有效 ble_auth_key ⇒ 待蓝牙配网（与 auth provider 同一判据）。 */
+static bool ble_provisioning_open(void *ctx)
+{
+    (void)ctx;
+    uint8_t key[BLE_AUTH_KEY_LEN];
+    esp_err_t err = ble_auth_key_load(key);
+    ble_secure_zero(key, sizeof key);
+    return err != ESP_OK;
+}
+
+/* 未配置态 ECDH 会话密钥（仅保存在 RAM；断开/超时/成功后被清）。 */
+static uint8_t s_prov_ecdh_key[BLE_AUTH_SESSION_KEY_LEN];
+static bool s_prov_ecdh_valid;
+
+static void ble_prov_ecdh_clear(void)
+{
+    ble_secure_zero(s_prov_ecdh_key, sizeof s_prov_ecdh_key);
+    s_prov_ecdh_valid = false;
+}
+
+static void ble_ops_prov_session_reset(void *ctx)
+{
+    (void)ctx;
+    ble_prov_ecdh_clear();
+}
+
+static esp_err_t ble_ops_prov_key_exchange(void *ctx, const uint8_t *client_pub,
+                                           size_t client_pub_len,
+                                           uint8_t *server_pub, size_t *server_pub_len)
+{
+    (void)ctx;
+    if (client_pub == NULL || client_pub_len != BLE_AUTH_PUBKEY_LEN ||
+        server_pub == NULL || server_pub_len == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* 清旧会话再生成新临时密钥对（单次会话，不沿用上一轮密钥）。 */
+    ble_prov_ecdh_clear();
+    if (*server_pub_len < BLE_AUTH_PUBKEY_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    app_state_t *s = app_state_get();
+    if (s == NULL || s->node_id[0] == '\0') {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint8_t k[BLE_AUTH_SESSION_KEY_LEN];
+    esp_err_t err = ble_auth_esp_ecdh_session(client_pub, s->node_id, server_pub, k);
+    if (err != ESP_OK) {
+        ble_secure_zero(k, sizeof k);
+        memset(server_pub, 0, BLE_AUTH_PUBKEY_LEN);
+        return err;
+    }
+    memcpy(s_prov_ecdh_key, k, sizeof k);
+    ble_secure_zero(k, sizeof k);
+    s_prov_ecdh_valid = true;
+    *server_pub_len = BLE_AUTH_PUBKEY_LEN;
+    return ESP_OK;
+}
+
+/* device_provisioning 后端回调：绑定真实组件（顺序由 device_provisioning 保证）。 */
+static esp_err_t ble_prov_wifi_save(void *ctx, const char *ssid, const char *password)
+{
+    (void)ctx;
+    return wifi_mgr_save_credentials(ssid, password) ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t ble_prov_link_cfg_save(void *ctx, const link_cfg_t *cfg)
+{
+    (void)ctx;
+    return link_cfg_save(cfg);
+}
+
+static esp_err_t ble_prov_link_psk_store(void *ctx, const uint8_t key[32])
+{
+    (void)ctx;
+    return link_psk_store(key);
+}
+
+static esp_err_t ble_prov_ble_auth_key_store(void *ctx, const uint8_t key[16])
+{
+    (void)ctx;
+    return ble_auth_key_store(key);
+}
+
+/* ── §13 逐环节校验：候选 WiFi 回调 / 服务器 TLS-PSK 探针（安全栈任务）/ 热生效 ── */
+
+/* 服务器探针在独立任务上跑 mbedTLS 握手（BLE worker 8192 栈不保证够）。 */
+#define BLE_PROV_PROBE_STACK 8192
+/* TLS 探针自身超时（8s）。 */
+#define BLE_PROV_PROBE_TLS_TIMEOUT_MS 8000
+/* 等待探针信号量上限：TLS 超时 8s + 1s 余量。
+ * 总预算：候选 WiFi 20s + 探针 9s + 其余 12s = 41s < 前端 45s 超时。 */
+#define BLE_PROV_PROBE_WAIT_MS (BLE_PROV_PROBE_TLS_TIMEOUT_MS + 1000)
+
+typedef struct {
+    char host[LINK_CFG_HOST_MAX];
+    uint16_t port;
+    uint8_t psk[DEVICE_PROVISIONING_PSK_LEN];
+    char identity[65];
+    tls_esp_probe_result_t result;
+} ble_prov_probe_job_t;
+
+static ble_prov_probe_job_t s_prov_probe_job;
+static SemaphoreHandle_t s_prov_probe_done;
+static volatile bool s_prov_probe_inflight;
+
+static void ble_prov_probe_task(void *arg)
+{
+    ble_prov_probe_job_t *j = (ble_prov_probe_job_t *)arg;
+    tls_esp_config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.host = j->host;
+    cfg.port = j->port;
+    cfg.timeout_ms = BLE_PROV_PROBE_TLS_TIMEOUT_MS;
+    cfg.psk = j->psk;
+    cfg.psk_len = sizeof j->psk;
+    cfg.psk_identity = j->identity;
+    cfg.now_epoch = NULL;   /* TLS 1.3 PSK 握手不依赖墙上时间 */
+    j->result = tls_esp_probe(&cfg);
+    /* 探针返回后、通知等待方前清零 job 内的 PSK 与 identity（保留 result）。
+     * 此任务之后不再访问 job；等待方随后清零整个 job 不会与任务冲突。 */
+    ble_secure_zero(j->psk, sizeof j->psk);
+    ble_secure_zero(j->identity, sizeof j->identity);
+    s_prov_probe_inflight = false;
+    if (s_prov_probe_done != NULL) {
+        xSemaphoreGive(s_prov_probe_done);
+    }
+    vTaskDelete(NULL);
+}
+
+static device_prov_error_t ble_prov_wifi_validate(void *ctx, const char *ssid,
+                                                  const char *password)
+{
+    (void)ctx;
+    wifi_mgr_candidate_result_t r = wifi_mgr_candidate_connect(ssid, password);
+    switch (r) {
+    case WIFI_MGR_CAND_OK:              return DEVICE_PROV_OK;
+    case WIFI_MGR_CAND_INVALID_PARAM:   return DEVICE_PROV_ERR_INVALID_PARAM;
+    case WIFI_MGR_CAND_AUTH_FAILED:     return DEVICE_PROV_ERR_WIFI_AUTH_FAILED;
+    case WIFI_MGR_CAND_CONNECT_TIMEOUT: return DEVICE_PROV_ERR_WIFI_CONNECT_TIMEOUT;
+    case WIFI_MGR_CAND_NO_IP:           return DEVICE_PROV_ERR_WIFI_NO_IP;
+    case WIFI_MGR_CAND_STORAGE_UNSAFE:  return DEVICE_PROV_ERR_APPLY_FAILED;
+    default:                            return DEVICE_PROV_ERR_WIFI_CONNECT_TIMEOUT;
+    }
+}
+
+static device_prov_error_t ble_prov_server_probe(
+    void *ctx, const char *host, uint16_t port,
+    const uint8_t psk[DEVICE_PROVISIONING_PSK_LEN], const char *node_id)
+{
+    (void)ctx;
+    if (host == NULL || psk == NULL || node_id == NULL ||
+        strlen(host) >= sizeof s_prov_probe_job.host ||
+        strlen(node_id) >= sizeof s_prov_probe_job.identity) {
+        return DEVICE_PROV_ERR_SERVER_TLS_FAILED;
+    }
+    if (s_prov_probe_done == NULL) {
+        s_prov_probe_done = xSemaphoreCreateBinary();
+    }
+    if (s_prov_probe_done == NULL || s_prov_probe_inflight) {
+        ESP_LOGW(TAG, "BLE PROVISION: server probe unavailable (sem=%p inflight=%d)",
+                 (void *)s_prov_probe_done, (int)s_prov_probe_inflight);
+        return DEVICE_PROV_ERR_SERVER_UNREACHABLE;
+    }
+    while (xSemaphoreTake(s_prov_probe_done, 0) == pdTRUE) { /* drain stale */ }
+
+    memset(&s_prov_probe_job, 0, sizeof s_prov_probe_job);
+    strlcpy(s_prov_probe_job.host, host, sizeof s_prov_probe_job.host);
+    s_prov_probe_job.port = port;
+    memcpy(s_prov_probe_job.psk, psk, sizeof s_prov_probe_job.psk);
+    strlcpy(s_prov_probe_job.identity, node_id, sizeof s_prov_probe_job.identity);
+    s_prov_probe_job.result = TLS_ESP_PROBE_OTHER;
+    s_prov_probe_inflight = true;
+    if (xTaskCreate(ble_prov_probe_task, "prov_probe", BLE_PROV_PROBE_STACK,
+                    &s_prov_probe_job, 5, NULL) != pdPASS) {
+        s_prov_probe_inflight = false;
+        ble_secure_zero(&s_prov_probe_job, sizeof s_prov_probe_job);
+        ESP_LOGE(TAG, "BLE PROVISION: probe task create failed");
+        return DEVICE_PROV_ERR_SERVER_UNREACHABLE;
+    }
+    if (xSemaphoreTake(s_prov_probe_done, pdMS_TO_TICKS(BLE_PROV_PROBE_WAIT_MS)) != pdTRUE) {
+        ESP_LOGE(TAG, "BLE PROVISION: server probe timed out");
+        /* 任务仍可能持有 job，暂不清零/复用（inflight 未清，直到任务结束；
+         * 任务在通知信号量前自行清零 psk/identity，结束前不再访问 job）。 */
+        return DEVICE_PROV_ERR_SERVER_TLS_FAILED;
+    }
+    tls_esp_probe_result_t pr = s_prov_probe_job.result;
+    ble_secure_zero(&s_prov_probe_job, sizeof s_prov_probe_job);
+    switch (pr) {
+    case TLS_ESP_PROBE_OK:
+        return DEVICE_PROV_OK;
+    case TLS_ESP_PROBE_UNREACHABLE:
+        return DEVICE_PROV_ERR_SERVER_UNREACHABLE;
+    case TLS_ESP_PROBE_TLS_FAILED:
+    case TLS_ESP_PROBE_LOCAL_CONFIG:
+    case TLS_ESP_PROBE_OTHER:
+    default:
+        return DEVICE_PROV_ERR_SERVER_TLS_FAILED;
+    }
+}
+
+/* 应用阶段快照：用于 NVS 写入/热生效失败时恢复原配置（已配置设备尽量不变）。 */
+typedef struct {
+    bool has_wifi;
+    char wifi_ssid[33];
+    char wifi_password[65];
+    link_cfg_t link_cfg;
+    bool link_cfg_from_nvs;
+    bool has_link_psk;
+    uint8_t link_psk[DEVICE_PROVISIONING_PSK_LEN];
+    bool has_ble_auth;
+    uint8_t ble_auth_key[DEVICE_PROVISIONING_BLE_KEY_LEN];
+} ble_prov_snapshot_t;
+
+static void ble_prov_snapshot_take(ble_prov_snapshot_t *snap)
+{
+    memset(snap, 0, sizeof *snap);
+    snap->has_wifi = wifi_mgr_load_credentials(snap->wifi_ssid,
+                                               sizeof snap->wifi_ssid,
+                                               snap->wifi_password,
+                                               sizeof snap->wifi_password);
+    if (link_cfg_load(&snap->link_cfg) == ESP_OK) {
+        snap->link_cfg_from_nvs = (link_cfg_get_source() == LINK_CFG_SOURCE_NVS);
+    }
+    snap->has_link_psk = (link_psk_load(snap->link_psk) == ESP_OK);
+    snap->has_ble_auth = (ble_auth_key_load(snap->ble_auth_key) == ESP_OK);
+}
+
+/* 回滚快照到 NVS：任一写入失败都记录（日志不得包含密钥）并返回 false。 */
+static bool ble_prov_snapshot_restore(const ble_prov_snapshot_t *snap)
+{
+    bool ok = true;
+    if (snap->has_wifi) {
+        if (!wifi_mgr_save_credentials(snap->wifi_ssid, snap->wifi_password)) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback wifi credentials failed");
+            ok = false;
+        }
+    } else {
+        if (!wifi_mgr_clear_credentials()) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback wifi credentials clear failed");
+            ok = false;
+        }
+    }
+    if (snap->link_cfg_from_nvs) {
+        esp_err_t err = link_cfg_save(&snap->link_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback link_cfg save failed: %s",
+                     esp_err_to_name(err));
+            ok = false;
+        }
+    } else {
+        esp_err_t err = link_cfg_clear();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback link_cfg clear failed: %s",
+                     esp_err_to_name(err));
+            ok = false;
+        }
+    }
+    if (snap->has_link_psk) {
+        esp_err_t err = link_psk_store(snap->link_psk);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback link_psk store failed: %s",
+                     esp_err_to_name(err));
+            ok = false;
+        }
+    } else {
+        esp_err_t err = link_psk_clear();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback link_psk clear failed: %s",
+                     esp_err_to_name(err));
+            ok = false;
+        }
+    }
+    if (snap->has_ble_auth) {
+        esp_err_t err = ble_auth_key_store(snap->ble_auth_key);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback ble_auth key store failed: %s",
+                     esp_err_to_name(err));
+            ok = false;
+        }
+    } else {
+        esp_err_t err = ble_auth_key_clear();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "BLE PROVISION: rollback ble_auth key clear failed: %s",
+                     esp_err_to_name(err));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static bool s_prov_hot_apply_called;
+
+/* 落盘后热生效：安全点重载链路（同步等 ack）→ 提交候选 WiFi（不重启）。 */
+static esp_err_t ble_prov_hot_apply(void *ctx)
+{
+    (void)ctx;
+    s_prov_hot_apply_called = true;
+    esp_err_t lerr = device_link_wiring_reload_psk_cfg();
+    if (lerr != ESP_OK) {
+        ESP_LOGW(TAG, "BLE PROVISION: link hot reload failed: %s",
+                 esp_err_to_name(lerr));
+        return lerr;
+    }
+    wifi_mgr_candidate_commit();
+    return ESP_OK;
+}
+
+/* PROVISION(0x16)：选 K_sess → AES-256-GCM 解密 → 解析内层 TLV → 格式校验 →
+ * 候选 WiFi 校验 → 服务器 TLS-PSK 探针 → 全通过才按序写 NVS + 热生效（不重启）。
+ * 任何校验失败不写 NVS、不重启、原配置保持、BLE 可原连接重试。 */
+static esp_err_t ble_ops_provision(void *ctx, uint32_t request_id,
+                                   const uint8_t iv[12],
+                                   const uint8_t *ciphertext, size_t ciphertext_len,
+                                   const uint8_t *hmac_session_key, bool authenticated,
+                                   bool *applied, bool *reboot_required,
+                                   const char **error_code)
+{
+    (void)ctx;
+    if (error_code != NULL) *error_code = NULL;
+    if (iv == NULL || ciphertext == NULL || applied == NULL ||
+        reboot_required == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *applied = false;
+    *reboot_required = false;
+    if (ciphertext_len < BLE_AUTH_GCM_TAG_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 已认证态（已配置设备）：HMAC 会话密钥；未配置态：0x17 建立的 ECDH 会话密钥。 */
+    uint8_t sess_key[BLE_AUTH_SESSION_KEY_LEN];
+    memset(sess_key, 0, sizeof sess_key);
+    if (authenticated) {
+        if (hmac_session_key == NULL) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        memcpy(sess_key, hmac_session_key, sizeof sess_key);
+    } else {
+        if (!s_prov_ecdh_valid) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        memcpy(sess_key, s_prov_ecdh_key, sizeof sess_key);
+    }
+
+    uint8_t aad[BLE_AUTH_PROVISION_AAD_LEN];
+    ble_auth_provision_aad(request_id, aad);
+
+    const size_t pt_cap = ciphertext_len - BLE_AUTH_GCM_TAG_LEN;
+    uint8_t *pt = (uint8_t *)malloc(pt_cap > 0 ? pt_cap : 1u);
+    if (pt == NULL) {
+        ble_secure_zero(sess_key, sizeof sess_key);
+        return ESP_ERR_NO_MEM;
+    }
+    size_t pt_len = 0;
+    esp_err_t err = ble_auth_esp_gcm_decrypt(sess_key, iv, aad, sizeof aad,
+                                             ciphertext, ciphertext_len,
+                                             pt, pt_cap, &pt_len);
+    ble_secure_zero(sess_key, sizeof sess_key);
+    if (err != ESP_OK) {
+        ble_secure_zero(pt, pt_cap);
+        free(pt);
+        return err;
+    }
+
+    device_provisioning_request_t req;
+    memset(&req, 0, sizeof req);
+    err = device_provisioning_parse_tlv(pt, pt_len, &req);
+    if (err == ESP_OK) {
+        /* 环节 A：格式校验（未配置态 ble_auth_key 必填；已配置态可选）。 */
+        err = device_provisioning_validate(&req, !authenticated);
+    }
+    if (err == ESP_OK) {
+        app_state_t *st = app_state_get();
+        const char *node_id = (st != NULL) ? st->node_id : NULL;
+        const device_provisioning_probe_t probe = {
+            .ctx = NULL,
+            .wifi_validate = ble_prov_wifi_validate,
+            .server_probe = ble_prov_server_probe,
+        };
+        /* 环节 B/C：候选 WiFi + 服务器 TLS-PSK 探针（只读，不写 NVS）。 */
+        device_prov_error_t verr = device_provisioning_validate_candidate(
+            &req, !authenticated, node_id, &probe);
+        if (verr != DEVICE_PROV_OK) {
+            /* 失败恢复旧 WiFi（候选若已切换）；未配置态回待配网空闲。 */
+            wifi_mgr_candidate_abort();
+            if (error_code != NULL) {
+                *error_code = device_provisioning_error_code(verr);
+            }
+            err = (verr == DEVICE_PROV_ERR_INVALID_PARAM) ? ESP_ERR_INVALID_ARG
+                                                          : ESP_FAIL;
+        } else {
+            ble_prov_snapshot_t snap;
+            ble_prov_snapshot_take(&snap);
+            s_prov_hot_apply_called = false;
+            const device_provisioning_backend_t backend = {
+                .ctx = NULL,
+                .wifi_save = ble_prov_wifi_save,
+                .link_cfg_save = ble_prov_link_cfg_save,
+                .link_psk_store = ble_prov_link_psk_store,
+                .ble_auth_key_store = ble_prov_ble_auth_key_store,
+                .hot_apply = ble_prov_hot_apply,
+            };
+            /* 环节 D：按序落盘 + 热生效（不重启）。 */
+            bool a = false, r = false;
+            device_prov_error_t aerr = device_provisioning_apply_live(
+                &req, &backend, !authenticated, &a, &r);
+            if (aerr != DEVICE_PROV_OK) {
+                ESP_LOGW(TAG, "BLE PROVISION: apply failed (%s) — rolling back",
+                         device_provisioning_error_code(aerr));
+                wifi_mgr_candidate_abort();
+                if (!ble_prov_snapshot_restore(&snap)) {
+                    ESP_LOGE(TAG, "BLE PROVISION: rollback restore incomplete; "
+                                  "some NVS entries may not be restored");
+                }
+                if (s_prov_hot_apply_called) {
+                    /* 链路由热生效可能已被改动：恢复旧 NVS 后再请求安全点重载旧配置。 */
+                    esp_err_t rr = device_link_wiring_reload_psk_cfg();
+                    if (rr != ESP_OK) {
+                        ESP_LOGW(TAG, "BLE PROVISION: rollback link reload failed: %s",
+                                 esp_err_to_name(rr));
+                    }
+                }
+                if (error_code != NULL) {
+                    *error_code = device_provisioning_error_code(aerr);
+                }
+                err = ESP_FAIL;
+            } else {
+                *applied = a;
+                *reboot_required = r;   /* §13 热生效：false（保持 field11 兼容） */
+                err = ESP_OK;
+            }
+            ble_secure_zero(&snap, sizeof snap);
+        }
+    }
+
+    /* 明文缓冲含 WiFi 密码与密钥；无论成败都清零后再释放。 */
+    ble_secure_zero(&req, sizeof req);
+    ble_secure_zero(pt, pt_cap);
+    free(pt);
+    if (err == ESP_OK) {
+        /* 成功后销毁 ECDH 会话，防同会话重放；失败保留会话供原连接重试。 */
+        ble_prov_ecdh_clear();
+    }
+    return err;
+}
+
 static esp_err_t ble_ops_info_get(void *ctx, ble_info_t *out)
 {
     (void)ctx;
@@ -1173,6 +1680,9 @@ static esp_err_t ble_ops_info_get(void *ctx, ble_info_t *out)
     out->uptime_sec = app_state_uptime_sec_now();
     out->wifi_state = (uint8_t)wifi_mgr_get_state();
     out->link_state = ble_link_state_code();
+    /* GET_INFO field 21 caps：bit0=支持加密 PROVISION（本固件恒支持）；
+     * bit1=当前未配置/可蓝牙配网（与 device_unprovisioned 同一判据）。 */
+    out->caps = 0x01u | (ble_provisioning_open(NULL) ? 0x02u : 0u);
 
     nvs_stats_t ns;
     if (nvs_get_stats(NULL, &ns) == ESP_OK) {
@@ -1338,43 +1848,28 @@ static const ble_proto_ops_t s_ble_ops = {
     .ota_active = ble_ops_ota_active,
     .reboot = ble_ops_reboot,
     .factory_reset = ble_ops_factory_reset,
+    .prov_key_exchange = ble_ops_prov_key_exchange,
+    .provision = ble_ops_provision,
+    .prov_session_reset = ble_ops_prov_session_reset,
 };
 
-/* BLE 鉴权密钥 provider：来自构建期 Kconfig `CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX`
- * （32 位 hex = 16 字节），不读 cert_store / certs 分区 / NVS。
- * 该值必须与后端该设备的 BLE auth key 一致；默认空串或非法 ⇒ has_key=false
- * ⇒ BLE 鉴权 fail-closed（不崩溃，但拒绝所有 BLE 管理命令握手）。 */
-#ifndef CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX
-#define CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX ""
-#endif
-
-static uint8_t s_ble_auth_key[BLE_AUTH_KEY_LEN];
-static bool    s_ble_auth_key_checked;
-static bool    s_ble_auth_key_valid;
-
-static void ble_auth_key_prepare(void)
-{
-    if (s_ble_auth_key_checked) return;
-    s_ble_auth_key_checked = true;
-    s_ble_auth_key_valid =
-        (ble_auth_key_parse_hex(CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX, s_ble_auth_key) == ESP_OK);
-    if (!s_ble_auth_key_valid) {
-        memset(s_ble_auth_key, 0, sizeof(s_ble_auth_key));
-        ESP_LOGW(TAG, "BLE auth key not configured/invalid "
-                      "(CONFIG_EHOME_DEVICE_BLE_AUTH_KEY_HEX): BLE local management "
-                      "authentication is fail-closed until a 32-hex key matching the "
-                      "backend is injected at build time");
-    }
-}
-
-static esp_err_t ble_auth_key_provider(void *ctx, uint8_t key_out[BLE_AUTH_KEY_LEN], bool *has_key_out)
+/* BLE 鉴权密钥 provider：每次从加密 NVS（ble_auth_key_load）读取，不缓存。
+ * 未配置/非法 ⇒ has_key=false ⇒ BLE 握手 fail-closed，同时设备处于蓝牙待配网态
+ * （ble_provisioning_open 与这里使用同一判据）。密钥由蓝牙配网 PROVISION 写入。 */
+static esp_err_t ble_auth_key_provider(void *ctx, uint8_t key_out[BLE_AUTH_KEY_LEN],
+                                       bool *has_key_out)
 {
     (void)ctx;
     if (key_out == NULL || has_key_out == NULL) return ESP_ERR_INVALID_ARG;
     *has_key_out = false;
-    ble_auth_key_prepare();
-    if (!s_ble_auth_key_valid) return ESP_OK;
-    memcpy(key_out, s_ble_auth_key, BLE_AUTH_KEY_LEN);
+    uint8_t key[BLE_AUTH_KEY_LEN];
+    esp_err_t err = ble_auth_key_load(key);
+    if (err != ESP_OK) {
+        ble_secure_zero(key, sizeof key);
+        return ESP_OK;   /* 未配置 = fail-closed（has_key=false），不是错误 */
+    }
+    memcpy(key_out, key, BLE_AUTH_KEY_LEN);
+    ble_secure_zero(key, sizeof key);
     *has_key_out = true;
     return ESP_OK;
 }
@@ -1393,7 +1888,6 @@ static void ble_local_init(void)
         ESP_LOGE(TAG, "BLE local management: failed to create mutexes");
         return;
     }
-    ble_auth_key_prepare();
 
     ESP_LOGI(TAG, "BLE init: internal free=%u largest=%u (before init)",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1409,6 +1903,8 @@ static void ble_local_init(void)
     cfg.bulk_write_ctx = NULL;
     cfg.link_state_changed = ble_link_state_bridge;
     cfg.link_state_ctx = NULL;
+    cfg.device_unprovisioned = ble_provisioning_open;
+    cfg.device_unprovisioned_ctx = NULL;
 
     esp_err_t err = ble_mgr_init(&cfg);
     if (err != ESP_OK) {
@@ -1582,7 +2078,7 @@ void app_main(void)
 
     /* ---- Server link cfg (task-7) ----
      * link_cfg 读取 NVS 覆盖值（无/坏则编译期默认）。设备链路认证为纯 TLS1.3 PSK
-     * （PSK 由编译期配置注入），不初始化/不读取任何证书分区。 */
+     * （PSK 由加密 NVS link_psk 提供，经蓝牙配网写入），不初始化/不读取任何证书分区。 */
     {
         link_cfg_t lcfg;
         memset(&lcfg, 0, sizeof(lcfg));
@@ -1628,6 +2124,11 @@ void app_main(void)
 #endif
     wifi_mgr_start();
     log_boot_heap("after wifi_start");
+    /* 未配置首启：wifi_mgr_start() 保持初始 DISCONNECTED（状态未变化，回调不触发）；
+     * 补一次回调，让 LED 进入未配置等待配网的黄色快闪，而不是停在启动白灯。 */
+    if (wifi_mgr_get_state() == WIFI_MGR_DISCONNECTED) {
+        on_wifi_state_cb(WIFI_MGR_DISCONNECTED, s);
+    }
 
     /* ---- Background tasks ---- */
     /* StatusReport now carries runtime queue/performance metrics and nested
@@ -1716,26 +2217,14 @@ void app_main(void)
      *   报错会让默认构建变吵；而"启用了却拿不到 session"才是真异常，
      *   那种情况下面单独判并报错。 */
     {
-        struct session *sess = device_link_wiring_session();
-        if (sess != NULL) {
-            transport_t *t3 = session_transport_create(sess);
-            if (t3 == NULL) {
-                /* ⚠ 2026-10-08（§194）：MQTT 已移除 ⇒ 这里**没有兜底**了。
-                 * 注册失败就是**完全没有上行**，必须响亮报错（不再说"仍走 MQTT"）。 */
-                ESP_LOGE(TAG, "3.0 transport 注册失败 ⇒ **没有任何可用上行**（MQTT 已移除，无兜底）");
-            } else {
-                if (s_sess_bind_lock == NULL) s_sess_bind_lock = xSemaphoreCreateMutex();
-                xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
-                s_sess_transport = t3;
-                /* 创建期间若已发生重建（回调未见 transport），以此刻 wiring 当前
-                 * session 为准再绑定一次，避免仍指向旧会话。 */
-                session_transport_rebind(t3, device_link_wiring_session());
-                xSemaphoreGive(s_sess_bind_lock);
-                ESP_LOGI(TAG, "3.0 session transport registered (follows session rebuilds)");
-            }
-            /* 不再注入 session_transport_set_gate()：那个闸的唯一用途是
-             * "在 MQTT 与 3.0 之间选一条以防双发"，只剩一条传输后无意义。 */
-        }
+        /* 未配置首启时可能尚无 session（无 PSK）：session_transport_ensure_locked()
+         * 此时不创建；首次蓝牙配网热生效后由 on_devlink_session_change 延迟创建并注册。 */
+        if (s_sess_bind_lock == NULL) s_sess_bind_lock = xSemaphoreCreateMutex();
+        if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
+        session_transport_ensure_locked((session_t *)device_link_wiring_session());
+        if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
+        /* 不再注入 session_transport_set_gate()：那个闸的唯一用途是
+         * "在 MQTT 与 3.0 之间选一条以防双发"，只剩一条传输后无意义。 */
     }
 
     /* 8.3: Initialize task watchdog — 10 second timeout, panic on timeout

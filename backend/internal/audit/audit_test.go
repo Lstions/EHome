@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"errors"
 	"testing"
 
 	"ehome/backend/internal/models"
@@ -60,4 +61,19 @@ func auditFailureMetricValue(t *testing.T) float64 {
 		t.Fatal(err)
 	}
 	return metric.GetCounter().GetValue()
+}
+
+func TestWriterRejectsProvisioningKeyMetadata(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	writer := NewWriter(db)
+	for _, key := range []string{"ble_auth_key", "link_psk", "key"} {
+		err := writer.Write(Event{ActorType: "user", EventName: "test.provisioning.sensitive", Result: "success", Metadata: map[string]interface{}{key: "leak"}})
+		if !errors.Is(err, ErrSensitiveMetadata) {
+			t.Fatalf("sensitive key %q: err=%v want ErrSensitiveMetadata", key, err)
+		}
+	}
+	// model_key 是固件生命周期审计既有字段（非密钥），不能被 "key" 误杀。
+	if err := writer.Write(Event{ActorType: "user", EventName: "test.provisioning.allowed", Result: "success", Metadata: map[string]interface{}{"model_key": "C6-N8", "node_id": "node-1"}}); err != nil {
+		t.Fatalf("non-secret model_key metadata rejected: %v", err)
+	}
 }
