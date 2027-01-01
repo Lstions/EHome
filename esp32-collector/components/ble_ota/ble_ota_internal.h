@@ -5,6 +5,8 @@
 #ifndef EHOME_BLE_OTA_INTERNAL_H
 #define EHOME_BLE_OTA_INTERNAL_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +19,11 @@ extern "C" {
  * 调用前必须已 ble_ota_init()。
  */
 void ble_ota_process_pending(void);
+
+/**
+ * @brief 宿主测试观测：写入任务是否已创建（首次 begin 懒创建、常驻，deinit 清除）。
+ */
+bool ble_ota_writer_task_created(void);
 
 #ifdef __cplusplus
 }

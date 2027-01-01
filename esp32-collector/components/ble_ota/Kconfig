@@ -5,15 +5,18 @@ menu "EHome BLE OTA"
     depends on EHOME_BLE_ENABLED
 
     config EHOME_BLE_OTA_QUEUE_BYTES
-        int "BLE OTA data ring queue size (bytes, internal RAM)"
+        int "BLE OTA data ring queue size (bytes, shared OTA staging buffer)"
         range 2048 65536
-        default 8192
+        default 4096
         help
             Ring queue buffering BULK payload bytes between the NimBLE host
             callback (producer) and the independent flash writer task
-            (consumer). Allocated from internal RAM because esp_ota_write()
-            runs with the flash cache disabled for part of the operation.
-            Must be >= CONFIG_EHOME_BLE_OTA_WINDOW_BYTES.
+            (consumer). The ring uses the shared 4 KB OTA staging buffer
+            (s_ota_io_buf in components/ota/ota.c, internal RAM, owned only
+            during a BLE OTA session -- no separate heap queue is allocated).
+            Default 4096 matches that shared buffer capacity; the actual
+            capacity is the acquired staging buffer size. Must be >=
+            CONFIG_EHOME_BLE_OTA_WINDOW_BYTES.
 
     config EHOME_BLE_OTA_WINDOW_BYTES
         int "BLE OTA flow-control window (bytes)"

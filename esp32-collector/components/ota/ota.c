@@ -125,6 +125,52 @@ _Static_assert(OTA_IO_CHUNK_BYTES == 4096,
                "OTA chunk size is part of the single-buffer memory budget");
 static uint8_t s_ota_io_buf[OTA_IO_CHUNK_BYTES];
 
+/* Shared staging ownership (ota_internal.h).  At most one transport/phase
+ * may use s_ota_io_buf at a time; the atomic owner enforces that without any
+ * dynamic allocation.  HTTP download holds HTTP; BLE holds BLE for its whole
+ * session ring; the post-download validation phase holds VERIFY. */
+static int s_staging_owner = OTA_STAGING_OWNER_NONE;
+
+esp_err_t ota_staging_acquire(ota_staging_owner_t owner, uint8_t **buf, size_t *cap)
+{
+    if (buf != NULL) {
+        *buf = NULL;
+    }
+    if (cap != NULL) {
+        *cap = 0;
+    }
+    if (buf == NULL || cap == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (owner != OTA_STAGING_OWNER_HTTP && owner != OTA_STAGING_OWNER_BLE &&
+        owner != OTA_STAGING_OWNER_VERIFY) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    int expected = OTA_STAGING_OWNER_NONE;
+    if (!__atomic_compare_exchange_n(&s_staging_owner, &expected, (int)owner,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    *buf = s_ota_io_buf;
+    *cap = OTA_IO_CHUNK_BYTES;
+    return ESP_OK;
+}
+
+void ota_staging_release(ota_staging_owner_t owner)
+{
+    if (owner != OTA_STAGING_OWNER_HTTP && owner != OTA_STAGING_OWNER_BLE &&
+        owner != OTA_STAGING_OWNER_VERIFY) {
+        return;
+    }
+    int expected = (int)owner;
+    if (!__atomic_compare_exchange_n(&s_staging_owner, &expected,
+                                     OTA_STAGING_OWNER_NONE, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ESP_LOGW(TAG, "staging release ignored: owner=%d current=%d",
+                 (int)owner, expected);
+    }
+}
+
 /**
  * Write one OTA payload chunk (declared in ota_internal.h).  Single choke
  * point for the HTTP download phase and the future BLE GATT transfer: same
@@ -546,21 +592,23 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
         }
 
         int total = 0, last_pct = -1;
-        uint8_t *rx_buf = malloc(4096);
-        if (!rx_buf) {
-            ESP_LOGE(TAG, "Failed to allocate receive buffer");
+        uint8_t *rx_buf = NULL;
+        size_t rx_cap = 0;
+        err = ota_staging_acquire(OTA_STAGING_OWNER_HTTP, &rx_buf, &rx_cap);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "HTTPS OTA staging acquire failed: %s", esp_err_to_name(err));
             (void)esp_ota_abort(ota_handle);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
-            return ESP_ERR_NO_MEM;
+            return err;
         }
 
         int n;
-        while ((n = esp_http_client_read(client, (char *)rx_buf, 4096)) > 0) {
-            err = esp_ota_write(ota_handle, rx_buf, n);
+        while ((n = esp_http_client_read(client, (char *)rx_buf, (int)rx_cap)) > 0) {
+            err = ota_write_chunk(ota_handle, rx_buf, (size_t)n);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "esp_ota_write failed at %d bytes: %s", total, esp_err_to_name(err));
-                free(rx_buf);
+                ota_staging_release(OTA_STAGING_OWNER_HTTP);
                 (void)esp_ota_abort(ota_handle);
                 esp_http_client_close(client);
                 esp_http_client_cleanup(client);
@@ -574,10 +622,11 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
                 last_pct = pct;
             }
         }
+        /* Download loop finished: no more reads from the shared staging buffer. */
+        ota_staging_release(OTA_STAGING_OWNER_HTTP);
 
         if (n < 0) {
             ESP_LOGE(TAG, "HTTPS read failed at %d bytes: %d", total, n);
-            free(rx_buf);
             (void)esp_ota_abort(ota_handle);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
@@ -585,14 +634,12 @@ static esp_err_t ota_download(const char *url, uint64_t expected_size,
         }
         if (cl > 0 && total < cl) {
             ESP_LOGE(TAG, "HTTPS download incomplete: %d/%d bytes", total, cl);
-            free(rx_buf);
             (void)esp_ota_abort(ota_handle);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             return ESP_FAIL;
         }
 
-        free(rx_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
 
@@ -672,12 +719,24 @@ static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes,
     }
 
     int total = 0, last_pct = -1;
+    /* Shared 4 KiB staging buffer replaces the old per-download malloc(4096). */
+    uint8_t *rx_buf = NULL;
+    size_t rx_cap = 0;
+    err = ota_staging_acquire(OTA_STAGING_OWNER_HTTP, &rx_buf, &rx_cap);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP OTA staging acquire failed: %s", esp_err_to_name(err));
+        (void)esp_ota_abort(handle);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return err;
+    }
+
     int n;
-    while ((n = esp_http_client_read(client, (char *)s_ota_io_buf,
-                                      OTA_IO_CHUNK_BYTES)) > 0) {
-        err = ota_write_chunk(handle, s_ota_io_buf, (size_t)n);
+    while ((n = esp_http_client_read(client, (char *)rx_buf, (int)rx_cap)) > 0) {
+        err = ota_write_chunk(handle, rx_buf, (size_t)n);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "ota_write FAILED at %d bytes", total);
+            ota_staging_release(OTA_STAGING_OWNER_HTTP);
             (void)esp_ota_abort(handle);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
@@ -691,6 +750,8 @@ static esp_err_t ota_download_http(const char *url, uint32_t *out_total_bytes,
             last_pct = pct;
         }
     }
+    /* Download loop finished: release before handling terminal/error paths. */
+    ota_staging_release(OTA_STAGING_OWNER_HTTP);
 
     if (n < 0) {
         ESP_LOGE(TAG, "HTTP read failed at %d bytes: %d", total, n);
@@ -795,10 +856,22 @@ static ota_attempt_result_t ota_try_download(const ota_cmd_t *cmd,
     exp.expected_size = cmd->size_bytes;
     exp.allow_legacy_no_identity = true;   /* HTTP 兼容无身份块的旧镜像 */
 
-    fw_validate_workspace_t ws = { .buf = s_ota_io_buf, .buf_len = sizeof(s_ota_io_buf) };
+    /* 校验阶段通过 staging API 复用同一块共享缓冲（下载已先释放 HTTP）。 */
+    uint8_t *verify_buf = NULL;
+    size_t verify_cap = 0;
+    err = ota_staging_acquire(OTA_STAGING_OWNER_VERIFY, &verify_buf, &verify_cap);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "verify staging acquire failed: %s", esp_err_to_name(err));
+        res.err = err;
+        res.retryable = false;
+        res.error_msg = "image read failed";
+        return res;
+    }
+    fw_validate_workspace_t ws = { .buf = verify_buf, .buf_len = verify_cap };
     fw_image_identity_t ident;
     fw_validate_result_t vr = fw_validate_image(ota_partition_read_cb, (void *)(uintptr_t)upd,
                                                  (uint64_t)total_bytes, &exp, &ws, &ident);
+    ota_staging_release(OTA_STAGING_OWNER_VERIFY);
     if (vr != FW_VALIDATE_OK) {
         ESP_LOGE(TAG, "image validation failed: %s", fw_validate_result_name(vr));
         res.err = ESP_ERR_INVALID_RESPONSE;

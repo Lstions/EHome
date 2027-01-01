@@ -14,6 +14,7 @@
 #include "ble_ota.h"
 #include "ble_ota_internal.h"
 #include "ota_local.h"
+#include "ota_internal.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -64,6 +65,45 @@ void *heap_caps_malloc(size_t size, unsigned caps)
     g_alloc_size = size;
     if (g_alloc_fail) return NULL;
     return malloc(size);
+}
+
+/* ==================================================================== */
+/* 共享 OTA staging 假实现（真实实现在 ota.c；这里只验证 owner 生命周期） */
+/* ==================================================================== */
+static int g_staging_owner = OTA_STAGING_OWNER_NONE;
+static uint8_t g_staging_pool[OTA_WRITE_CHUNK_MAX];
+static int g_staging_acquires;
+static int g_staging_releases;
+static int g_writes_without_staging;
+
+esp_err_t ota_staging_acquire(ota_staging_owner_t owner, uint8_t **buf, size_t *cap)
+{
+    if (buf != NULL) *buf = NULL;
+    if (cap != NULL) *cap = 0;
+    if (buf == NULL || cap == NULL ||
+        (owner != OTA_STAGING_OWNER_HTTP && owner != OTA_STAGING_OWNER_BLE &&
+         owner != OTA_STAGING_OWNER_VERIFY)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (g_staging_owner != OTA_STAGING_OWNER_NONE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    g_staging_owner = (int)owner;
+    g_staging_acquires++;
+    *buf = g_staging_pool;
+    *cap = sizeof g_staging_pool;
+    return ESP_OK;
+}
+
+void ota_staging_release(ota_staging_owner_t owner)
+{
+    if (owner == OTA_STAGING_OWNER_NONE) {
+        return;
+    }
+    if (g_staging_owner == (int)owner) {
+        g_staging_owner = OTA_STAGING_OWNER_NONE;
+        g_staging_releases++;
+    }
 }
 
 /* ==================================================================== */
@@ -121,6 +161,10 @@ esp_err_t ota_local_write(const uint8_t *data, size_t len)
     g_during_write_hook = NULL;
     if (whook != NULL) whook();
     g_write_calls++;
+    /* 写入任务只允许在 BLE 持有共享 staging 时访问环形队列。 */
+    if (g_staging_owner != OTA_STAGING_OWNER_BLE) {
+        g_writes_without_staging++;
+    }
     if (g_fail_write) {
         g_local_open = false;
         return ESP_FAIL;
@@ -207,6 +251,10 @@ static void reset_fakes(void)
     g_alloc_calls = 0;
     g_alloc_caps = 0;
     g_alloc_size = 0;
+    g_staging_owner = OTA_STAGING_OWNER_NONE;
+    g_staging_acquires = 0;
+    g_staging_releases = 0;
+    g_writes_without_staging = 0;
     g_test_time_us = 0;
 }
 
@@ -259,14 +307,20 @@ static esp_err_t push_next(size_t total, size_t chunk, bool drain)
 static void test_init_and_begin(void)
 {
     reset_fakes();
+    /* 懒生命周期：init 只初始化锁/状态，不分配队列、不创建任务、不占 staging。
+     * 即使堆分配全部失败也必须成功。 */
     g_alloc_fail = true;
-    CHECK(ble_ota_init() == ESP_ERR_NO_MEM, "init fails on queue alloc failure");
-    CHECK(g_alloc_caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-          "queue alloc requests internal 8-bit RAM");
-    CHECK(g_alloc_size == 8192, "default queue size 8192");
+    CHECK(ble_ota_init() == ESP_OK, "init succeeds without heap allocation");
+    CHECK(g_alloc_calls == 0, "init does not allocate ring queue");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE && g_staging_acquires == 0,
+          "init does not acquire staging");
+    CHECK(!ble_ota_writer_task_created(), "init does not create writer task");
+    ble_ota_deinit();
 
     start_case();
-    CHECK(g_alloc_calls == 1, "one queue alloc");
+    CHECK(g_alloc_calls == 0, "no queue alloc after init");
+    CHECK(!ble_ota_writer_task_created(), "no writer task after init");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "no staging owner after init");
     ble_ota_status_t st;
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_IDLE && st.total_size == 0 && st.last_error == 0,
@@ -287,6 +341,9 @@ static void test_init_and_begin(void)
     CHECK(ble_ota_begin((uint64_t)UINT32_MAX + 1u, sha, "v", &out) == ESP_ERR_INVALID_SIZE,
           ">4GiB size rejected");
     CHECK(g_begin_calls == 0, "no local begin on rejected args");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE && g_staging_acquires == 0,
+          "rejected begin does not acquire staging");
+    CHECK(!ble_ota_writer_task_created(), "rejected begin does not create task");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_IDLE && st.last_error == 0,
           "rejected begin leaves idle/no error");
@@ -294,11 +351,20 @@ static void test_init_and_begin(void)
     g_http_busy = true;
     CHECK(ble_ota_begin(512, sha, "v", &out) == ESP_ERR_INVALID_STATE,
           "HTTP OTA busy maps to invalid_state");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "failed local begin releases staging");
+    CHECK(g_staging_acquires == 1 && g_staging_releases == 1,
+          "failed local begin acquire/release balanced");
+    CHECK(!ble_ota_writer_task_created(), "failed local begin does not create task");
     g_http_busy = false;
 
     make_payload(512, 1);
     g_part_size = FAKE_PART_SIZE;
     CHECK(ble_ota_begin(512, sha, "2.10.0", &out) == ESP_OK, "begin ok");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "begin acquires BLE staging");
+    CHECK(g_staging_acquires == 2, "successful begin acquires staging once");
+    CHECK(ble_ota_writer_task_created(), "begin lazily creates writer task");
+    CHECK(g_alloc_calls == 0, "begin does not heap-allocate queue");
     CHECK(out.chunk_max == 249 && out.window_bytes == 4096 &&
           out.max_image_size == FAKE_PART_SIZE && out.partition_size == FAKE_PART_SIZE,
           "begin response fields");
@@ -312,18 +378,23 @@ static void test_init_and_begin(void)
 
     CHECK(ble_ota_begin(100, sha, "v2", &out) == ESP_ERR_INVALID_STATE,
           "second begin while receiving rejected");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE,
+          "rejected second begin leaves staging owned by session");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_RECEIVING && st.total_size == 512,
           "active session intact after rejected begin");
 
     /* 未收满 finish -> incomplete */
     CHECK(ble_ota_finish() == ESP_ERR_INVALID_SIZE, "finish incomplete rejected");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "incomplete finish releases staging");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == BLE_OTA_ERR_INCOMPLETE,
           "incomplete sets ERROR/INCOMPLETE");
     CHECK(!ble_ota_active(), "inactive after incomplete");
     ble_ota_process_pending();
     CHECK(g_abort_calls >= 1 && !g_local_open, "local aborted on incomplete");
+    CHECK(g_writes_without_staging == 0, "no writer writes without staging");
     ble_ota_deinit();
 }
 
@@ -499,9 +570,13 @@ static void test_queue_full_and_finish_failures(void)
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == BLE_OTA_ERR_QUEUE_FULL &&
           st.bytes_received == g_off, "queue full -> ERROR/QUEUE_FULL, accepted count kept");
-    CHECK(g_off == 32 * 249, "queue accepted 32 chunks before full");
+    CHECK(g_off == 16 * 249, "queue accepted 16 chunks (4096 B shared ring) before full");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE,
+          "staging still held while abort is pending");
     ble_ota_process_pending();
     CHECK(g_abort_calls >= 1 && !ble_ota_active(), "queue full aborts local");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "queue full abort releases staging");
     CHECK(ble_ota_finish() == ESP_ERR_INVALID_STATE, "finish after queue full -> not_running");
 
     /* OTA_END 可选 sha 与 BEGIN 不一致 */
@@ -512,6 +587,8 @@ static void test_queue_full_and_finish_failures(void)
     g_off = 0;
     CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
     CHECK(ble_ota_finish_checked(sha2) == ESP_ERR_INVALID_CRC, "END sha mismatch rejected");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "sha mismatch finish releases staging");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == BLE_OTA_ERR_SHA_MISMATCH,
           "END sha mismatch -> ERROR/SHA_MISMATCH");
@@ -541,6 +618,8 @@ static void test_queue_full_and_finish_failures(void)
         CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push finish err case");
         esp_err_t ferr = ble_ota_finish();
         CHECK(ferr != ESP_OK, "validation error propagated (case %u)", (unsigned)i);
+        CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+              "validation error releases staging (case %u)", (unsigned)i);
         ble_ota_status(&st);
         CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == cases[i].expect_code,
               "validation error mapped to last_error %u got %u",
@@ -559,6 +638,8 @@ static void test_queue_full_and_finish_failures(void)
     CHECK(ble_ota_begin(100, sha, "v", NULL) == ESP_OK, "begin incomplete");
     CHECK(push_raw(0, g_payload, 50) == ESP_OK, "push half");
     CHECK(ble_ota_finish() == ESP_ERR_INVALID_SIZE, "incomplete finish rejected");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "incomplete finish releases staging (second path)");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == BLE_OTA_ERR_INCOMPLETE &&
           st.bytes_received == 50 && !g_boot_set,
@@ -574,6 +655,8 @@ static void test_queue_full_and_finish_failures(void)
     CHECK(st.state == BLE_OTA_STATE_ERROR && st.last_error == BLE_OTA_ERR_FLASH_ERROR &&
           st.bytes_written == 0, "flash write error -> ERROR/FLASH_ERROR");
     CHECK(!ble_ota_active(), "inactive after flash error");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "flash write error releases staging via writer");
     CHECK(ble_ota_finish() == ESP_ERR_INVALID_STATE, "finish after flash error rejected");
     ble_ota_deinit();
 }
@@ -820,6 +903,87 @@ static void test_local_begin_errors(void)
     ble_ota_deinit();
 }
 
+/* 共享 staging 生命周期：begin 获取 BLE owner、finish/abort/断连/deinit 释放，
+ * 释放后写入任务不得再访问缓冲；HTTP/VERIFY 占用时 begin 拒绝。 */
+static void test_staging_lifecycle(void)
+{
+    uint8_t sha[32] = {0};
+    ble_ota_status_t st;
+    make_payload(400, 11);
+
+    start_case();
+    CHECK(g_alloc_calls == 0, "no heap allocation at init");
+    CHECK(ble_ota_writer_task_created() == false, "init leaves writer task unborn");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "init leaves staging free");
+
+    /* 外部（HTTP/VERIFY）占用 staging 时 begin 被拒绝，且不破坏其 owner。 */
+    uint8_t *ext_buf = NULL;
+    size_t ext_cap = 0;
+    CHECK(ota_staging_acquire(OTA_STAGING_OWNER_HTTP, &ext_buf, &ext_cap) == ESP_OK &&
+          ext_buf == g_staging_pool && ext_cap == 4096,
+          "external HTTP acquire");
+    CHECK(ble_ota_begin(100, sha, "busy", NULL) == ESP_ERR_INVALID_STATE,
+          "begin rejected while HTTP owns staging");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_HTTP, "external owner preserved");
+    CHECK(g_begin_calls == 0, "local begin not called when staging busy");
+    CHECK(!ble_ota_writer_task_created(), "no writer task created on busy staging");
+    ota_staging_release(OTA_STAGING_OWNER_HTTP);
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "external HTTP release");
+
+    /* 首次 begin 获取 BLE owner 并懒创建写入任务。 */
+    int acquires_before = g_staging_acquires;
+    CHECK(ble_ota_begin(400, sha, "v1", NULL) == ESP_OK, "begin acquires staging");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "begin owns BLE staging");
+    CHECK(ble_ota_writer_task_created(), "begin lazily creates writer task");
+    CHECK(g_staging_acquires == acquires_before + 1, "begin acquires staging once");
+
+    /* 主动 abort/断连：writer/process_pending 处理中止后释放 staging。 */
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push before abort");
+    ble_ota_abort();
+    ble_ota_process_pending();
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_ABORTED, "aborted after abort service");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "abort releases staging");
+    int writes_after_abort = g_write_calls;
+    ble_ota_process_pending();
+    ble_ota_process_pending();
+    CHECK(g_write_calls == writes_after_abort, "writer does not touch ring after release");
+    CHECK(g_writes_without_staging == 0, "writer never wrote with released staging");
+
+    /* 再次 begin：任务常驻复用，finish 成功后释放。 */
+    make_payload(200, 12);
+    CHECK(ble_ota_begin(200, sha, "v2", NULL) == ESP_OK, "second begin ok");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "second begin owns staging");
+    CHECK(ble_ota_writer_task_created(), "writer task stays resident");
+    CHECK(push_raw(0, g_payload, 200) == ESP_OK, "push 200");
+    CHECK(ble_ota_finish() == ESP_OK, "finish drains and commits");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "finish releases staging");
+    int releases_after_done = g_staging_releases;
+    ble_ota_abort();
+    ble_ota_process_pending();
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE &&
+          g_staging_releases == releases_after_done,
+          "late abort on DONE does not double-release staging");
+
+    /* 失败 finish（未收满）同样释放 staging。 */
+    CHECK(ble_ota_begin(100, sha, "v3", NULL) == ESP_OK, "begin for incomplete");
+    CHECK(push_raw(0, g_payload, 50) == ESP_OK, "push half for incomplete");
+    CHECK(ble_ota_finish() == ESP_ERR_INVALID_SIZE, "incomplete finish fails");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE,
+          "failed finish releases staging");
+    ble_ota_process_pending();
+    CHECK(g_writes_without_staging == 0, "no writer access after failed finish");
+
+    /* deinit 清理任务并释放仍持有的 staging。 */
+    CHECK(ble_ota_begin(100, sha, "v4", NULL) == ESP_OK, "begin before deinit");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "staging held before deinit");
+    ble_ota_deinit();
+    CHECK(!ble_ota_writer_task_created(), "deinit clears writer task");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "deinit releases staging");
+    CHECK(g_writes_without_staging == 0, "all writes happened with staging held");
+    CHECK(g_alloc_calls == 0, "no heap allocation throughout lifecycle");
+}
+
 int main(void)
 {
     test_init_and_begin();
@@ -830,6 +994,7 @@ int main(void)
     test_timeout_and_abort();
     test_verifying_abort_disconnect_and_commit();
     test_local_begin_errors();
+    test_staging_lifecycle();
     if (g_failures != 0) {
         printf("ble_ota_tests: %d failure(s)\n", g_failures);
         return 1;

@@ -1912,8 +1912,10 @@ static void ble_local_init(void)
                  esp_err_to_name(err));
         return;
     }
-    /* BLE OTA 会话层：分配内部 RAM 8 KB 环形队列 + 4 KB 写入任务栈并创建
-     * 写入任务。失败非致命：BLE 本地管理继续可用，OTA 命令返回 busy/错误。 */
+    /* BLE OTA 会话层（task-2 ota-unify）：不再常驻 8 KB 环形队列与 4 KB 写入
+     * 任务栈，改为懒分配 + 共享 4 KB staging 缓冲并复用 OTA worker（首次
+     * BLE OTA 前不占常驻内存）。失败非致命：BLE 本地管理继续可用，OTA 命令
+     * 返回 busy/错误。 */
     esp_err_t ota_err = ble_ota_init();
     if (ota_err != ESP_OK) {
         ESP_LOGW(TAG, "BLE OTA init failed: %s (local firmware upgrade unavailable)",

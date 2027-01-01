@@ -34,6 +34,40 @@ extern "C" {
  * size, so a full HTTP read and a BLE chunk both go through one code path. */
 #define OTA_WRITE_CHUNK_MAX 4096
 
+/* Owner of the shared 4 KiB staging buffer (s_ota_io_buf in ota.c).
+ * At any instant at most one owner may hold it; HTTP download and BLE ring
+ * queue are mutually exclusive through the existing OTA/HTTP busy guards.
+ * VERIFY is used for the post-download streaming validation phase. */
+typedef enum {
+    OTA_STAGING_OWNER_NONE = 0,
+    OTA_STAGING_OWNER_HTTP,
+    OTA_STAGING_OWNER_BLE,
+    OTA_STAGING_OWNER_VERIFY,
+} ota_staging_owner_t;
+
+/**
+ * @brief Acquire the single shared OTA staging buffer.
+ *
+ * The buffer is the static 4 KiB internal-RAM s_ota_io_buf in ota.c; no heap
+ * allocation is performed.  Ownership is exclusive and thread-safe; a second
+ * acquire while another owner holds it returns ESP_ERR_INVALID_STATE.  On
+ * failure *buf is NULL and *cap is 0 (when the pointers are non-NULL).
+ *
+ * @param owner OTA_STAGING_OWNER_HTTP / _BLE / _VERIFY (NONE is invalid).
+ * @param buf   Receives the staging buffer pointer on success.
+ * @param cap   Receives the staging buffer capacity (4096) on success.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG, or ESP_ERR_INVALID_STATE if busy.
+ */
+esp_err_t ota_staging_acquire(ota_staging_owner_t owner, uint8_t **buf, size_t *cap);
+
+/**
+ * @brief Release the shared OTA staging buffer for @p owner.
+ *
+ * A release with the wrong owner is ignored (it never frees another owner's
+ * buffer); owner NONE is ignored.  Safe to call on paths that may not own it.
+ */
+void ota_staging_release(ota_staging_owner_t owner);
+
 /**
  * Write one firmware payload chunk to the running OTA update handle.
  *

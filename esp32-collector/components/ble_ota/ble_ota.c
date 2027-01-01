@@ -6,12 +6,11 @@
 #include "ble_ota.h"
 #include "ble_ota_internal.h"
 #include "ota_local.h"
+#include "ota_internal.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include "esp_err.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -21,7 +20,7 @@
 #define TAG "ble_ota"
 
 #ifndef CONFIG_EHOME_BLE_OTA_QUEUE_BYTES
-#define CONFIG_EHOME_BLE_OTA_QUEUE_BYTES 8192
+#define CONFIG_EHOME_BLE_OTA_QUEUE_BYTES 4096
 #endif
 #ifndef CONFIG_EHOME_BLE_OTA_WINDOW_BYTES
 #define CONFIG_EHOME_BLE_OTA_WINDOW_BYTES 4096
@@ -41,6 +40,8 @@
 
 /* 单次交给 ota_local_write() 的最大字节数 = ota_write_chunk 上限。 */
 #define BLE_OTA_WRITE_CHUNK_MAX 4096u
+_Static_assert(BLE_OTA_WRITE_CHUNK_MAX == OTA_WRITE_CHUNK_MAX,
+               "BLE writer chunk limit must match shared OTA staging buffer");
 /* 写入任务无事件时最长等待（也是超时检查周期）。 */
 #define BLE_OTA_TASK_POLL_MS 250u
 
@@ -85,11 +86,12 @@ _Static_assert((int)BLE_OTA_ERR_SIZE_MISMATCH == (int)OTA_LOCAL_ERR_SIZE_MISMATC
 
 static bool s_inited;
 static volatile bool s_stop;
-static uint8_t *s_queue;
+static uint8_t *s_queue;        /* 共享 staging 缓冲（仅 BLE 持有 owner 期间有效） */
 static uint32_t s_queue_size;
 static uint32_t s_window_bytes;
 static uint32_t s_chunk_max;
 static uint32_t s_idle_timeout_ms;
+static bool s_staging_owned;    /* 当前是否持有 OTA_STAGING_OWNER_BLE */
 
 static SemaphoreHandle_t s_lock;      /* 状态/计数/环形队列元数据 */
 static SemaphoreHandle_t s_io_lock;   /* 串行化 Flash 操作与中止清理 */
@@ -180,6 +182,30 @@ static void unlock_io(void)
     (void)xSemaphoreGive(s_io_lock);
 }
 
+/**
+ * @brief 归还 BLE 共享 staging（调用方必须持有 s_io_lock）。
+ *
+ * 只在状态已离开 RECEIVING/VERIFYING 时释放：先在状态锁内摘掉环形队列指针，
+ * 再 release owner。写入任务随后即使拿到 s_io_lock，drain_locked() 也会因状态
+ * 非接收/校验态且 s_queue==NULL 而不再解引用缓冲。
+ */
+static void release_staging_locked(void)
+{
+    bool owned = false;
+    lock_state();
+    if (s_staging_owned && s_state != BLE_OTA_STATE_RECEIVING &&
+        s_state != BLE_OTA_STATE_VERIFYING) {
+        s_queue = NULL;
+        s_queue_size = 0;
+        s_staging_owned = false;
+        owned = true;
+    }
+    unlock_state();
+    if (owned) {
+        ota_staging_release(OTA_STAGING_OWNER_BLE);
+    }
+}
+
 static void copy_version(char *dst, const char *src)
 {
     memset(dst, 0, BLE_OTA_VERSION_MAX);
@@ -214,6 +240,8 @@ static void service_abort_locked(void)
             break;
         }
         ota_local_abort();
+        /* abort/断连：句柄已释放、状态为 ABORTED/ERROR，归还共享暂存。 */
+        release_staging_locked();
     }
 }
 
@@ -243,7 +271,8 @@ static esp_err_t drain_locked(bool include_verifying)
         const bool draining = (s_state == BLE_OTA_STATE_RECEIVING) ||
                               (include_verifying &&
                                s_state == BLE_OTA_STATE_VERIFYING);
-        if (draining && s_written < s_received) {
+        const bool has_queue = (s_queue != NULL && s_queue_size > 0);
+        if (draining && has_queue && s_written < s_received) {
             const uint32_t occ = s_received - s_written;
             const uint32_t idx = s_written % s_queue_size;
             const uint32_t contig = s_queue_size - idx;
@@ -273,6 +302,8 @@ static esp_err_t drain_locked(bool include_verifying)
         }
         unlock_state();
         if (err != ESP_OK) {
+            /* Flash 写失败：状态已落 ERROR，归还共享暂存，后续不再访问环形队列。 */
+            release_staging_locked();
             ESP_LOGE(TAG, "flash write failed at %u: %s",
                      (unsigned)s_written, esp_err_to_name(err));
             return err;
@@ -360,14 +391,12 @@ esp_err_t ble_ota_init(void)
     if (s_lock == NULL || s_io_lock == NULL || s_wake == NULL) {
         goto fail;
     }
-    s_queue = (uint8_t *)heap_caps_malloc(qsize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (s_queue == NULL) {
-        ESP_LOGE(TAG, "failed to allocate %u byte internal ring queue",
-                 (unsigned)qsize);
-        goto fail;
-    }
-    memset(s_queue, 0, qsize);
-    s_queue_size = qsize;
+    /* 懒生命周期：init 只初始化锁/状态，不分配队列、不创建写入任务。
+     * 环形队列复用 ota.c 的共享 staging 缓冲，在 ble_ota_begin() 获取。 */
+    s_queue = NULL;
+    s_queue_size = 0;
+    s_staging_owned = false;
+    s_task = NULL;
     s_window_bytes = window;
     s_chunk_max = chunk_max;
     s_idle_timeout_ms = (uint32_t)CONFIG_EHOME_BLE_OTA_IDLE_TIMEOUT_MS;
@@ -382,26 +411,12 @@ esp_err_t ble_ota_init(void)
     memset(s_version, 0, sizeof s_version);
     __atomic_store_n(&s_stop, false, __ATOMIC_RELEASE);
     s_inited = true;
-
-    if (xTaskCreate(ble_ota_writer_task, "ble_ota",
-                    (uint32_t)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE, NULL,
-                    (UBaseType_t)CONFIG_EHOME_BLE_OTA_TASK_PRIORITY,
-                    &s_task) != pdPASS) {
-        ESP_LOGE(TAG, "failed to create writer task (stack=%u)",
-                 (unsigned)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE);
-        s_inited = false;
-        goto fail;
-    }
-    ESP_LOGI(TAG, "initialized: queue=%u window=%u chunk_max=%u timeout=%u ms",
-             (unsigned)s_queue_size, (unsigned)s_window_bytes,
+    ESP_LOGI(TAG, "initialized (lazy): queue_config=%u shared_staging=4096 window=%u chunk_max=%u timeout=%u ms",
+             (unsigned)qsize, (unsigned)s_window_bytes,
              (unsigned)s_chunk_max, (unsigned)s_idle_timeout_ms);
     return ESP_OK;
 
 fail:
-    if (s_queue != NULL) {
-        free(s_queue);
-        s_queue = NULL;
-    }
     if (s_lock != NULL) { vSemaphoreDelete(s_lock); s_lock = NULL; }
     if (s_io_lock != NULL) { vSemaphoreDelete(s_io_lock); s_io_lock = NULL; }
     if (s_wake != NULL) { vSemaphoreDelete(s_wake); s_wake = NULL; }
@@ -421,15 +436,32 @@ void ble_ota_deinit(void)
      * 任务调度，调用方必须保证无并发访问（LED/主流程已停止）。 */
     vTaskDelay(pdMS_TO_TICKS(20));
     s_inited = false;
-    if (s_queue != NULL) {
-        free(s_queue);
-        s_queue = NULL;
+    if (s_task != NULL) {
+        vTaskDelete(s_task);
+        s_task = NULL;
     }
+    if (s_lock != NULL && s_io_lock != NULL) {
+        lock_io();
+        /* 停机/测试场景：强制回 IDLE 后归还共享暂存，避免残留 owner 卡死
+         * 后续 HTTP/VERIFY 路径。 */
+        lock_state();
+        const bool active = (s_state == BLE_OTA_STATE_RECEIVING) ||
+                            (s_state == BLE_OTA_STATE_VERIFYING);
+        s_state = BLE_OTA_STATE_IDLE;
+        unlock_state();
+        if (active) {
+            ota_local_abort();
+        }
+        release_staging_locked();
+        unlock_io();
+    }
+    s_queue = NULL;
+    s_queue_size = 0;
+    s_staging_owned = false;
     if (s_lock != NULL) { vSemaphoreDelete(s_lock); s_lock = NULL; }
     if (s_io_lock != NULL) { vSemaphoreDelete(s_io_lock); s_io_lock = NULL; }
     if (s_wake != NULL) { vSemaphoreDelete(s_wake); s_wake = NULL; }
     s_task = NULL;
-    s_queue_size = 0;
 }
 
 esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
@@ -470,13 +502,55 @@ esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
         return ESP_ERR_INVALID_SIZE;
     }
 
+    /* 获取共享 staging 缓冲作为环形队列：owner 互斥（HTTP/VERIFY 占用时拒绝），
+     * 容量必须 >= 流控窗口；无堆分配。 */
+    uint8_t *staging_buf = NULL;
+    size_t staging_cap = 0;
+    esp_err_t staging_err = ota_staging_acquire(OTA_STAGING_OWNER_BLE,
+                                                &staging_buf, &staging_cap);
+    if (staging_err != ESP_OK) {
+        ESP_LOGW(TAG, "staging acquire failed: %s", esp_err_to_name(staging_err));
+        unlock_io();
+        return staging_err;
+    }
+    if (staging_cap < (size_t)s_window_bytes) {
+        ESP_LOGE(TAG, "shared staging capacity %u < window %u",
+                 (unsigned)staging_cap, (unsigned)s_window_bytes);
+        ota_staging_release(OTA_STAGING_OWNER_BLE);
+        unlock_io();
+        return ESP_ERR_INVALID_SIZE;
+    }
+
     esp_err_t err = ota_local_begin(total_size, sha256, version);
     if (err != ESP_OK) {
+        ota_staging_release(OTA_STAGING_OWNER_BLE);
         unlock_io();
         return err;
     }
 
+    /* 懒创建写入任务：首次成功 OTA 创建，之后常驻；deinit 回收。 */
+    if (s_task == NULL) {
+        __atomic_store_n(&s_stop, false, __ATOMIC_RELEASE);
+        if (xTaskCreate(ble_ota_writer_task, "ble_ota",
+                        (uint32_t)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE, NULL,
+                        (UBaseType_t)CONFIG_EHOME_BLE_OTA_TASK_PRIORITY,
+                        &s_task) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create writer task (stack=%u)",
+                     (unsigned)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE);
+            ota_local_abort();
+            ota_staging_release(OTA_STAGING_OWNER_BLE);
+            unlock_io();
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "writer task created lazily (stack=%u prio=%u)",
+                 (unsigned)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE,
+                 (unsigned)CONFIG_EHOME_BLE_OTA_TASK_PRIORITY);
+    }
+
     lock_state();
+    s_queue = staging_buf;
+    s_queue_size = (uint32_t)staging_cap;
+    s_staging_owned = true;
     s_total = (uint32_t)total_size;
     s_received = 0;
     s_written = 0;
@@ -591,6 +665,7 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
     lock_state();
     if (s_state != BLE_OTA_STATE_RECEIVING) {
         unlock_state();
+        release_staging_locked();
         unlock_io();
         return ESP_ERR_INVALID_STATE;
     }
@@ -599,6 +674,7 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
         s_last_error = BLE_OTA_ERR_SHA_MISMATCH;
         unlock_state();
         ota_local_abort();
+        release_staging_locked();
         unlock_io();
         ESP_LOGE(TAG, "OTA_END sha256 differs from OTA_BEGIN");
         return ESP_ERR_INVALID_CRC;
@@ -608,6 +684,7 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
         s_last_error = BLE_OTA_ERR_INCOMPLETE;
         unlock_state();
         ota_local_abort();
+        release_staging_locked();
         unlock_io();
         ESP_LOGE(TAG, "OTA_END before all bytes received: %u/%u",
                  (unsigned)s_received, (unsigned)s_total);
@@ -627,17 +704,20 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
             ota_local_mark_aborted();
             set_abort_requested(false);
             unlock_state();
+            release_staging_locked();
             unlock_io();
             ESP_LOGW(TAG, "OTA_END aborted while draining queue");
             return ESP_ERR_INVALID_STATE;
         }
         unlock_state();
+        release_staging_locked();
         unlock_io();
         return err;
     }
     lock_state();
     if (s_state != BLE_OTA_STATE_VERIFYING) {
         unlock_state();
+        release_staging_locked();
         unlock_io();
         return ESP_ERR_INVALID_STATE;
     }
@@ -649,6 +729,7 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
         s_state = BLE_OTA_STATE_ABORTED;
         set_abort_requested(false);
         unlock_state();
+        release_staging_locked();
         unlock_io();
         ESP_LOGW(TAG, "OTA_END aborted before validation");
         return ESP_ERR_INVALID_STATE;
@@ -664,6 +745,7 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
     lock_state();
     if (s_state != BLE_OTA_STATE_VERIFYING) {
         unlock_state();
+        release_staging_locked();
         unlock_io();
         return ESP_ERR_INVALID_STATE;
     }
@@ -701,6 +783,7 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
         }
     }
     unlock_state();
+    release_staging_locked();
     unlock_io();
     if (committed) {
         ESP_LOGI(TAG, "finish OK: %u bytes verified, boot partition set",
@@ -770,4 +853,9 @@ bool ble_ota_active(void)
 const char *ble_ota_version(void)
 {
     return s_version;
+}
+
+bool ble_ota_writer_task_created(void)
+{
+    return s_task != NULL;
 }

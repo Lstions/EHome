@@ -1868,6 +1868,23 @@ target_include_directories(ota_url_scheme_tests PRIVATE
 target_compile_options(ota_url_scheme_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ota_url_scheme_tests COMMAND ota_url_scheme_tests)
 
+# ---- OTA 共享暂存：staging owner 互斥 + HTTP/HTTPS 下载复用 + 校验释放 ----
+# 直接包含 ota.c 以观察 static s_ota_io_buf 与静态下载/校验函数；其余依赖用桩。
+add_executable(ota_staging_tests
+    ota_staging_tests.c
+    stubs/freertos_sem_stub.c
+)
+target_include_directories(ota_staging_tests PRIVATE
+    stubs
+    ../components/ota
+    ../components/fw_identity/include
+    ../components/board_profile/include
+)
+target_compile_definitions(ota_staging_tests PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(ota_staging_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ota_staging_tests PRIVATE pthread)
+add_test(NAME ota_staging_tests COMMAND ota_staging_tests)
+
 # ---- BLE OTA（蓝牙本地固件升级 方案 2026-12-17）----
 # ota_local：本地镜像写入状态机/大小/SHA/中止/互斥（RAM 假 esp_ota 后端）。
 add_executable(ota_local_tests
