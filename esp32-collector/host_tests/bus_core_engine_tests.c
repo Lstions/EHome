@@ -67,9 +67,41 @@ bool scheduler_notify_command_outcome(uint32_t channel_id,
     (void)command_index; (void)success;
     return false;
 }
+static scheduler_sample_submit_fn g_sched_submit_cb;
+static scheduler_sample_free_fn g_sched_free_cb;
 void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
                                  scheduler_sample_free_fn free_slots) {
-    (void)submit; (void)free_slots;
+    g_sched_submit_cb = submit;
+    g_sched_free_cb = free_slots;
+}
+
+/* R4.1: bus_engine drives the pure scheduler policy.  These stubs let the
+ * engine tests control the tick and inspect the injected hooks. */
+static unsigned g_sched_tick_calls;
+static uint64_t g_sched_last_now_us;
+static uint32_t g_sched_next_due = UINT32_MAX;
+static scheduler_wake_fn g_sched_wake_cb;
+static scheduler_stack_water_fn g_sched_stack_provider;
+static void (*g_sched_tick_hook)(uint64_t now_us);
+
+void scheduler_tick(uint64_t now_us)
+{
+    g_sched_tick_calls++;
+    g_sched_last_now_us = now_us;
+    if (g_sched_tick_hook) g_sched_tick_hook(now_us);
+}
+uint32_t scheduler_next_due_ms(uint64_t now_us)
+{
+    (void)now_us;
+    return g_sched_next_due;
+}
+void scheduler_set_stack_water_provider(scheduler_stack_water_fn fn)
+{
+    g_sched_stack_provider = fn;
+}
+void scheduler_set_wake_cb(scheduler_wake_fn fn)
+{
+    g_sched_wake_cb = fn;
 }
 
 /* ---- batch response staging (injected after each TX) ---- */
@@ -87,6 +119,7 @@ static void stage_response(const uint8_t *data, size_t len)
 }
 
 /* ---- Include bus_worker.c directly to access static engine functions ---- */
+#define BUS_ENGINE_HOST_SCHEDULER 1
 #include "../components/bus_worker/bus_worker.c"
 
 /* ---- bus_dma stubs ---- */
@@ -174,6 +207,14 @@ static void reset_all(void)
     g_staged_count = 0;
     g_sched_errors = 0;
     g_sched_successes = 0;
+    g_sched_tick_calls = 0;
+    g_sched_last_now_us = 0;
+    g_sched_next_due = UINT32_MAX;
+    g_sched_wake_cb = NULL;
+    g_sched_stack_provider = NULL;
+    g_sched_submit_cb = NULL;
+    g_sched_free_cb = NULL;
+    g_sched_tick_hook = NULL;
     memset(g_tx_capture, 0, sizeof(g_tx_capture));
     memset(g_tx_capture_len, 0, sizeof(g_tx_capture_len));
     memset(&g_rt, 0, sizeof(g_rt));
@@ -599,6 +640,117 @@ static void test_engine_state_stop_frees_and_reallocates(void)
           "engine must work after stop + re-allocation");
 }
 
+/* 10) scheduler_tick -> bus_core_submit_sample -> engine TX in one iteration */
+static void sched_tick_submit_once(uint64_t now_us)
+{
+    (void)now_us;
+    bus_cmd_t sample = make_sample(100, 0, 31, 0);
+    (void)bus_core_submit_sample(100, &sample);
+}
+
+static void test_engine_scheduler_tick_submits_and_engine_tx(void)
+{
+    reset_all();
+    add_uart_channel(0, 100);
+    g_sched_tick_hook = sched_tick_submit_once;
+
+    bus_engine_tick_once(&g_rt, false, false);
+    CHECK(g_sched_tick_calls == 1, "engine iteration calls scheduler_tick once");
+    CHECK(g_sched_last_now_us > 0, "scheduler_tick receives the engine microsecond clock");
+    CHECK(g_tx_count == 1, "sample submitted from scheduler_tick is dispatched in the same pass");
+    CHECK(g_tx_capture[0][2] == 31, "dispatched sample carries the scheduled template");
+}
+
+/* 10b) only the main bus_engine drives the scheduler; sync fallback does not */
+static void test_engine_sync_task_does_not_tick_scheduler(void)
+{
+    reset_all();
+    add_uart_channel(0, 100);
+
+    bus_engine_tick_once(&g_rt, false, true);   /* bus_sync task role */
+    CHECK(g_sched_tick_calls == 0,
+          "spi_i2c_sync_task (sync_only) must not call scheduler_tick");
+
+    bus_engine_tick_once(&g_rt, false, false);  /* main bus_engine role */
+    CHECK(g_sched_tick_calls == 1,
+          "main bus_engine (!sync_only) calls scheduler_tick");
+
+    g_sched_next_due = 5;
+    TickType_t main_wait = bus_engine_wait_ticks(&g_rt, false, false);
+    TickType_t sync_wait = bus_engine_wait_ticks(&g_rt, false, true);
+    CHECK(main_wait == 5, "main engine wait shrinks to scheduler next due");
+    CHECK(sync_wait != 5 && sync_wait > 5,
+          "sync fallback wait ignores scheduler next due");
+}
+
+/* 10c) bus_engine_wake must not notify the calling engine task itself */
+static void test_engine_wake_skips_self(void)
+{
+    reset_all();
+    TaskHandle_t saved_engine = s_engine_task_h;
+    TaskHandle_t saved_sync = s_sync_task_h;
+    s_sync_task_h = NULL;
+
+    s_engine_task_h = (TaskHandle_t)0xE1;   /* != stub current task handle (1) */
+    unsigned notifies = host_task_notify_give_calls;
+    bus_engine_wake();
+    CHECK(host_task_notify_give_calls == notifies + 1,
+          "wake notifies the engine task when called from another task");
+
+    s_engine_task_h = xTaskGetCurrentTaskHandle();
+    notifies = host_task_notify_give_calls;
+    bus_engine_wake();
+    CHECK(host_task_notify_give_calls == notifies,
+          "self-wake must not notify the calling bus_engine task");
+
+    s_engine_task_h = saved_engine;
+    s_sync_task_h = saved_sync;
+}
+
+/* 11) engine wait budget includes scheduler_next_due_ms (never sleeps past it) */
+static void test_engine_wait_includes_scheduler_due(void)
+{
+    reset_all();
+    add_uart_channel(0, 100);
+    g_sched_next_due = 5;
+    TickType_t wait = bus_engine_wait_ticks(&g_rt, false, false);
+    CHECK(wait == 5, "wait must shrink to scheduler next due (5 ms)");
+
+    g_sched_next_due = UINT32_MAX;
+    wait = bus_engine_wait_ticks(&g_rt, false, false);
+    CHECK(wait > 5 && wait <= 50,
+          "without scheduler due the engine keeps its own <=50 ms budget");
+}
+
+/* 12) bus_core_start registers wake callback + stack watermark provider */
+static void test_engine_registers_scheduler_hooks(void)
+{
+    reset_all();
+    add_uart_channel(0, 100);
+    bus_core_start(&g_rt);
+    CHECK(g_sched_wake_cb != NULL, "bus_core_start registers scheduler wake callback");
+    CHECK(g_sched_stack_provider != NULL, "bus_core_start registers stack watermark provider");
+    CHECK(g_sched_submit_cb == bus_core_submit_sample,
+          "pool sample submit callback registered");
+    CHECK(g_sched_free_cb == bus_core_get_sample_free_slots,
+          "pool free-slot callback registered");
+    CHECK(g_sched_stack_provider() == 4096,
+          "provider returns bus_engine stack watermark (host task stub)");
+
+    TaskHandle_t saved_engine = s_engine_task_h;
+    s_engine_task_h = (TaskHandle_t)0xE1;   /* force "other task" for wake check */
+    unsigned notifies = host_task_notify_give_calls;
+    g_sched_wake_cb();
+    CHECK(host_task_notify_give_calls == notifies + 1,
+          "scheduler wake callback notifies bus_engine");
+    s_engine_task_h = saved_engine;
+
+    bus_core_stop();
+    CHECK(g_sched_wake_cb == NULL && g_sched_stack_provider == NULL,
+          "bus_core_stop clears scheduler hooks");
+    report_path_init();
+}
+
 int main(void)
 {
     host_test_plan_reset();
@@ -614,6 +766,11 @@ int main(void)
     test_engine_sync_task_fallback_partition();
     test_engine_orphan_command_completes_with_no_ctx();
     test_engine_state_stop_frees_and_reallocates();
+    test_engine_scheduler_tick_submits_and_engine_tx();
+    test_engine_sync_task_does_not_tick_scheduler();
+    test_engine_wake_skips_self();
+    test_engine_wait_includes_scheduler_due();
+    test_engine_registers_scheduler_hooks();
 
     report_path_deinit();
 

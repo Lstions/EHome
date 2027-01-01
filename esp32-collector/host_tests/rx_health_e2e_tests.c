@@ -224,6 +224,9 @@ void msg_handler_publish(const uint8_t *data, size_t len) { capture(data, len); 
  * Each defines its own TAG; undef between includes so the later definitions
  * do not collide (each file's own macros are already expanded by then).
  * ===================================================================== */
+/* R4.1: scheduler.c is included below (real policy), so compile the engine's
+ * scheduler tick/wait hooks into this TU as well. */
+#define BUS_ENGINE_HOST_SCHEDULER 1
 #include "../components/bus_worker/bus_worker.c"
 #undef TAG_RX
 #undef TAG_U0

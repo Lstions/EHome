@@ -84,6 +84,16 @@
 #include <inttypes.h>
 #include <string.h>
 
+/* Firmware and host tests that include the real scheduler.c drive the
+ * scheduler policy from the engine loop.  Tests that include only
+ * bus_worker.c stub scheduler_notify_* and do not link scheduler.c, so the
+ * tick hooks are compiled out there to keep their link surface unchanged. */
+#if defined(ESP_PLATFORM) || defined(BUS_ENGINE_HOST_SCHEDULER)
+#define BUS_ENGINE_USE_SCHEDULER 1
+#else
+#define BUS_ENGINE_USE_SCHEDULER 0
+#endif
+
 #define TAG_U0  "CMD_U0"
 #define TAG_U1  "CMD_U1"
 #define TAG_SPI "CMD_SPI"
@@ -469,10 +479,15 @@ static batch_rx_state_t s_batch_rx[SCHED_MAX_CHANNELS];
 
 static void bus_engine_wake(void)
 {
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
     TaskHandle_t engine = s_engine_task_h;
-    if (engine) (void)xTaskNotifyGive(engine);
+    /* Do not self-wake: scheduler_tick() submits samples from inside the
+     * engine task, and notifying itself would cost an extra pass every
+     * submission.  rx_task / control / activate callers are different tasks
+     * and still wake the engine (and the sync task when present). */
+    if (engine && engine != self) (void)xTaskNotifyGive(engine);
     TaskHandle_t sync = s_sync_task_h;
-    if (sync) (void)xTaskNotifyGive(sync);
+    if (sync && sync != self) (void)xTaskNotifyGive(sync);
 }
 
 void bus_core_set_config(const bus_core_config_t *cfg)
@@ -1982,6 +1997,46 @@ static TickType_t engine_next_wait_ticks(bus_runtime_t *rt, bool stream_only, bo
     return ticks == 0 ? 1 : ticks;
 }
 
+/* bus_engine stack watermark (words) for scheduler_get_performance(). */
+static uint32_t bus_engine_stack_high_water_words(void)
+{
+    TaskHandle_t engine = s_engine_task_h;
+    return engine ? (uint32_t)uxTaskGetStackHighWaterMark(engine) : 0;
+}
+
+/* One engine iteration: run scheduler policy against the same monotonic
+ * microsecond clock, then advance/dispatch bus channels. */
+static void bus_engine_tick_once(bus_runtime_t *rt, bool stream_only, bool sync_only)
+{
+    uint64_t now_us = (uint64_t)esp_timer_get_time();
+#if BUS_ENGINE_USE_SCHEDULER
+    /* Only the main bus_engine task drives the scheduler policy; the optional
+     * spi_i2c_sync_task fallback (sync_only) must not tick or wait on it. */
+    if (!sync_only) scheduler_tick(now_us);
+#else
+    (void)now_us;
+#endif
+    engine_run_once(rt, stream_only, sync_only);
+}
+
+/* Wait budget = min(engine deadlines, scheduler next due).  The scheduler cap
+ * prevents an idle engine's 50 ms wait from missing 10 ms samples. */
+static TickType_t bus_engine_wait_ticks(bus_runtime_t *rt, bool stream_only, bool sync_only)
+{
+    TickType_t wait = engine_next_wait_ticks(rt, stream_only, sync_only);
+#if BUS_ENGINE_USE_SCHEDULER
+    if (!sync_only) {
+        uint64_t now_us = (uint64_t)esp_timer_get_time();
+        uint32_t due_ms = scheduler_next_due_ms(now_us);
+        if (due_ms != UINT32_MAX) {
+            TickType_t due_ticks = pdMS_TO_TICKS(due_ms);
+            if (due_ticks < wait) wait = due_ticks;
+        }
+    }
+#endif
+    return wait;
+}
+
 static void bus_engine_task_loop(bus_runtime_t *rt, bool stream_only, bool sync_only,
                                  EventBits_t suspend_bit)
 {
@@ -1991,8 +2046,8 @@ static void bus_engine_task_loop(bus_runtime_t *rt, bool stream_only, bool sync_
     for (;;) {
         esp_task_wdt_reset();
         wait_if_suspended(suspend_bit);
-        engine_run_once(rt, stream_only, sync_only);
-        TickType_t wait = engine_next_wait_ticks(rt, stream_only, sync_only);
+        bus_engine_tick_once(rt, stream_only, sync_only);
+        TickType_t wait = bus_engine_wait_ticks(rt, stream_only, sync_only);
         if (wait == 0) {
             vTaskDelay(0);   /* yield, then re-check the drainable work */
             continue;
@@ -2004,7 +2059,9 @@ static void bus_engine_task_loop(bus_runtime_t *rt, bool stream_only, bool sync_
 static void bus_engine_task(void *pv)
 {
     bus_runtime_t *rt = (bus_runtime_t *)pv;
-    bus_engine_task_loop(rt, false, false, SUSPEND_ENGINE_BIT);
+    /* With the sync fallback enabled, bus_sync owns SPI/I2C channels and the
+     * main engine owns UART/USB only. */
+    bus_engine_task_loop(rt, s_core_cfg.spi_i2c_sync_task, false, SUSPEND_ENGINE_BIT);
 }
 
 static void bus_sync_task(void *pv)
@@ -2707,6 +2764,12 @@ void bus_core_start(bus_runtime_t *rt)
  /* The scheduler submits samples through the shared command pool from now on
   * (app_callbacks' scheduler_queues_t handles are all NULL and ignored). */
  scheduler_set_sample_submit(bus_core_submit_sample, bus_core_get_sample_free_slots);
+#if BUS_ENGINE_USE_SCHEDULER
+ /* Waking from activate/resume must not wait for the 50 ms idle poll; the
+ * engine stack watermark feeds scheduler_get_performance(). */
+ scheduler_set_wake_cb(bus_engine_wake);
+ scheduler_set_stack_water_provider(bus_engine_stack_high_water_words);
+#endif
  rebuild_uart_event_set(rt);
  xTaskCreate(rx_task, "rx_task", RX_STACK,
   (void *)rt, RX_PRIO, &s_rx_task_h);
@@ -2851,6 +2914,10 @@ void bus_core_stop(void)
   }
  }
  report_path_deinit();
+#if BUS_ENGINE_USE_SCHEDULER
+ scheduler_set_wake_cb(NULL);
+ scheduler_set_stack_water_provider(NULL);
+#endif
  bus_core_state_free();
 }
 

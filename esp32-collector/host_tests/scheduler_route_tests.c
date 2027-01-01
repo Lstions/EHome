@@ -1,28 +1,22 @@
 /*
- * Route and queue-metric tests for scheduler.c.
+ * Route, queue-metric, health and tick-policy tests for scheduler.c.
  *
  * This test includes scheduler.c directly to access the static functions
  * route_uart_port(), derive_uart_port(), queue_metric_index(),
- * and observe_queue_metrics().
+ * observe_queue_metrics() and schedule_v*_channel().
  *
- * Coverage:
- *   1) route_uart_port returns leased port when uart_route callback is set
- *   2) route_uart_port falls back to derive_uart_port when no callback
- *   3) queue_metric_index returns correct index for U0/U1/U2/SPI/I2C
- *   4) observe_queue_metrics updates current_spaces and high_water_used
+ * R4.1: scheduler is a pure policy library (no task/stack/TCB/event group).
+ * All time comes from scheduler_tick(now_us) / scheduler_next_due_ms(now_us),
+ * so these tests drive it with a fake microsecond clock.
  */
 
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <setjmp.h>
 
 /* Host stubs */
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "driver/uart.h"
@@ -39,41 +33,6 @@ void host_test_log_record(char level, const char *tag, const char *format, ...) 
 }
 const char *esp_err_to_name(esp_err_t err) {
     (void)err; return "ESP_OK";
-}
-
-/* ── Task/event-group hooks for scheduler.c (included below) ─────────
- * The resident scheduler task blocks on notifications and confirms parking
- * via an event-group bit. Host tests simulate that protocol through the
- * controllable wait hook and drive the loop one iteration at a time via
- * vTaskDelayUntil + longjmp. */
-static bool s_auto_confirm;
-static unsigned s_wait_calls;
-static EventBits_t s_wait_entry_bits;
-
-static EventBits_t scheduler_test_wait_hook(EventGroupHandle_t group, EventBits_t bits,
-                                            int clear_on_exit, int wait_for_all,
-                                            TickType_t wait_ticks)
-{
-    (void)group; (void)clear_on_exit; (void)wait_for_all; (void)wait_ticks;
-    s_wait_calls++;
-    s_wait_entry_bits = host_event_group_bits;
-    if (!s_auto_confirm) return 0;
-    host_event_group_bits |= bits;
-    return bits;
-}
-
-static jmp_buf s_task_abort_jmp;
-static bool s_task_abort_armed;
-static unsigned s_delay_until_calls;
-static TickType_t s_first_delay_wake_base;
-
-static inline void vTaskDelayUntil(TickType_t *prev, TickType_t inc)
-{
-    s_delay_until_calls++;
-    if (s_delay_until_calls == 1) s_first_delay_wake_base = *prev;
-    *prev += inc;
-    host_task_ticks += inc;
-    if (s_task_abort_armed) longjmp(s_task_abort_jmp, 1);
 }
 
 /* ── config_mgr stubs ──────────────────────────────────────────────
@@ -97,15 +56,10 @@ const config_template_t *config_mgr_get_template(uint32_t id) {
 /* Now include scheduler.c to access static functions */
 #include "../components/scheduler/scheduler.c"
 
-/* scheduler.c（2026-10-05 起）在任务创建失败时会打印内存实况，用
- * free / largest-block / min-ever 区分"总量不够"与"碎片导致无连续块"。
- * 宿主机测试给出同名实现（与 esp_get_free_heap_size 的既有做法一致）：
- * 报恒定大值，使该诊断分支在测试中不因"内存不足"误触发。 */
 size_t heap_caps_get_free_size(unsigned caps) { (void)caps; return 65536; }
 size_t heap_caps_get_largest_free_block(unsigned caps) { (void)caps; return 32768; }
 size_t esp_get_free_heap_size(void) { return 65536; }
 size_t esp_get_minimum_free_heap_size(void) { return 32768; }
-
 /* ── Test helpers ────────────────────────────────────────────────── */
 
 static int failures = 0;
@@ -143,31 +97,21 @@ static uart_port_t test_route_cb(void *ctx, uint32_t channel_id)
 }
 
 /* ── Reset scheduler state between tests ───────────────────────────
- * scheduler_init() parks the resident task and clears s_channels, queue
- * metrics and s_min_queue_spaces, but deliberately does not clear s_queues.
- * We install the host callbacks first, call init, then zero s_queues here.
+ * Pure policy state only: scheduler_init() clears channels/metrics and no
+ * task exists.  Injected callbacks are reset explicitly so tests are isolated.
  */
+static unsigned g_wake_calls;
+static void test_wake_cb(void) { g_wake_calls++; }
+
 static void reset_scheduler_state(void)
 {
-    s_auto_confirm = true;
-    s_wait_calls = 0;
-    s_wait_entry_bits = 0;
-    host_event_group_bits = 0;
-    host_event_group_use_bits = true;
-    host_event_group_wait_hook = scheduler_test_wait_hook;
-    host_task_notify_give_calls = 0;
-    host_task_delete_calls = 0;
-    host_task_notify_take_hook = NULL;
-    host_task_notify_give_hook = NULL;
-    host_task_ticks = 0;
-    s_delay_until_calls = 0;
-    s_first_delay_wake_base = 0;
-    s_task_abort_armed = false;
+    g_wake_calls = 0;
     scheduler_init();
-    /* These are file-static and we include scheduler.c directly. */
     memset(&s_queues, 0, sizeof(s_queues));
     memset(&s_queue_metrics, 0, sizeof(s_queue_metrics));
     scheduler_set_sample_submit(NULL, NULL);
+    scheduler_set_stack_water_provider(NULL);
+    scheduler_set_wake_cb(NULL);
 }
 
 /* ── Test cases ──────────────────────────────────────────────────── */
@@ -785,214 +729,183 @@ static void make_manifest_with_channel(config_manifest_t *manifest, uint32_t cha
     ch->bus_config_len = 2;
 }
 
-static void test_init_is_idempotent_and_keeps_single_task(void)
+/* ── R4.1 pure policy: state machine, wake callback, stack provider ── */
+static unsigned g_tick_submits;
+static uint32_t g_tick_channels[32];
+static uint32_t g_tick_templates[32];
+static esp_err_t g_tick_submit_err = ESP_OK;
+static uint32_t g_tick_free_slots = 16;
+
+static esp_err_t tick_fake_submit(uint32_t channel_id, const bus_cmd_t *cmd)
+{
+    if (g_tick_submit_err != ESP_OK) return g_tick_submit_err;
+    if (g_tick_submits < 32) {
+        g_tick_channels[g_tick_submits] = channel_id;
+        g_tick_templates[g_tick_submits] = cmd->command_template_id;
+    }
+    g_tick_submits++;
+    return ESP_OK;
+}
+
+static uint32_t tick_fake_free(void) { return g_tick_free_slots; }
+
+static void tick_reset_pool(void)
+{
+    g_tick_submits = 0;
+    g_tick_submit_err = ESP_OK;
+    g_tick_free_slots = 16;
+    memset(g_tick_channels, 0, sizeof(g_tick_channels));
+    memset(g_tick_templates, 0, sizeof(g_tick_templates));
+}
+
+static void tick_test_begin(void)
 {
     reset_scheduler_state();
-    CHECK(s_task_handle != NULL, "init must create the resident scheduler task");
-    CHECK(host_task_create_static_pinned_calls == 1,
-          "scheduler task must be created exactly once");
-    TaskHandle_t handle = s_task_handle;
-
-    scheduler_init();
-    scheduler_init();
-    CHECK(host_task_create_static_pinned_calls == 1,
-          "repeated init must not create another static TCB");
-    CHECK(s_task_handle == handle, "permanent task handle must survive init");
-    CHECK(!s_running && !s_prepared && s_stopped_confirmed,
-          "init leaves the task parked and unprepared");
-    CHECK(host_task_delete_calls == 0, "init must never delete the task");
-
-    /* Re-init while running parks the existing task instead of recreating it. */
-    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
-    CHECK(q != NULL, "fixture queue");
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    tick_reset_pool();
     scheduler_queues_t qs = {0};
-    qs.uart0_cmd_queue = q;
+    config_manifest_t empty;
+    memset(&empty, 0, sizeof(empty));
+    CHECK(scheduler_prepare(&qs, &empty) == SCHED_OK, "fixture: prepare empty manifest");
+    scheduler_activate();
+}
+
+static void make_v1_channel(uint32_t channel_id, uint32_t interval_ms, uint32_t template_id)
+{
+    config_channel_t ch;
+    memset(&ch, 0, sizeof(ch));
+    ch.id = channel_id;
+    ch.bus_type = BUS_TYPE_UART;
+    ch.enabled = true;
+    ch.interval_ms = interval_ms;
+    ch.bus_config[0] = 16;
+    ch.bus_config[1] = 17;
+    ch.bus_config_len = 2;
+    if (template_id != 0) {
+        ch.template_count = 1;
+        ch.template_ids[0] = template_id;
+    }
+    CHECK(scheduler_add_channel(&ch) == SCHED_OK, "fixture: add v1 channel");
+}
+
+static uint32_t fake_stack_water(void) { return 777; }
+
+static void test_init_is_idempotent_state_only(void)
+{
+    reset_scheduler_state();
+    CHECK(s_initialized && !s_running && !s_prepared,
+          "init leaves policy initialized, stopped and unprepared");
+    CHECK(scheduler_get_channel_count() == 0, "init clears channels");
+
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    scheduler_queues_t qs = {0};
     config_manifest_t manifest;
     make_manifest_with_channel(&manifest, 3);
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare for re-init test");
     scheduler_activate();
+    CHECK(s_running && scheduler_get_channel_count() == 1, "running with one channel");
+
     scheduler_init();
-    CHECK(!s_running && !s_prepared && s_stopped_confirmed,
-          "re-init stops and clears state");
+    scheduler_init();
+    CHECK(s_initialized && !s_running && !s_prepared,
+          "re-init clears running/prepared state");
     CHECK(scheduler_get_channel_count() == 0, "re-init clears channels");
-    CHECK(host_task_create_static_pinned_calls == 1,
-          "re-init must not create another TCB");
-    CHECK(s_task_handle == handle, "re-init keeps the permanent handle");
-    vQueueDelete(q);
 }
 
-static void test_prepare_activate_stop_handshake(void)
+static void test_prepare_activate_stop_state(void)
 {
     reset_scheduler_state();
-    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
-    CHECK(q != NULL, "fixture queue");
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    scheduler_set_wake_cb(test_wake_cb);
+    g_wake_calls = 0;
     scheduler_queues_t qs = {0};
-    qs.uart0_cmd_queue = q;
     config_manifest_t manifest;
     make_manifest_with_channel(&manifest, 7);
 
-    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
-          "prepare succeeds on parked task");
-    CHECK(s_prepared && !s_running && s_stopped_confirmed,
-          "prepare sets prepared without running");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare succeeds");
+    CHECK(s_prepared && !s_running, "prepare sets prepared without running");
     CHECK(scheduler_get_channel_count() == 1, "prepared channel is active");
-    CHECK(host_task_create_static_pinned_calls == 1,
-          "prepare must not create a task");
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_DUPLICATE,
           "prepare while already prepared is DUPLICATE");
 
-    unsigned notifies = host_task_notify_give_calls;
     scheduler_activate();
-    CHECK(s_running && !s_stopped_confirmed,
-          "activate publishes RUNNING and clears confirmation");
-    CHECK(host_task_notify_give_calls == notifies + 1,
-          "activate wakes the resident task");
+    CHECK(s_running && g_wake_calls == 1, "activate publishes RUNNING and wakes engine");
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_BUS,
           "prepare while running returns BUS");
     scheduler_activate();
-    CHECK(host_task_notify_give_calls == notifies + 1,
-          "second activate while running is a no-op");
+    CHECK(g_wake_calls == 1, "second activate while running is a no-op");
 
-    CHECK(scheduler_stop() == SCHED_OK, "stop handshake succeeds");
-    CHECK(!s_running && !s_prepared && s_stopped_confirmed,
-          "stop clears prepared and confirms parking");
-    CHECK(scheduler_get_channel_count() == 0,
-          "stop clears channel active flags");
-    CHECK(s_task_handle != NULL && host_task_delete_calls == 0,
-          "stop must not delete the resident task");
-    CHECK((s_wait_entry_bits & SCHED_TASK_STOPPED_BIT) == 0,
-          "stop clears the confirmation bit before waiting");
-    CHECK(host_task_create_static_pinned_calls == 1,
-          "stop must not recreate the task");
-
-    /* Stop on an already-confirmed parked task still clears prepared/channels. */
-    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
-          "prepare after stop succeeds");
-    CHECK(s_prepared && scheduler_get_channel_count() == 1,
-          "prepared channels active");
-    unsigned waits = s_wait_calls;
-    notifies = host_task_notify_give_calls;
-    CHECK(scheduler_stop() == SCHED_OK, "stop on parked task returns OK");
-    CHECK(s_wait_calls == waits && host_task_notify_give_calls == notifies,
-          "confirmed parked stop skips handshake");
-    CHECK(!s_prepared && scheduler_get_channel_count() == 0 &&
-          s_stopped_confirmed,
-          "confirmed parked stop clears prepared and channels");
-
-    /* A stale confirmation bit must not satisfy a new stop after activate. */
-    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "re-prepare");
-    host_event_group_bits |= SCHED_TASK_STOPPED_BIT;
-    scheduler_activate();
-    CHECK(scheduler_stop() == SCHED_OK, "stop after stale bit succeeds");
-    CHECK((s_wait_entry_bits & SCHED_TASK_STOPPED_BIT) == 0,
-          "stop clears stale confirmation before waiting");
-    vQueueDelete(q);
+    CHECK(scheduler_stop() == SCHED_OK, "stop succeeds without task handshake");
+    CHECK(!s_running && !s_prepared, "stop clears prepared and running");
+    CHECK(scheduler_get_channel_count() == 0, "stop clears channel active flags");
+    CHECK(scheduler_stop() == SCHED_OK, "repeated stop is OK");
 }
 
-static void test_stop_timeout_keeps_task_retryable(void)
+static void test_stop_without_task_is_immediate(void)
 {
     reset_scheduler_state();
-    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
-    CHECK(q != NULL, "fixture queue");
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
     scheduler_queues_t qs = {0};
-    qs.uart0_cmd_queue = q;
     config_manifest_t manifest;
     make_manifest_with_channel(&manifest, 9);
 
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare");
     scheduler_activate();
-    s_auto_confirm = false;
-    unsigned notifies = host_task_notify_give_calls;
-    CHECK(scheduler_stop() == SCHED_ERR_BUS,
-          "unconfirmed stop times out with SCHED_ERR_BUS");
-    CHECK(host_task_notify_give_calls == notifies + 1,
-          "stop notified the task once");
-    CHECK(!s_running && !s_stopped_confirmed,
-          "timeout leaves stop unconfirmed");
-    CHECK(s_prepared, "timeout preserves channels and prepared state");
-    CHECK(s_task_handle != NULL && host_task_delete_calls == 0,
-          "timeout must not delete the task");
-    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_BUS,
-          "prepare rejected until stop is confirmed");
-
-    s_auto_confirm = true;
-    CHECK(scheduler_stop() == SCHED_OK, "stop retry succeeds");
-    CHECK(!s_prepared && s_stopped_confirmed &&
-          scheduler_get_channel_count() == 0,
-          "confirmed retry clears prepared and channels");
-    vQueueDelete(q);
+    CHECK(scheduler_stop() == SCHED_OK, "stop while running returns OK immediately");
+    CHECK(!s_running && !s_prepared && scheduler_get_channel_count() == 0,
+          "stop clears running/prepared/channels");
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare after stop succeeds");
+    scheduler_activate();
+    CHECK(scheduler_stop() == SCHED_OK, "second stop succeeds");
 }
 
-static void test_pause_resume_contract_and_paused_transaction(void)
+static void test_pause_resume_state_machine(void)
 {
     reset_scheduler_state();
-    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
-    CHECK(q != NULL, "fixture queue");
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    scheduler_set_wake_cb(test_wake_cb);
+    g_wake_calls = 0;
     scheduler_queues_t qs = {0};
-    qs.uart0_cmd_queue = q;
     config_manifest_t manifest;
     make_manifest_with_channel(&manifest, 11);
 
     CHECK(scheduler_pause() == SCHED_ERR_INVALID, "pause when not running is INVALID");
-    CHECK(scheduler_resume(NULL) == SCHED_ERR_INVALID,
-          "resume before prepare is INVALID");
+    CHECK(scheduler_resume(NULL) == SCHED_ERR_INVALID, "resume before prepare is INVALID");
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare");
     scheduler_activate();
+    CHECK(s_running && g_wake_calls == 1, "activate runs and wakes engine");
     CHECK(scheduler_pause() == SCHED_OK, "pause while running succeeds");
-    CHECK(!s_running && s_stopped_confirmed && s_prepared,
-          "pause keeps prepared state and confirms parking");
-    CHECK(scheduler_get_channel_count() == 1,
-          "pause preserves channel active flags");
+    CHECK(!s_running && s_prepared, "pause keeps prepared state");
+    CHECK(scheduler_get_channel_count() == 1, "pause preserves channel active flags");
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_DUPLICATE,
           "prepare while paused is DUPLICATE");
 
-    unsigned notifies = host_task_notify_give_calls;
     CHECK(scheduler_resume(&qs) == SCHED_OK, "resume after pause succeeds");
-    CHECK(s_running && !s_stopped_confirmed, "resume publishes RUNNING");
-    CHECK(host_task_notify_give_calls == notifies + 1,
-          "resume wakes the resident task");
-    CHECK(scheduler_resume(&qs) == SCHED_ERR_DUPLICATE,
-          "resume while running is DUPLICATE");
+    CHECK(s_running && g_wake_calls == 2, "resume publishes RUNNING and wakes engine");
+    CHECK(scheduler_resume(&qs) == SCHED_ERR_DUPLICATE, "resume while running is DUPLICATE");
 
     CHECK(scheduler_pause() == SCHED_OK, "pause again");
     scheduler_queues_t empty = {0};
-    CHECK(scheduler_resume(&empty) == SCHED_ERR_INVALID,
-          "resume with all-NULL queues is INVALID");
-    CHECK(scheduler_resume(NULL) == SCHED_OK,
-          "resume with NULL queues reuses existing queues");
-    CHECK(s_running, "resumed task is running");
-
-    /* Paused state entering a config transaction: stop clears prepared and
-     * channels without a handshake because the task is confirmed parked. */
+    CHECK(scheduler_resume(&empty) == SCHED_OK,
+          "resume with empty queues is valid in pool mode");
+    CHECK(s_running, "resumed policy is running");
     CHECK(scheduler_pause() == SCHED_OK, "pause before transaction");
     CHECK(scheduler_prepare(&qs, &manifest) == SCHED_ERR_DUPLICATE,
           "paused transaction cannot prepare before stop");
-    unsigned waits = s_wait_calls;
-    notifies = host_task_notify_give_calls;
     CHECK(scheduler_stop() == SCHED_OK, "stop from paused state succeeds");
-    CHECK(s_wait_calls == waits && host_task_notify_give_calls == notifies,
-          "stop from paused/confirmed skips handshake");
-    CHECK(!s_prepared && scheduler_get_channel_count() == 0 &&
-          s_stopped_confirmed,
+    CHECK(!s_prepared && scheduler_get_channel_count() == 0,
           "stop from paused clears prepared and channels");
-    CHECK(scheduler_resume(NULL) == SCHED_ERR_INVALID,
-          "resume after stop is INVALID");
+    CHECK(scheduler_resume(NULL) == SCHED_ERR_INVALID, "resume after stop is INVALID");
+}
 
-    /* Pause timeout keeps prepared/channels and leaves stop unconfirmed. */
-    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK, "prepare after pause stop");
-    scheduler_activate();
-    s_auto_confirm = false;
-    CHECK(scheduler_pause() == SCHED_ERR_BUS, "pause timeout reports BUS");
-    CHECK(!s_running && !s_stopped_confirmed && s_prepared,
-          "pause timeout keeps prepared state");
-    CHECK(scheduler_get_channel_count() == 1, "pause timeout keeps channels");
-    CHECK(scheduler_resume(NULL) == SCHED_ERR_BUS,
-          "resume before stop confirmation returns BUS");
-    s_auto_confirm = true;
-    CHECK(scheduler_stop() == SCHED_OK, "stop retry after pause timeout");
-    CHECK(!s_prepared && s_stopped_confirmed,
-          "stop converges after pause timeout");
-    vQueueDelete(q);
+static void test_prepare_rejects_missing_queues_without_pool(void)
+{
+    reset_scheduler_state();
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 7);
+    scheduler_queues_t empty = {0};
+    CHECK(scheduler_prepare(&empty, &manifest) == SCHED_ERR_INVALID,
+          "no pool callbacks and all-NULL queues must be INVALID");
 }
 
 static void test_rollback_repares_old_manifest_after_prepared_stop(void)
@@ -1018,12 +931,9 @@ static void test_rollback_repares_old_manifest_after_prepared_stop(void)
           "staged manifest prepares");
     CHECK(s_prepared && !s_running, "commit has not activated yet");
 
-    /* Commit/apply failure: rollback stops the prepared new manifest, then the
-     * applied old manifest must prepare+activate again. */
     CHECK(scheduler_stop() == SCHED_OK,
           "rollback stop clears an unactivated prepared manifest");
-    CHECK(!s_prepared && scheduler_get_channel_count() == 0 &&
-          s_stopped_confirmed,
+    CHECK(!s_prepared && scheduler_get_channel_count() == 0,
           "rollback stop resets prepared/channels without activate");
     CHECK(scheduler_start_manifest(&qs, &old_manifest) == SCHED_OK,
           "old manifest re-prepares and activates during rollback");
@@ -1034,33 +944,345 @@ static void test_rollback_repares_old_manifest_after_prepared_stop(void)
     vQueueDelete(q);
 }
 
-static void test_parked_then_running_resets_wake(void)
+static void test_stack_water_provider_and_performance(void)
 {
     reset_scheduler_state();
-    QueueHandle_t q = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(bus_cmd_t));
-    CHECK(q != NULL, "fixture queue");
-    scheduler_queues_t qs = {0};
-    qs.uart0_cmd_queue = q;
-    config_manifest_t manifest;
-    memset(&manifest, 0, sizeof(manifest));
-    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
-          "prepare empty manifest");
+    scheduler_performance_t perf;
+    memset(&perf, 0, sizeof(perf));
+    scheduler_get_performance(&perf);
+    CHECK(perf.stack_high_water_words == 0,
+          "no provider => stack watermark reports 0");
+    scheduler_set_stack_water_provider(fake_stack_water);
+    memset(&perf, 0, sizeof(perf));
+    scheduler_get_performance(&perf);
+    CHECK(perf.stack_high_water_words == 777,
+          "provider value feeds stack_high_water_words");
+    scheduler_set_stack_water_provider(NULL);
+}
 
-    host_task_ticks = 50000; /* long PARKED interval */
-    scheduler_activate();
-    s_delay_until_calls = 0;
-    s_first_delay_wake_base = 0;
-    if (setjmp(s_task_abort_jmp) == 0) {
-        s_task_abort_armed = true;
-        scheduler_task(NULL);
-        CHECK(false, "scheduler_task must not return");
+/* ── R4.1 pure policy: tick / next_due (fake microsecond clock) ────── */
+static void test_tick_v2_100hz_fake_clock(void)
+{
+    tick_test_begin();
+    make_v2_channel(100, 11, 10);   /* v2 command interval 10 ms */
+
+    const uint64_t t0 = 1000ULL * 1000ULL;   /* 1000 ms */
+    scheduler_tick(t0);
+    CHECK(g_tick_submits == 1 && g_tick_channels[0] == 100 &&
+          g_tick_templates[0] == 11, "first 100 Hz sample submitted at due time");
+    CHECK(s_channels[0].edge_devices[0].commands[0].last_run_ms == 1000,
+          "last_run_ms updated from now_us/1000");
+
+    /* 1 ms later / 5 ms later: not due yet. */
+    scheduler_tick(t0 + 1000ULL);
+    scheduler_tick(t0 + 5000ULL);
+    CHECK(g_tick_submits == 1, "no early submission before 10 ms elapsed");
+
+    scheduler_tick(t0 + 10000ULL);
+    CHECK(g_tick_submits == 2, "second sample submitted at +10 ms");
+    CHECK(s_channels[0].edge_devices[0].commands[0].last_run_ms == 1010,
+          "last_run_ms advanced by the interval");
+    CHECK(scheduler_next_due_ms(t0 + 10000ULL) == 1,
+          "fast channel caps next due to 1 ms granularity");
+
+    /* 100 iterations of a 1 ms fake-clock loop => 10 samples per 100 ms. */
+    tick_test_begin();
+    make_v2_channel(100, 11, 10);
+    uint64_t now = t0;
+    for (int i = 0; i < 100; i++) {
+        scheduler_tick(now);
+        uint32_t due = scheduler_next_due_ms(now);
+        CHECK(due == 1, "fast channel next due stays at 1 ms");
+        now += 1000ULL;
     }
-    s_task_abort_armed = false;
-    CHECK(s_delay_until_calls == 1, "task entered its work loop once");
-    CHECK(s_first_delay_wake_base == 50000,
-          "wake must reset to current tick when entering RUNNING");
-    CHECK(scheduler_stop() == SCHED_OK, "cleanup stop");
-    vQueueDelete(q);
+    CHECK(g_tick_submits == 10, "100 Hz over 100 ms yields exactly 10 samples");
+}
+
+static void test_tick_fast_vs_slow_granularity(void)
+{
+    tick_test_begin();
+    make_v2_channel(100, 11, 10);    /* <100 ms => 1 ms tick granularity */
+    CHECK(scheduler_next_due_ms(0) == 1, "fast channel caps next due at 1 ms");
+
+    tick_test_begin();
+    make_v2_channel(100, 11, 5000);  /* >=100 ms => 10 ms tick granularity */
+    CHECK(scheduler_next_due_ms(0) == 10, "slow channel caps next due at 10 ms");
+    scheduler_tick(0);
+    CHECK(g_tick_submits == 0, "slow channel not due at t=0");
+    scheduler_tick(5000ULL * 1000ULL);
+    CHECK(g_tick_submits == 1, "slow channel fires at its 5000 ms interval");
+    CHECK(scheduler_next_due_ms(5000ULL * 1000ULL) == 10,
+          "after firing, next due is capped at 10 ms");
+}
+
+static void test_tick_v1_channel(void)
+{
+    tick_test_begin();
+    make_v1_channel(200, 10, 11);
+
+    scheduler_tick(0);
+    CHECK(g_tick_submits == 0, "v1 channel not due at t=0");
+    scheduler_tick(10000ULL);   /* 10 ms */
+    CHECK(g_tick_submits == 1 && g_tick_channels[0] == 200,
+          "v1 sample submitted at 10 ms");
+    CHECK(scheduler_next_due_ms(10000ULL) == 1, "v1 fast channel caps at 1 ms");
+    scheduler_tick(19999ULL);   /* 19 ms: 9 ms elapsed */
+    CHECK(g_tick_submits == 1, "v1 channel not early");
+    scheduler_tick(20000ULL);   /* 20 ms */
+    CHECK(g_tick_submits == 2, "v1 channel fires again at 20 ms");
+}
+
+static void test_tick_passive_v1_channel(void)
+{
+    tick_test_begin();
+    make_v1_channel(201, 10, 0);   /* no template => passive RX only */
+    CHECK(scheduler_next_due_ms(0) == UINT32_MAX,
+          "passive v1 channel schedules no TX");
+    scheduler_tick(100000ULL);
+    CHECK(g_tick_submits == 0, "passive v1 channel must not submit samples");
+}
+
+static void test_tick_channel_order(void)
+{
+    tick_test_begin();
+    make_v2_channel(101, 11, 10);
+    make_v2_channel(100, 12, 10);
+    scheduler_tick(10000ULL);
+    CHECK(g_tick_submits == 2, "both channels submit in one tick");
+    CHECK(g_tick_channels[0] == 101 && g_tick_channels[1] == 100,
+          "channels are visited in channel-table order");
+}
+
+static void test_tick_pool_full_semantics(void)
+{
+    tick_test_begin();
+    make_v2_channel(100, 11, 10);
+    sched_command_t *cmd = reported_command(100, EDGE_ID, 11, 0);
+    CHECK(cmd != NULL, "fixture: v2 command exists");
+    cmd->error_count = 0;
+    cmd->queue_full_count = 0;
+
+    g_tick_free_slots = 2;   /* <= reserve: local skip, no submit call */
+    scheduler_tick(10000ULL);
+    CHECK(g_tick_submits == 0, "pool below reserve must skip without submit");
+    CHECK(s_queue_metrics.sample_skipped[SCHED_Q_UART0] == 1,
+          "skip counted in sample_skipped");
+    CHECK(cmd->queue_full_count == 1, "queue_full_count increments on skip");
+    CHECK(cmd->error_count == 0, "local backpressure must not bump device health");
+
+    cmd->last_run_ms = 0;
+    g_tick_free_slots = 16;
+    g_tick_submit_err = ESP_ERR_NO_MEM;
+    scheduler_tick(10000ULL);
+    CHECK(g_tick_submits == 0, "pool NO_MEM must not count as submitted");
+    CHECK(s_queue_metrics.sample_rejected[SCHED_Q_UART0] == 1,
+          "ESP_ERR_NO_MEM counted in sample_rejected");
+    CHECK(cmd->queue_full_count == 2, "queue_full_count increments on reject");
+    CHECK(cmd->error_count == 0, "rejected enqueue is not a device fault");
+}
+
+static void test_next_due_idle(void)
+{
+    reset_scheduler_state();
+    CHECK(scheduler_next_due_ms(1000ULL) == UINT32_MAX,
+          "stopped policy has no due time");
+
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    scheduler_queues_t qs = {0};
+    config_manifest_t empty;
+    memset(&empty, 0, sizeof(empty));
+    CHECK(scheduler_prepare(&qs, &empty) == SCHED_OK, "prepare empty");
+    CHECK(scheduler_next_due_ms(1000ULL) == UINT32_MAX,
+          "prepared-but-not-running has no due time");
+    scheduler_activate();
+    CHECK(scheduler_next_due_ms(1000ULL) == UINT32_MAX,
+          "running with no channels has no due time");
+
+    make_v2_channel(100, 11, 10);
+    s_channels[0].config.enabled = false;
+    CHECK(scheduler_next_due_ms(0) == UINT32_MAX,
+          "disabled channel has no due time");
+    s_channels[0].config.enabled = true;
+    CHECK(scheduler_next_due_ms(0) == 1, "enabled fast channel has a due time");
+    CHECK(scheduler_pause() == SCHED_OK, "pause");
+    CHECK(scheduler_next_due_ms(0) == UINT32_MAX, "paused policy has no due time");
+}
+
+/* ── task-22: backoff / interval=0 / next_due floor regressions ───── */
+static sched_channel_t *find_channel(uint32_t channel_id)
+{
+    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+        if (s_channels[i].active && s_channels[i].config.id == channel_id)
+            return &s_channels[i];
+    }
+    return NULL;
+}
+
+static void test_next_due_due_returns_at_least_1ms(void)
+{
+    tick_test_begin();
+    make_v2_channel(100, 11, 10);
+    /* now=1000 ms with last_run=0 => the command is already due. */
+    CHECK(scheduler_next_due_ms(1000ULL * 1000ULL) == 1,
+          "due item must report 1 ms, never 0 (no busy-poll)");
+    CHECK(scheduler_next_due_ms(1000ULL * 1000ULL) != 0,
+          "scheduler_next_due_ms must not return 0 while running");
+}
+
+static void test_v1_backoff_next_due_positive(void)
+{
+    tick_test_begin();
+    make_v1_channel(200, 10, 11);
+    sched_channel_t *ch = find_channel(200);
+    CHECK(ch != NULL, "fixture: v1 channel exists");
+    ch->error_count = 4;   /* threshold = 2^(4-3) = 2 skipped attempts */
+    ch->skip_count = 0;
+    ch->last_sample_time = 0;
+
+    scheduler_tick(10000ULL);   /* 10 ms: due, but backoff skips */
+    CHECK(g_tick_submits == 0, "first backoff attempt must skip the sample");
+    CHECK(ch->skip_count == 1, "skip_count increments on backoff");
+    CHECK(ch->last_sample_time == 10,
+          "skipped attempt advances last_sample_time by one interval");
+    CHECK(scheduler_next_due_ms(10000ULL) > 0,
+          "backed-off channel must not report next_due=0");
+    CHECK(scheduler_next_due_ms(10000ULL) == 1,
+          "fast v1 backoff reports the 1 ms tick floor");
+
+    scheduler_tick(11000ULL);   /* +1 ms: interval not elapsed yet */
+    CHECK(g_tick_submits == 0 && ch->skip_count == 1,
+          "backoff skip is not compressed into consecutive ticks");
+    scheduler_tick(19000ULL);   /* +9 ms */
+    CHECK(g_tick_submits == 0 && ch->skip_count == 1,
+          "still inside the skipped interval");
+    scheduler_tick(20000ULL);   /* +10 ms: second skip reaches threshold 2 */
+    CHECK(g_tick_submits == 1, "sample resumes after the backoff threshold");
+    CHECK(ch->skip_count == 0, "skip_count resets when the attempt proceeds");
+    CHECK(ch->last_sample_time == 20, "last_sample_time advances on the real sample");
+
+    /* Slow v1 channel: next_due during backoff is the 10 ms cap, not 0. */
+    tick_test_begin();
+    make_v1_channel(201, 5000, 11);
+    ch = find_channel(201);
+    CHECK(ch != NULL, "fixture: slow v1 channel exists");
+    ch->error_count = 4;
+    ch->skip_count = 0;
+    ch->last_sample_time = 0;
+    scheduler_tick(5000ULL * 1000ULL);
+    CHECK(g_tick_submits == 0 && ch->skip_count == 1, "slow v1 backoff skips");
+    CHECK(scheduler_next_due_ms(5000ULL * 1000ULL) == 10,
+          "slow v1 backoff reports the real interval (capped at 10 ms)");
+}
+
+static void test_interval_zero_v1_normalized_v2_rejected(void)
+{
+    /* Backend v2 manifests omit channel.interval_ms for channels without
+     * edge devices, so a v1 channel parsed with interval_ms=0 must be
+     * normalized to 10 ms (100 Hz), not rejected. */
+    reset_scheduler_state();
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    tick_reset_pool();
+    scheduler_queues_t qs = {0};
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 301);
+    manifest.channels[0].interval_ms = 0;
+    CHECK(scheduler_prepare(&qs, &manifest) == SCHED_OK,
+          "prepare accepts v1 channel interval_ms=0 (normalized to 10 ms)");
+    CHECK(s_prepared && scheduler_get_channel_count() == 1,
+          "normalized v1 channel is installed");
+    const scheduler_state_t *state = scheduler_get_state();
+    CHECK(state->channels[0].config.interval_ms == 10,
+          "prepare stores normalized 10 ms in the channel config");
+    CHECK(scheduler_stop() == SCHED_OK, "cleanup after prepare normalization");
+
+    /* Direct add normalizes and stores 10 ms; tick samples at 10 ms only. */
+    tick_test_begin();
+    make_v1_channel(300, 0, 11);
+    sched_channel_t *ch = find_channel(300);
+    CHECK(ch != NULL, "fixture: normalized v1 channel installed");
+    CHECK(ch->config.interval_ms == 10, "add stores normalized 10 ms interval");
+
+    scheduler_tick(0);
+    CHECK(g_tick_submits == 0, "normalized v1 channel not due at t=0");
+    CHECK(scheduler_next_due_ms(0) == 1,
+          "normalized v1 channel reports next_due > 0 (fast cap 1 ms)");
+    CHECK(scheduler_next_due_ms(0) > 0, "next_due must not be 0");
+    scheduler_tick(9999ULL);   /* 9 ms: not due yet */
+    CHECK(g_tick_submits == 0, "normalized 10 ms channel not early");
+    scheduler_tick(10000ULL);  /* 10 ms: first sample */
+    CHECK(g_tick_submits == 1, "normalized v1 channel samples at 10 ms (100 Hz)");
+    scheduler_tick(19999ULL);  /* 19 ms: 9 ms since last */
+    CHECK(g_tick_submits == 1, "normalized 10 ms interval enforced between samples");
+    scheduler_tick(20000ULL);  /* 20 ms: second sample */
+    CHECK(g_tick_submits == 2, "normalized v1 channel fires every 10 ms");
+
+    /* update_channel() with interval_ms=0 also normalizes to 10 ms. */
+    reset_scheduler_state();
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    tick_reset_pool();
+    config_manifest_t empty;
+    memset(&empty, 0, sizeof(empty));
+    CHECK(scheduler_prepare(&qs, &empty) == SCHED_OK, "prepare empty");
+    make_v1_channel(302, 10, 11);
+    ch = find_channel(302);
+    CHECK(ch != NULL, "fixture: v1 channel installed");
+    config_channel_t updated = ch->config;
+    updated.interval_ms = 0;
+    CHECK(scheduler_update_channel(&updated) == SCHED_OK,
+          "update accepts v1 interval_ms=0");
+    CHECK(ch->config.interval_ms == 10,
+          "update stores normalized 10 ms interval");
+
+    /* v2 enabled command with interval_ms == 0 is still rejected. */
+    reset_scheduler_state();
+    static config_command_t zero_cmd;
+    memset(&zero_cmd, 0, sizeof(zero_cmd));
+    zero_cmd.template_id = 11;
+    zero_cmd.interval_ms = 0;
+    zero_cmd.enabled = true;
+    config_channel_t v2;
+    memset(&v2, 0, sizeof(v2));
+    v2.id = 303;
+    v2.bus_type = BUS_TYPE_UART;
+    v2.enabled = true;
+    v2.interval_ms = 5000;
+    v2.bus_config[0] = 16;
+    v2.bus_config[1] = 17;
+    v2.bus_config_len = 2;
+    v2.edge_device_count = 1;
+    v2.edge_devices[0].edge_device_id = EDGE_ID;
+    v2.edge_devices[0].hardware_id = EDGE_ID;
+    v2.edge_devices[0].command_count = 1;
+    v2.edge_devices[0].commands = &zero_cmd;
+    CHECK(scheduler_add_channel(&v2) == SCHED_ERR_INVALID,
+          "v2 enabled command interval_ms=0 must be rejected");
+    CHECK(scheduler_get_channel_count() == 0, "rejected v2 channel not installed");
+
+    /* Disabled v1 channel with interval_ms=0 keeps the backend's "not
+     * scheduled" marker and is ignored by tick/next_due (no busy loop). */
+    reset_scheduler_state();
+    scheduler_set_sample_submit(tick_fake_submit, tick_fake_free);
+    tick_reset_pool();
+    CHECK(scheduler_prepare(&qs, &empty) == SCHED_OK, "prepare empty");
+    config_channel_t disabled;
+    memset(&disabled, 0, sizeof(disabled));
+    disabled.id = 304;
+    disabled.bus_type = BUS_TYPE_UART;
+    disabled.enabled = false;
+    disabled.interval_ms = 0;
+    disabled.bus_config[0] = 16;
+    disabled.bus_config[1] = 17;
+    disabled.bus_config_len = 2;
+    CHECK(scheduler_add_channel(&disabled) == SCHED_OK,
+          "disabled v1 channel with interval_ms=0 is allowed");
+    ch = find_channel(304);
+    CHECK(ch != NULL && ch->config.interval_ms == 0,
+          "disabled channel keeps interval_ms=0 marker");
+    scheduler_activate();
+    CHECK(scheduler_next_due_ms(0) == UINT32_MAX,
+          "disabled zero-interval channel is not schedulable");
+    scheduler_tick(100000ULL);
+    CHECK(g_tick_submits == 0, "disabled zero-interval channel never submits");
 }
 
 /* ── task-4: bus_core pool submission mode ─────────────────────────── */
@@ -1191,12 +1413,23 @@ int main(void)
     test_enqueue_success_does_not_clear_error_count();
     test_queue_full_does_not_bump_device_health();
 
-    test_init_is_idempotent_and_keeps_single_task();
-    test_prepare_activate_stop_handshake();
-    test_stop_timeout_keeps_task_retryable();
-    test_pause_resume_contract_and_paused_transaction();
+    test_init_is_idempotent_state_only();
+    test_prepare_activate_stop_state();
+    test_stop_without_task_is_immediate();
+    test_pause_resume_state_machine();
+    test_prepare_rejects_missing_queues_without_pool();
     test_rollback_repares_old_manifest_after_prepared_stop();
-    test_parked_then_running_resets_wake();
+    test_stack_water_provider_and_performance();
+    test_tick_v2_100hz_fake_clock();
+    test_tick_fast_vs_slow_granularity();
+    test_tick_v1_channel();
+    test_tick_passive_v1_channel();
+    test_tick_channel_order();
+    test_tick_pool_full_semantics();
+    test_next_due_idle();
+    test_next_due_due_returns_at_least_1ms();
+    test_v1_backoff_next_due_positive();
+    test_interval_zero_v1_normalized_v2_rejected();
     test_pool_submit_mode_success_and_backpressure();
     test_pool_mode_prepare_activate_with_null_queues();
 

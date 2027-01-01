@@ -2,9 +2,10 @@
  * @file scheduler.h
  * @brief Channel Scheduler - periodic sampling via per-controller queues
  *
- * The scheduler is a pure timer.  All bus transactions (UART/SPI/I2C) are
- * dispatched through the active controller's independent command queue; the
- * worker selected by the dynamic lease performs the transaction.
+ * The scheduler is a pure policy library driven by bus_engine's tick.  It owns
+ * no task, stack, TCB, event group or queue; all time comes from the now_us
+ * argument so the policy can be tested with a fake clock.  Samples are
+ * submitted through the injected callback (bus_core command pool).
  *
  * v2.3: supports per-edge-device per-command independent timing.
  * When a channel has edge_devices, the scheduler walks a three-level loop
@@ -46,12 +47,8 @@ _Static_assert(SCHED_MAX_CHANNELS == MAX_CHANNELS,
                "SCHED_MAX_CHANNELS must stay derived from config_mgr MAX_CHANNELS");
 _Static_assert(SCHED_MAX_CHANNELS >= 4,
                "physical capability floor: every supported target has >=4 buses");
-#define SCHED_TASK_STACK    4096
-#define SCHED_TASK_PRIORITY 5
-#define SCHED_TASK_CORE     0
-
-/* The scheduler task is created once by scheduler_init() and stays resident:
- * it parks on a task notification while stopped and never deletes itself. */
+/* The scheduler is driven by bus_engine: call scheduler_tick(now_us) every
+ * pass and include scheduler_next_due_ms(now_us) in the engine's wait time. */
 
 /* === Error codes === */
 typedef enum {
@@ -145,38 +142,51 @@ void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
                                  scheduler_sample_free_fn free_slots);
 
 /* === Public API === */
-/* Idempotent: creates the static event group and the resident parked task on
- * the first call; later calls park it and clear channel/preparation state
- * without ever reusing the static TCB. */
+/* Initialise/reset policy state only (no task creation). Idempotent. */
 void scheduler_init(void);
 sched_err_t scheduler_start(const scheduler_queues_t *queues);
 sched_err_t scheduler_start_manifest(const scheduler_queues_t *queues,
                                      const config_manifest_t *manifest);
-/* Prepare channels on a stopped, confirmed-parked task (no task creation).
- * Returns SCHED_ERR_BUS while running or before stop is confirmed,
- * SCHED_ERR_DUPLICATE when already prepared, SCHED_ERR_INVALID for bad
- * arguments/channels. scheduler_activate() is the no-fail publication step
- * used only after the manifest commit succeeds. */
+/* Prepare channels while stopped (bus_engine is suspended by the config
+ * transaction). Returns SCHED_ERR_BUS while running, SCHED_ERR_DUPLICATE when
+ * already prepared, SCHED_ERR_INVALID for bad arguments/channels. */
 sched_err_t scheduler_prepare(const scheduler_queues_t *queues,
                               const config_manifest_t *manifest);
-/* Publishes RUNNING only when prepared and not already running; wakes task. */
+/* Publishes RUNNING only when prepared and not already running; wakes the
+ * engine through the injected wake callback if one is registered. */
 void scheduler_activate(void);
-/* Stops via request-ack handshake. Once the task is confirmed parked (or was
- * already parked), clears channel active flags and s_prepared. A timeout
- * returns SCHED_ERR_BUS without deleting the task; a later stop may retry. */
+/* Stops immediately (no task acknowledgement): clears running/prepared and
+ * channel active flags. Safe to call repeatedly. */
 sched_err_t scheduler_stop(void);
 sched_err_t scheduler_add_channel(const config_channel_t *channel);
 sched_err_t scheduler_remove_channel(uint32_t channel_id);
 sched_err_t scheduler_update_channel(const config_channel_t *channel);  /* v2.4: in-place update */
-/* Pause only when running: stops the loop while preserving channels, queues and
- * s_prepared. Returns SCHED_ERR_INVALID if not running, SCHED_ERR_BUS on
- * handshake timeout. */
+/* Pause only when running: sets running=false while preserving channels,
+ * queues and s_prepared. Returns SCHED_ERR_INVALID if not running. */
 sched_err_t scheduler_pause(void);
-/* Resume only when prepared and not running: validates/updates queues and wakes
- * the resident task without recreating it. */
+/* Resume only when prepared and not running: validates/updates queues and
+ * wakes the engine through the wake callback. */
 sched_err_t scheduler_resume(const scheduler_queues_t *queues);
 bool scheduler_is_running(void);
 uint8_t scheduler_get_channel_count(void);
+
+/* Drive scheduling policy. now_us is the monotonic microsecond timestamp
+ * (esp_timer_get_time()); the policy never calls xTaskGetTickCount(). Called
+ * by bus_engine every pass before dispatching commands. */
+void scheduler_tick(uint64_t now_us);
+/* Milliseconds until the next sample is due (0 = due now), capped to the
+ * legacy granularity (1 ms when any interval < 100 ms, else 10 ms). Returns
+ * UINT32_MAX when nothing is scheduled/running. */
+uint32_t scheduler_next_due_ms(uint64_t now_us);
+
+/* Injected observability/host integration:
+ *  - stack watermark provider supplies the engine stack watermark (words) for
+ *    scheduler_get_performance().stack_high_water_words;
+ *  - wake callback wakes bus_engine when activate/resume makes work runnable. */
+typedef uint32_t (*scheduler_stack_water_fn)(void);
+typedef void (*scheduler_wake_fn)(void);
+void scheduler_set_stack_water_provider(scheduler_stack_water_fn fn);
+void scheduler_set_wake_cb(scheduler_wake_fn fn);
 
 /* === v2.3: scheduler state snapshot for StatusReport === */
 typedef struct {
