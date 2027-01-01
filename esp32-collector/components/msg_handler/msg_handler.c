@@ -13,7 +13,6 @@
 #include "msg_handler_internal.h"
 #include "frame_codec.h"
 #include "dispatch.h"   /* 2026-11-19：消息路由改为数据表（见文件末尾 msg_handler_process） */
-#include "transport.h"
 #include "config_mgr.h"
 #include "dma_pool.h"
 #include "esp_log.h"
@@ -24,8 +23,7 @@
 
 /* === State === */
 static dma_pool_t *s_dma_pool = NULL;
-static SemaphoreHandle_t s_publish_mutex = NULL;
-static transport_t *s_current_transport = NULL;
+static msg_handler_uplink_send_fn s_uplink_send = NULL;
 
 /* === Forward declarations for handler functions === */
 extern void handler_hello_process_ack(frame_decoder_t *dec);
@@ -54,65 +52,21 @@ dma_pool_t *msg_handler_get_dma_pool(void)
 
 esp_err_t msg_handler_publish_checked(const uint8_t *data, size_t len)
 {
-    transport_t *transport_to_use = NULL;
+    if (data == NULL || len == 0) return ESP_ERR_INVALID_ARG;
 
-    if (s_publish_mutex != NULL) {
-        xSemaphoreTake(s_publish_mutex, portMAX_DELAY);
-        transport_to_use = s_current_transport;
-        xSemaphoreGive(s_publish_mutex);
+    /* R4.4：transport 多传输仲裁已删除；上行只经组合根注入的 device_link_send。
+     * 不重试、不兜底：失败如实返回调用方。 */
+    msg_handler_uplink_send_fn send = s_uplink_send;
+    if (send == NULL) {
+        ESP_LOGW(TAG, "No uplink callback injected; dropping frame (len=%u)", (unsigned)len);
+        return ESP_ERR_INVALID_STATE;
     }
-
-    if (transport_to_use && transport_to_use->ops && transport_to_use->ops->send) {
-        esp_err_t ret = transport_to_use->ops->send(transport_to_use, data, len);
-        if (ret == ESP_OK) {
-            ESP_LOGD(TAG, "Sent response via current transport (%d bytes)", (int)len);
-            return ESP_OK;
-        }
-        ESP_LOGW(TAG, "Failed to send via current transport, falling back to broadcast");
-    }
-
-    /* D-01（2026-10-06）：广播【如实回报】它到底尝试了谁。
-     * 此前这里只能靠 transport_registry_has_type(MQTT) 去猜 ——
-     * 那是代理判据，答的是"MQTT 是否已注册"，而非"是否尝试过"。 */
-    transport_broadcast_report_t rep;
-    esp_err_t ret = transport_broadcast_ex(data, len, &rep);
+    esp_err_t ret = send(data, len);
     if (ret == ESP_OK) {
-        ESP_LOGD(TAG, "Broadcast to all transports (%d bytes)", (int)len);
+        ESP_LOGD(TAG, "Sent response via uplink (%d bytes)", (int)len);
         return ESP_OK;
     }
-
-    /* ==== L-02 根因（2026-10-06，参数化闭环）====
-     *
-     * MQTT 适配器在启动时就被注册进 transport manager（main.c 的
-     * mqtt_transport_register()），因此 transport_broadcast() **已经对 MQTT
-     * 发过一次**。此处"回退到 MQTT"是对**同一帧的第二次发布尝试** —— 实测
-     * PF/NT = 1.996（每个失败帧 2 条 "Publish failed"）就是它造成的。
-     *
-     * 闭环（与实测逐项吻合）：
-     *   广播内 1 次失败 + 这里再重试 1 次失败 = 2 条 PF
-     *   广播 0 个成功 transport              = 1 条 NT
-     *   "Broadcast failed, falling back"     = 1 条 BF
-     *   ⇒ PF = 2 x 帧, NT = BF = 1 x 帧, FS = 0
-     *   实测：PF=3873, NT=1938, BF=1937, FS=0  ✔
-     *
-     * 修法（D-01，2026-10-06 起）：改问【真实】的问题 ——
-     * "广播刚才有没有真的对 MQTT 调用过 send？"（rep.mqtt_attempted）
-     *
-     * 此前用的是 transport_registry_has_type(MQTT)，那是**代理判据**：
-     * 它答的是"MQTT 是否已注册"。两者在"**已注册但未连接**"时不等价 ——
-     * broadcast 只在 is_connected() 时才 send，所以那一刻它从未尝试过 MQTT，
-     * 而日志却说 "already attempted"。当前行为碰巧安全（未连接时重试也会失败），
-     * 但那是巧合：一旦"未连接"变成可恢复状态，错误的判据就会导致**漏发**。 */
-    /* ⭐ 2026-10-08（§194）：**MQTT 直发兜底已删除**（MQTT 已彻底移除）。
-     *
-     * 这一段的全部历史都是"兜底反而造成重复发送"的教训，记下来：
-     *   广播内已对 MQTT 发过一次，这里又直发一次 ⇒ 实测 PF/NT ≈ 2.0
-     *   （每失败帧 2 条 Publish failed：PF=3873 / NT=1938 / BF=1937）。
-     *   后来改用 rep.mqtt_attempted 问"广播刚才是否**真的**试过 MQTT"，
-     *   修正了"用代理判据 transport_registry_has_type() 答错问题"这一层。
-     * ⇒ 教训：**"兜底"若与主路径指向同一个出口，它不是兜底，是重试两次。**
-     * 现在只剩一条传输（3.0）⇒ 广播即全量，无兜底可加、也不该加。 */
-    ESP_LOGW(TAG, "Broadcast failed; no fallback transport (MQTT removed)");
+    ESP_LOGW(TAG, "Uplink send failed rc=0x%x (len=%u)", (unsigned)ret, (unsigned)len);
     return ret;
 }
 
@@ -125,46 +79,20 @@ void msg_handler_publish(const uint8_t *data, size_t len)
 
 void msg_handler_init(void)
 {
-    if (s_publish_mutex == NULL) {
-        s_publish_mutex = xSemaphoreCreateMutex();
-        if (s_publish_mutex == NULL) {
-            ESP_LOGE(TAG, "Failed to create publish mutex");
-        }
-    }
     ESP_LOGI(TAG, "Message handler initialized");
 }
 
 void msg_handler_deinit(void)
 {
-    if (s_publish_mutex != NULL) {
-        vSemaphoreDelete(s_publish_mutex);
-        s_publish_mutex = NULL;
-    }
-    s_current_transport = NULL;
+    s_uplink_send = NULL;
     ESP_LOGI(TAG, "Message handler deinitialized");
 }
 
-/* === Transport-aware processing === */
+/* === Uplink injection === */
 
-void msg_handler_process_with_transport(const uint8_t *data, size_t len, transport_t *transport)
+void msg_handler_set_uplink_send(msg_handler_uplink_send_fn fn)
 {
-    if (s_publish_mutex != NULL) {
-        xSemaphoreTake(s_publish_mutex, portMAX_DELAY);
-        s_current_transport = transport;
-        xSemaphoreGive(s_publish_mutex);
-    } else {
-        s_current_transport = transport;
-    }
-
-    msg_handler_process(data, len);
-
-    if (s_publish_mutex != NULL) {
-        xSemaphoreTake(s_publish_mutex, portMAX_DELAY);
-        s_current_transport = NULL;
-        xSemaphoreGive(s_publish_mutex);
-    } else {
-        s_current_transport = NULL;
-    }
+    s_uplink_send = fn;
 }
 
 /* === v2.6 crash diagnostics: injected ack callback (DIP, avoids component cycle) === */

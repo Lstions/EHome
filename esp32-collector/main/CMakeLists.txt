@@ -13,33 +13,22 @@ idf_component_register(SRCS "main.c"
                               "hello_handshake_runtime.c"
                               "hello_handshake_state.c"
                               "device_op_wiring.c"
-                              "device_link_wiring.c"
-                              "device_link_handshake.c"
-                              # ⚠ session_transport.c **必须**在这里：它的 IDF 胶水段
-                              # （session_transport_create）不在宿主测试里编，
-                              # 漏掉它 ⇒ 宿主全绿，而 IDF 链接直接
-                              # "undefined reference to session_transport_create"。
-                              # （2026-10-07 实测踩到：宿主绿、目标红。）
-                              #
-                              # ⭐ 2026-10-08（§194）：uplink_arbiter.c 与
-                              # uplink_mqtt_transport.c **已删除** —— 它们的唯一职责是
-                              # "在 MQTT 与 3.0 之间选一条以防双发"，MQTT 移除后无对象。
-                              "session_transport.c"
                        INCLUDE_DIRS "."
                        REQUIRES freertos nvs_flash device_op
-                       session tls_esp variant
+                       device_link tls_esp variant
                        # SNTP 接线（task-11）：sntp_mgr 是状态机，lwip 提供
                        # esp_sntp.h，tls_guard 提供「时间可信」的唯一判据。
                        sntp_mgr tls_guard lwip
                        # ⭐ §194：ehome_mqtt 与 transport_sel 已删除（MQTT 彻底移除）
-                       frame wifi_mgr transport ehome_tcp msg_handler
+                       frame wifi_mgr msg_handler
                        config_mgr scheduler ota rgb_led factory_reset
                        sync_manager bus_dma hw_profile dma_pool
                        board_profile fw_identity
                        esp_app_format
                        bus_worker bus_manager log_stream gpio_ctrl pwm_ctrl periph_owner
                        esp_driver_dma netpolicy report_stats
-                       # 服务器连接信息运行期配置 / 设备链路 PSK 加密 NVS / 蓝牙配网落盘。
+                       # 服务器连接信息运行期配置 / 设备链路 PSK 加密 NVS；
+                       # BLE 配网/本地管理已并入 ble_service，按开关在下方可选依赖。
                        link_cfg link_psk esp_wifi
                        LDFRAGMENTS "linker.lf")
 

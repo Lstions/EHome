@@ -672,12 +672,6 @@ def recipes():
     #   本自检会拒绝"有配方但门禁不存在"⇒ 必须同步删配方，否则自检会红。
     #   （这正是它该有的行为：门禁删了却留着配方，等于假装它还在守。）
 
-    add("tcp_start_reachable.unreachable_block",
-        "check_tcp_start_reachable.py", "file",
-        inject_insert_after("main/app_callbacks.c", "case WIFI_MGR_CONNECTED:",
-                            "        break;"),
-        "app_callbacks.c: 在 case WIFI_MGR_CONNECTED 正下方插入 break; ⇒ TCP 启动块不可达")
-
     add("tls_constants.mirror_drift",
         "check_tls_constants.py", "file",
         inject_replace("components/tls_guard/include/tls_guard.h",
@@ -692,19 +686,19 @@ def recipes():
     # 过期清单比没有清单更糟，它让人以为清单是完整的。
     add("stale_claims.sntp_already_landed",
         "check_stale_claims.py", "file",
-        inject_replace("main/device_link_wiring.c",
-                       r'(static const char \*TAG = "[^"]*";)',
+        inject_replace("main/main.c",
+                       r'(#define TAG "[^"]*")',
                        r'\1\n/* SNTP 尚未落地，时间不可信。 */',
                        "重新引入过期的 SNTP 声称"),
-        "device_link_wiring.c: 注入 \"SNTP 尚未落地\" ⇒ 与事实（sntp_mgr 存在且被调用）矛盾")
+        "main.c: 注入 \"SNTP 尚未落地\" ⇒ 与事实（sntp_mgr 存在且被调用）矛盾")
 
     add("stale_claims.uplink_already_framed",
         "check_stale_claims.py", "file",
-        inject_replace("main/session_transport.c",
-                       r'(#include "session_transport.h")',
+        inject_replace("components/device_link/device_link_tx.c",
+                       r'(#include "device_link_tx.h")',
                        r'\1\n/* 已知问题：上行未成帧。 */',
                        "重新引入过期的未成帧声称"),
-        "session_transport.c: 注入 \"上行未成帧\" ⇒ 与事实（有成帧调用点）矛盾")
+        "device_link_tx.c: 注入 \"上行未成帧\" ⇒ 与事实（有成帧调用点）矛盾")
 
     # ⚠ 为什么必须给 check_mem_guard_floor 也加一条配方（D-26）：
     #   host_tests/mem_guard_tests.c 用**自适应宏** FLOOR = mem_guard_floor_bytes()，
@@ -896,10 +890,10 @@ def _mutation_targets():
     return {
         "main/main.c",
         "main/app_callbacks.c",
-        "main/device_link_wiring.c",
         "main/Kconfig.projbuild",
         "components/bus_worker/bus_worker.c",
         "components/report_stats/CMakeLists.txt",
+        "components/device_link/device_link_tx.c",
         "components/tls_guard/include/tls_guard.h",
         "sdkconfig.defaults",
         "tools/mem_budget.json",

@@ -21,7 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "device_link_wiring.h"
+#include "device_link.h"
 
 static int s_failures = 0;
 #define CHECK(cond, ...)                                                     \

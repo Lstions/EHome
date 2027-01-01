@@ -12,15 +12,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "wifi_mgr.h"
-#include "transport.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 void on_wifi_state_cb(wifi_mgr_state_t state, void *ctx);
-void on_transport_msg_cb(const uint8_t *data, size_t len, void *ctx);
-void on_transport_state_cb(transport_state_t state, void *ctx);
 
 /**
  * 注入远程运维（0x22）的三个原语：NVS 擦除 / 同步发送 / 重启。
@@ -39,10 +36,10 @@ void device_op_wiring_init(void);
  * ⚠ 本函数会做**配置事务**（较重）。在 3.0 链路上它跑在 devlink 任务栈上
  *   （栈 6144 B）⇒ 该任务栈的余量必须据此复核。
  *
- * @param t 该消息所属 transport；NULL = 无特定 transport（回执走广播/MQTT）。
+ * R4.4：transport 已删除，下行只经 device_link 注入的 on_message 回调进入。
  * @return  是否被当作 ConfigManifest 处理。
  */
-bool ehome_handle_downlink(const uint8_t *data, size_t len, transport_t *t);
+bool ehome_handle_downlink(const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }

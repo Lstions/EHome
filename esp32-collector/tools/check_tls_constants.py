@@ -102,7 +102,7 @@ def main():
     # 这些值判错会让"健康连接"被当成故障重连，或反之（见 §56 / §58）。
     # dirname(HEADER) 是 components/tls_guard/include ⇒ 要上两级到 components
     io_h = read(os.path.join(os.path.dirname(HEADER), "..", "..",
-                             "tls_io", "include", "tls_io.h"))
+                             "device_link", "include", "tls_io.h"))
     ssl_h = read(os.path.join(idf, "components", "mbedtls", "mbedtls",
                               "include", "mbedtls", "ssl.h"))
     if io_h is None or ssl_h is None:

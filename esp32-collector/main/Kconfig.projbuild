@@ -259,7 +259,7 @@ menu "EHome Collector Configuration"
 
         # ⭐ 2026-12-31：EHOME_DEVICE_LINK_PSK_HEX **已删除**。
         #   32B 设备链路 PSK 不再构建期注入：由蓝牙配网 PROVISION 写入加密 NVS
-        #   （link_psk / psk）；读取失败/缺失时 device_link_wiring 不发起 TLS 连接
+        #   （link_psk / psk）；读取失败/缺失时 device_link 不发起 TLS 连接
         #   （fail-closed）。见 components/link_psk。
 
         # ⭐ 2026-10-08（§194）：EHOME_DEVICE_LINK_MQTT_FALLBACK **已删除**。
@@ -273,27 +273,5 @@ menu "EHome Collector Configuration"
         #       现在那三条前提从"可选"变成**强制前置**。）
 
     endmenu
-
-endmenu
-
-menu "Debug Configuration"
-
-    config DEBUG_TCP_ENABLED
-        bool "Enable TCP Transport for debugging"
-        default n
-        help
-            Enable the debug TCP transport (a separate non-TLS debug channel).
-            ⚠ 2026-10-08（§194）：原文写"runs in parallel with MQTT"—— MQTT 已删除。
-            This allows testing and debugging via direct TCP connection.
-            Disable for production use to save resources.
-
-    config DEBUG_TCP_PORT
-        int "TCP Transport port number"
-        depends on DEBUG_TCP_ENABLED
-        default 8088
-        range 1024 65535
-        help
-            Port number for TCP transport server.
-            Default is 8088.
 
 endmenu

@@ -166,8 +166,8 @@ def declared_symbols(idf):
 #      `depends on !(SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !SPIRAM_IGNORE_NOTFOUND)`；
 #      s3p 两个 profile 同时开了 SPIRAM 与 TRY_ALLOCATE ⇒ 不满足
 #      ⇒ **仅 s3p 上这行静默失效**（由 /tmp/b82-* 六份生成配置实测确认）。
-#   2. CONFIG_DEBUG_TCP_PORT=8088
-#      它 depends on CONFIG_DEBUG_TCP_ENABLED，而 defaults 里后者=n
+#   2. CONFIG_DEBUG_TCP_PORT=8088（历史示例：Debug TCP 与对应 Kconfig 已于 R4.4 删除）
+#      它曾 depends on CONFIG_DEBUG_TCP_ENABLED，而 defaults 里后者=n
 #      ⇒ 端口那行永远不生效（值恰好等于 Kconfig default，所以无害）。
 #
 # ## 判据（刻意只取"值非 n"的行，避免噪音）
@@ -181,10 +181,6 @@ def declared_symbols(idf):
 # 而不是让下一个人再查一遍。
 DEPENDS_UNREACHABLE_OK = {
     # (符号, profile 前缀) -> 理由。前缀 "s3p" 匹配 s3p-n8 / s3p-n16。
-    ("CONFIG_DEBUG_TCP_PORT", "*"):
-        "它 depends on CONFIG_DEBUG_TCP_ENABLED，而 defaults 里后者=n（有意关闭），"
-        "所以端口行永远不生效；值 8088 恰好等于 Kconfig default ⇒ 无行为差异。"
-        "保留该行是为了将来打开 ENABLED 时端口就绪。",
     ("CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM", "s3p"):
         "s3p 上 SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y 使 IDF 的该选择分支不可达 ⇒ "
         "TX 走 **STATIC** 路径（见 sdkconfig.defaults.esp32s3psram 的注释），"

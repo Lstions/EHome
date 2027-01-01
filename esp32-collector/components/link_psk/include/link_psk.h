@@ -3,7 +3,7 @@
  * @brief 设备链路 TLS 1.3 external PSK 的加密 NVS 存储（40 B 单 blob）
  *
  * 生产路径：蓝牙配网 PROVISION 校验后写入 NVS 命名空间 link_psk / key psk；
- * 3.0 链路启动时由 device_link_wiring_init() 调 link_psk_load()，读不到/损坏
+ * 3.0 链路启动时由 device_link_init() 调 link_psk_load()，读不到/损坏
  * 一律 fail-closed（不发起 TLS 连接）。密钥只在内存短暂使用，日志不打印密钥。
  *
  * 本头文件不依赖 IDF（只 include esp_err.h），宿主测试可直接编译。

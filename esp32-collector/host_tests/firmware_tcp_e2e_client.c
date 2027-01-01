@@ -84,10 +84,9 @@
 #include "wire.h"
 /* task-31：生产成帧函数（与真机同一条路径）。不引入任何 IDF 头：
  * device_link_wiring.h 只依赖 variant.h + stdint，宿主可编。 */
-#include "device_link_wiring.h"
+#include "device_link.h"
 #include "frame_codec.h"   /* MSG_HELLO / MSG_HELLO_ACK 的单一来源 */
 /* ===== task-25：真实 device_op 回程所需的头 ===== */
-#include "transport.h"             /* 捕获 transport（真实广播路径的落点）*/
 #include "msg_handler_hooks.h"     /* msg_handler_publish_checked 的**唯一**声明处 */
 #include "msg_handler_device_op.h" /* msg_handler_set_device_op_hooks / _ready */
 #include "device_op.h"             /* device_op_result_t / DEVICE_OP_REBOOT */
@@ -182,40 +181,16 @@ static size_t  s_capture_len;
 static bool    s_captured;
 static int     s_capture_calls;
 
-static esp_err_t cap_init(transport_t *t, const void *c) { (void)t; (void)c; return ESP_OK; }
-static esp_err_t cap_start(transport_t *t) { (void)t; return ESP_OK; }
-static esp_err_t cap_stop(transport_t *t) { (void)t; return ESP_OK; }
-
-/* 只把字节接住，不真的写 socket —— 这是唯一被替换的一步，且它是 I/O 不是逻辑。 */
-static esp_err_t cap_send(transport_t *t, const uint8_t *d, size_t n)
+/* R4.4：上行注入回调（原 transport 捕获）——真实出口为 msg_handler_publish_checked
+ * → 注入的 device_link_send；本程序把最后一步（写 socket）替换成“存起来”。 */
+static esp_err_t cap_uplink_send(const uint8_t *d, size_t n)
 {
-    (void)t;
     s_capture_calls++;
     if (n == 0 || n > sizeof(s_capture)) return ESP_FAIL;
     memcpy(s_capture, d, n);
     s_capture_len = n;
     s_captured = true;
     return ESP_OK;
-}
-
-/* 恒 true，代表「3.0 会话已 READY」⇒ 广播才会真的投给它。 */
-static bool cap_connected(transport_t *t) { (void)t; return true; }
-static void cap_deinit(transport_t *t) { (void)t; }
-
-static const transport_ops_t CAP_OPS = {
-    .init = cap_init, .start = cap_start, .stop = cap_stop,
-    .send = cap_send, .is_connected = cap_connected, .deinit = cap_deinit,
-};
-
-static transport_t *install_capture_transport(void)
-{
-    static transport_t t;
-    memset(&t, 0, sizeof(t));
-    t.ops = &CAP_OPS;
-    t.type = TRANSPORT_TYPE_TCP;   /* 代表 3.0 会话 */
-    t.state = TRANSPORT_CONNECTED;
-    if (transport_register(&t) != ESP_OK) return NULL;
-    return &t;
 }
 
 /* ══ device_op 的**真实出口**（照 main/device_op_wiring.c:75 的写法）══
@@ -545,8 +520,7 @@ int main(int argc, char **argv)
      * 否则广播找不到落点、Hello 一个字节都发不出去（实测症状：
      * note=real_handler_produced_no_hello）。
      * device_op 的钩子同样一次装好；两者都幂等。 */
-    transport_manager_init();
-    if (install_capture_transport() == NULL) return fail("capture_register");
+    msg_handler_set_uplink_send(cap_uplink_send);
     msg_handler_set_device_op_hooks(&CLIENT_DEVOP_HOOKS);
     if (!msg_handler_device_op_ready()) return fail("devop_hooks");
 

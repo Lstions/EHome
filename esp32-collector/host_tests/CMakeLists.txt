@@ -577,7 +577,6 @@ target_include_directories(app_state_tests PRIVATE
     ../components/dma_pool/include
     ../components/hw_profile/include
     ../components/frame
-    ../components/transport/include
 )
 target_compile_definitions(app_state_tests PRIVATE
     CONFIG_IDF_TARGET_ESP32C6=1
@@ -913,11 +912,6 @@ endif()
 # 变异自证发现把它改坏会红，但把**调用点**的去重分支去掉时它**仍然全绿** ——
 # 也就是"修复本身"没有用例盯住。本用例补这个缺口，钉住"每失败帧 1 条 PF"
 # 这一可观测后果（修复前是 2 条，实测 PF/NT = 1.996）。
-add_executable(l02_publish_dedup_callsite_tests l02_publish_dedup_callsite_tests.c)
-target_compile_options(l02_publish_dedup_callsite_tests PRIVATE -Wall -Wextra -Werror)
-add_test(NAME l02_publish_dedup_callsite_tests COMMAND l02_publish_dedup_callsite_tests)
-set_tests_properties(l02_publish_dedup_callsite_tests PROPERTIES
-    FAIL_REGULAR_EXPRESSION "FAILED")
 
 # ---- L-02 去重判据的回归锁（task-9，2026-10-06）----
 #
@@ -926,16 +920,6 @@ set_tests_properties(l02_publish_dedup_callsite_tests PROPERTIES
 # （"广播已含 MQTT 适配器时不再重复发布"）唯一的判据。
 # 该判据若反向失效，后果是"静默丢消息"或"重复发布照旧"，两者在台架之外
 # 都很难察觉，因此用宿主用例钉死。
-add_executable(transport_registry_tests
-    transport_registry_tests.c
-    ../components/transport/transport.c
-)
-target_include_directories(transport_registry_tests PRIVATE
-    stubs
-    ../components/transport/include
-)
-target_compile_options(transport_registry_tests PRIVATE -Wall -Wextra -Werror)
-add_test(NAME transport_registry_tests COMMAND transport_registry_tests)
 # ---- 3.0 骨架：variant / link（设计文档「3.0-实施设计-骨架与增量」§2） ----
 # ⚠ 编译【三份】：每份注入一个型号，让"MAX_CHANNELS 的编译分支"与
 # "variant 的 max_channels"在**三种型号下**都被真正比对。
@@ -966,17 +950,17 @@ add_test(NAME variant_tests_C6  COMMAND variant_tests_C6)
 
 add_executable(link_tests
     link_tests.c
-    ../components/link/link.c
+    ../components/device_link/link.c
 )
-target_include_directories(link_tests PRIVATE ../components/link/include)
+target_include_directories(link_tests PRIVATE ../components/device_link/include)
 target_compile_options(link_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME link_tests COMMAND link_tests)
 
 add_executable(wire_tests
     wire_tests.c
-    ../components/wire/wire.c
+    ../components/device_link/wire.c
 )
-target_include_directories(wire_tests PRIVATE ../components/wire/include)
+target_include_directories(wire_tests PRIVATE ../components/device_link/include)
 target_compile_options(wire_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME wire_tests COMMAND wire_tests)
 
@@ -1032,8 +1016,6 @@ add_test(NAME no_weak_symbols
 add_test(NAME databatch_injected
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_databatch_injected.py)
 
-add_test(NAME tcp_start_reachable
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_tcp_start_reachable.py)
 
 # "建好了但没插电"门禁：每个组件都必须能从 main 到达。
 # 同族先例：api.WarmupLatestValues 自 2026-08-21 起一直没有调用者；
@@ -1044,26 +1026,6 @@ add_test(NAME component_reachable
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_component_reachable.py)
 
 # D-09 定帧契约（需要 esp 头 stub 才能宿主编译 transport.c）
-add_executable(transport_framing_tests
-    transport_framing_tests.c
-    ../components/transport/transport.c
-    ../components/netpolicy/net_policy.c
-)
-target_include_directories(transport_framing_tests PRIVATE
-    ../components/transport/include
-    ../components/netpolicy/include
-    hello_stubs
-)
-target_compile_options(transport_framing_tests PRIVATE -Wall -Wextra -Werror)
-add_executable(transport_broadcast_tests
-    transport_broadcast_tests.c
-    ../components/transport/transport.c
-)
-target_include_directories(transport_broadcast_tests PRIVATE
-    ../components/transport/include
-    hello_stubs
-)
-target_compile_options(transport_broadcast_tests PRIVATE -Wall -Wextra -Werror)
 
 # ⚠ 2026-10-08：以下 4 个目标已随 MQTT **整体移除**（被测对象都不存在了）：
 #   * transport_dualstack_tests    —— 测"MQTT 与 3.0 同时 connected ⇒ broadcast 双发"。
@@ -1078,7 +1040,6 @@ target_compile_options(transport_broadcast_tests PRIVATE -Wall -Wextra -Werror)
 
 add_executable(msg_handler_publish_tests
     msg_handler_publish_tests.c
-    ../components/transport/transport.c
     ../components/frame/frame_codec.c
     # 2026-11-19：msg_handler.c 的路由改为 dispatch 的数据表 ⇒ 必须链真实的 dispatch.c，
     # 否则 undefined reference to dispatch_frame（本用例 #include 了 msg_handler.c）。
@@ -1092,7 +1053,6 @@ add_executable(msg_handler_publish_tests
 target_include_directories(msg_handler_publish_tests PRIVATE
     stubs
     stubs/rom
-    ../components/transport/include
     ../components/msg_handler
     ../components/frame
     ../components/config_mgr
@@ -1119,19 +1079,6 @@ target_include_directories(msg_handler_publish_tests PRIVATE
     ../components/device_op/include
 )
 target_compile_options(msg_handler_publish_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable)
-add_executable(ehome_tcp_send_tests
-    ehome_tcp_send_tests.c
-    ../components/netpolicy/net_policy.c
-)
-target_include_directories(ehome_tcp_send_tests PRIVATE
-    stubs
-    stubs/rom
-    ../components/transport/include
-    ../components/ehome_tcp/include
-    ../components/netpolicy/include
-)
-target_compile_options(ehome_tcp_send_tests PRIVATE -Wall -Wextra -Werror
-    -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter)
 add_executable(report_stats_tests
     report_stats_tests.c
     ../components/report_stats/report_stats.c
@@ -1242,8 +1189,8 @@ add_test(NAME golden_vectors_python
 
 add_executable(link_tcp_tests
     link_tcp_tests.c
-    ../components/link/link.c
-    ../components/link_tcp/link_tcp.c
+    ../components/device_link/link.c
+    ../components/device_link/link_tcp.c
     # ⭐ 2026-10-11：link_tcp 现在用互斥保护 handle 生命周期（真机 double-free
     # 修复）。这里给**真**（pthread 支撑）信号量，而不是空桩 —— 否则
     # "并发只 close 一次"这类断言在单线程下照样全绿，等于没测。
@@ -1252,8 +1199,8 @@ add_executable(link_tcp_tests
 target_include_directories(link_tcp_tests PRIVATE
     stubs
     stubs/rom
-    ../components/link/include
-    ../components/link_tcp/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(link_tcp_tests PRIVATE -Wall -Wextra -Werror
     -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter)
@@ -1263,9 +1210,9 @@ add_test(NAME link_tcp_tests COMMAND link_tcp_tests)
 
 add_executable(frame_header_tests
     frame_header_tests.c
-    ../components/wire/wire.c
+    ../components/device_link/wire.c
 )
-target_include_directories(frame_header_tests PRIVATE ../components/wire/include)
+target_include_directories(frame_header_tests PRIVATE ../components/device_link/include)
 target_compile_options(frame_header_tests PRIVATE -Wall -Wextra -Werror)
 add_executable(device_op_tests
     device_op_tests.c
@@ -1326,13 +1273,10 @@ set_tests_properties(gate_selftest PROPERTIES
 add_test(NAME component_cycles
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_component_cycles.py)
 
-add_test(NAME ehome_tcp_send_tests COMMAND ehome_tcp_send_tests)
 
 add_test(NAME msg_handler_publish_tests COMMAND msg_handler_publish_tests)
 
-add_test(NAME transport_broadcast_tests COMMAND transport_broadcast_tests)
 
-add_test(NAME transport_framing_tests COMMAND transport_framing_tests)
 
 # D-07 健康计数写入规则（纯函数，无需 stub）
 add_executable(scheduler_health_tests
@@ -1343,85 +1287,35 @@ target_include_directories(scheduler_health_tests PRIVATE ../components/schedule
 target_compile_options(scheduler_health_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME scheduler_health_tests COMMAND scheduler_health_tests)
 
-# 3.0 会话 → transport 适配的**纯判定**（main/session_transport.c 的纯部分）。
-# 用 SESSION_TRANSPORT_HOST_TEST=1 只编纯判定，不含 IDF 头 ——
-# 适配层里两处判断错了都**不会报错**（静默丢弃 / 流污染），所以必须宿主可测。
-add_executable(session_transport_tests
-    session_transport_tests.c
-    ../main/session_transport.c
-    # task-32: stx_send_frame 调用**生产**成帧函数 devlink_encode_frame，
-    # 因此要把它所在文件（只编纯判定段）与它的依赖一起链进来。
-    # 与 firmware_tcp_e2e_client 编的是同一批（那边 :17-27 已注明同一原因）。
-    ../main/device_link_wiring.c
-    ../components/variant/variant.c
-    ../components/frame/frame_codec.c
-    ../components/wire/wire.c
-)
-target_include_directories(session_transport_tests PRIVATE
-    ../main
-    ../components/session/include
-    ../components/link/include
-    ../components/link_tcp/include
-    ../components/rx_pump/include
-    ../components/wire/include
-    ../components/transport/include
-    # task-32: session_transport.c 现在 include device_link_wiring.h（为了复用
-    # **生产**成帧函数 devlink_encode_frame，P4 不写第二个实现），
-    # 而 device_link_wiring.h include variant.h。
-    # 与 firmware_tcp_e2e_client 同一处需要（那边 :22 已注明同一原因）。
-    ../components/variant/include
-)
-# ⚠ 两个宏都要：SESSION_TRANSPORT_HOST_TEST 关掉本文件的 IDF 胶水段，
-# DEVICE_LINK_HOST_TEST 关掉 device_link_wiring.c 的 IDF 胶水段
-# （后者是对锚 target 早已在用的同一个宏 —— 见 firmware_tcp_e2e_client 的
-#  compile definitions。少任何一个都会去 include esp_err.h 而编译失败。）
-target_compile_definitions(session_transport_tests PRIVATE
-    SESSION_TRANSPORT_HOST_TEST=1
-    DEVICE_LINK_HOST_TEST=1)
-target_compile_options(session_transport_tests PRIVATE -Wall -Wextra -Werror)
-# 2026-10-11：并发共享 scratch 用例需要真线程（barrier 对齐两个发送线程）。
-target_link_libraries(session_transport_tests PRIVATE pthread)
-add_test(NAME session_transport_tests COMMAND session_transport_tests)
 
-# ---- task-13：会话重建后 session transport 必须跟随新 session（防 UAF）----
-# 与上面的纯判定用例不同：本 target **不定义** SESSION_TRANSPORT_HOST_TEST，
-# 因此编译的是真实 IDF 胶水段（session_transport_create/rebind/send/is_connected）
-# + 真实 components/transport/transport.c；session 用可注入阻塞 send 的假实现，
-# 覆盖 set_link_cfg/cert-reload 两条重建路径、解绑后再销毁、并发 rebind 等待在途 send。
-add_executable(session_transport_rebind_tests
-    session_transport_rebind_tests.c
-    ../main/session_transport.c
-    ../components/transport/transport.c
-    stubs/freertos_sem_stub.c
+
+# R4.4：device_link 上行成帧/分类/READY 门控纯判定（原 session_transport_tests 迁移）。
+add_executable(device_link_tx_tests
+    device_link_tx_tests.c
+    ../components/device_link/device_link_tx.c
+    ../components/device_link/wire.c
 )
-target_include_directories(session_transport_rebind_tests PRIVATE
-    stubs
-    ../main
-    ../components/session/include
-    ../components/link/include
-    ../components/link_tcp/include
-    ../components/rx_pump/include
-    ../components/wire/include
-    ../components/transport/include
-    ../components/variant/include
+target_include_directories(device_link_tx_tests PRIVATE
+    ../components/device_link/include
 )
-target_compile_options(session_transport_rebind_tests PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(session_transport_rebind_tests PRIVATE pthread)
-add_test(NAME session_transport_rebind_tests COMMAND session_transport_rebind_tests)
+target_compile_options(device_link_tx_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(device_link_tx_tests PRIVATE pthread)
+add_test(NAME device_link_tx_tests COMMAND device_link_tx_tests)
 
 # 3.0 链路接线里的**判定**（main/device_link_wiring.c 的纯判定部分）。
 # 用 DEVICE_LINK_HOST_TEST=1 只编纯判定，不含任何 IDF 头 ——
 # 这样"有判断的部分"被真正跑到，而不是靠 EXEMPT 绕过覆盖率门禁。
 add_executable(device_link_wiring_tests
     device_link_wiring_tests.c
-    ../main/device_link_wiring.c
+    ../components/device_link/device_link.c
+    ../components/device_link/device_link_tx.c
     ../components/variant/variant.c
-    ../components/wire/wire.c
+    ../components/device_link/wire.c
 )
 target_include_directories(device_link_wiring_tests PRIVATE
     ../main
     ../components/variant/include
-    ../components/wire/include
+    ../components/device_link/include
 )
 target_compile_definitions(device_link_wiring_tests PRIVATE DEVICE_LINK_HOST_TEST=1)
 target_compile_options(device_link_wiring_tests PRIVATE -Wall -Wextra -Werror)
@@ -1436,14 +1330,15 @@ add_test(NAME device_link_wiring_tests COMMAND device_link_wiring_tests)
 # 这是"只断言计数器"骗不过的后果层断言。
 add_executable(device_link_downlink_tests
     device_link_downlink_tests.c
-    ../main/device_link_wiring.c
+    ../components/device_link/device_link.c
+    ../components/device_link/device_link_tx.c
     ../components/variant/variant.c
-    ../components/wire/wire.c
+    ../components/device_link/wire.c
 )
 target_include_directories(device_link_downlink_tests PRIVATE
     ../main
     ../components/variant/include
-    ../components/wire/include
+    ../components/device_link/include
 )
 target_compile_definitions(device_link_downlink_tests PRIVATE DEVICE_LINK_HOST_TEST=1)
 target_compile_options(device_link_downlink_tests PRIVATE -Wall -Wextra -Werror)
@@ -1451,12 +1346,12 @@ add_test(NAME device_link_downlink_tests COMMAND device_link_downlink_tests)
 
 add_executable(rx_pump_tests
     rx_pump_tests.c
-    ../components/rx_pump/rx_pump.c
-    ../components/wire/wire.c
+    ../components/device_link/rx_pump.c
+    ../components/device_link/wire.c
 )
 target_include_directories(rx_pump_tests PRIVATE
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(rx_pump_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rx_pump_tests COMMAND rx_pump_tests)
@@ -1465,12 +1360,12 @@ add_test(NAME rx_pump_tests COMMAND rx_pump_tests)
 # 与 rx_pump_tests 分开的理由见文件头：引擎绿 ≠ 接口对，D-09 的缺陷在接口上。
 add_executable(rx_pump_feed_tests
     rx_pump_feed_tests.c
-    ../components/rx_pump/rx_pump.c
-    ../components/wire/wire.c
+    ../components/device_link/rx_pump.c
+    ../components/device_link/wire.c
 )
 target_include_directories(rx_pump_feed_tests PRIVATE
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(rx_pump_feed_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rx_pump_feed_tests COMMAND rx_pump_feed_tests)
@@ -1503,42 +1398,42 @@ add_test(NAME check_tls_constants
 
 add_executable(tls_io_tests
     tls_io_tests.c
-    ../components/tls_io/tls_io.c
+    ../components/device_link/tls_io.c
 )
-target_include_directories(tls_io_tests PRIVATE ../components/tls_io/include)
+target_include_directories(tls_io_tests PRIVATE ../components/device_link/include)
 target_compile_options(tls_io_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME tls_io_tests COMMAND tls_io_tests)
 
 add_executable(tls_link_adapt_tests
     tls_link_adapt_tests.c
-    ../components/tls_link_adapt/tls_link_adapt.c
-    ../components/tls_io/tls_io.c
+    ../components/device_link/tls_link_adapt.c
+    ../components/device_link/tls_io.c
 )
 target_include_directories(tls_link_adapt_tests PRIVATE
-    ../components/tls_link_adapt/include
-    ../components/tls_io/include
-    ../components/link_tcp/include
-    ../components/link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(tls_link_adapt_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME tls_link_adapt_tests COMMAND tls_link_adapt_tests)
 
 add_executable(link_rx_adapt_tests
     link_rx_adapt_tests.c
-    ../components/link_rx_adapt/link_rx_adapt.c
-    ../components/link_tcp/link_tcp.c
-    ../components/link/link.c
-    ../components/rx_pump/rx_pump.c
-    ../components/wire/wire.c
+    ../components/device_link/link_rx_adapt.c
+    ../components/device_link/link_tcp.c
+    ../components/device_link/link.c
+    ../components/device_link/rx_pump.c
+    ../components/device_link/wire.c
     stubs/freertos_sem_stub.c
 )
 target_include_directories(link_rx_adapt_tests PRIVATE
     stubs
-    ../components/link_rx_adapt/include
-    ../components/link_tcp/include
-    ../components/link/include
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(link_rx_adapt_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME link_rx_adapt_tests COMMAND link_rx_adapt_tests)
@@ -1559,19 +1454,20 @@ add_executable(firmware_tcp_e2e_client
     firmware_tcp_e2e_client.c
     # task-15：客户端改为**只用 session 收发**（此前绕开 session 自己拼下面四层，
     # 因为当时 session 没有上行入口）。因此这里也要编入 session.c。
-    ../components/session/session.c
-    ../components/link_rx_adapt/link_rx_adapt.c
-    ../components/link_tcp/link_tcp.c
-    ../components/link/link.c
-    ../components/rx_pump/rx_pump.c
-    ../components/wire/wire.c
+    ../components/device_link/session.c
+    ../components/device_link/link_rx_adapt.c
+    ../components/device_link/link_tcp.c
+    ../components/device_link/link.c
+    ../components/device_link/rx_pump.c
+    ../components/device_link/wire.c
     # task-17：握手决策（与 main/device_link_wiring.c 用的是**同一份**）
-    ../main/device_link_handshake.c
+    ../components/device_link/device_link_handshake.c
     # ⭐ task-31：**生产成帧函数**（devlink_encode_frame）。编入本 target 是为了让
     # 对锚与真机走同一条成帧路径 —— 此前客户端自己拼 12 B 头，于是"生产上行
     # 不成帧"这个缺陷能长期藏在全绿后面（对锚证明的是**另一个程序**）。
     # 只编纯判定段（DEVICE_LINK_HOST_TEST=1），不含 IDF 头。
-    ../main/device_link_wiring.c
+    ../components/device_link/device_link.c
+    ../components/device_link/device_link_tx.c
     ../components/variant/variant.c
     ../components/frame/frame_codec.c
     # task-23：Hello 改用**真实 handler 的编码**（消除客户端手写的第二份定义）。
@@ -1591,7 +1487,6 @@ add_executable(firmware_tcp_e2e_client
     # 2026-11-19：msg_handler.c 的路由表由 dispatch 组件提供（s_msg_routes）。
     ../components/dispatch/dispatch.c
     # 真实广播路径的落点（msg_handler_publish_checked → transport_broadcast_ex）。
-    ../components/transport/transport.c
 )
 target_include_directories(firmware_tcp_e2e_client PRIVATE
     ../components/board_profile/include
@@ -1606,18 +1501,17 @@ target_include_directories(firmware_tcp_e2e_client PRIVATE
     hello_stubs
     stubs
     stubs/rom
-    ../components/transport/include
     ../components/dma_pool/include
     ../components/device_op/include
     ../components/factory_reset/include
     ../main
     ../components/frame
-    ../components/session/include
-    ../components/link_rx_adapt/include
-    ../components/link_tcp/include
-    ../components/link/include
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
     ../components/variant/include   # task-31: device_link_wiring.h -> variant.h
 )
 # task-31：只编 device_link_wiring.c 的**纯判定段**（成帧函数在那里）。
@@ -1631,17 +1525,17 @@ target_compile_options(firmware_tcp_e2e_client PRIVATE -Wall -Wextra -Werror)
 # 而构建/门禁/组件单测全是绿的。
 add_executable(device_link_handshake_tests
     device_link_handshake_tests.c
-    ../main/device_link_handshake.c
+    ../components/device_link/device_link_handshake.c
     ../components/frame/frame_codec.c
 )
 target_include_directories(device_link_handshake_tests PRIVATE
     ../main
     ../components/frame
-    ../components/session/include
-    ../components/link/include
-    ../components/link_tcp/include
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(device_link_handshake_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME device_link_handshake_tests COMMAND device_link_handshake_tests)
@@ -1651,44 +1545,44 @@ add_test(NAME device_link_handshake_tests COMMAND device_link_handshake_tests)
 # —— 那是另一条独立性更强、错了会让 3.0 链路完全不可用却处处不报错的路径。
 add_executable(session_send_tests
     session_send_tests.c
-    ../components/session/session.c
-    ../components/link_rx_adapt/link_rx_adapt.c
-    ../components/link_tcp/link_tcp.c
-    ../components/link/link.c
-    ../components/rx_pump/rx_pump.c
-    ../components/wire/wire.c
+    ../components/device_link/session.c
+    ../components/device_link/link_rx_adapt.c
+    ../components/device_link/link_tcp.c
+    ../components/device_link/link.c
+    ../components/device_link/rx_pump.c
+    ../components/device_link/wire.c
     stubs/freertos_sem_stub.c
 )
 target_include_directories(session_send_tests PRIVATE
     stubs
-    ../components/session/include
-    ../components/link_rx_adapt/include
-    ../components/link_tcp/include
-    ../components/link/include
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(session_send_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME session_send_tests COMMAND session_send_tests)
 
 add_executable(session_tests
     session_tests.c
-    ../components/session/session.c
-    ../components/link_rx_adapt/link_rx_adapt.c
-    ../components/link_tcp/link_tcp.c
-    ../components/link/link.c
-    ../components/rx_pump/rx_pump.c
-    ../components/wire/wire.c
+    ../components/device_link/session.c
+    ../components/device_link/link_rx_adapt.c
+    ../components/device_link/link_tcp.c
+    ../components/device_link/link.c
+    ../components/device_link/rx_pump.c
+    ../components/device_link/wire.c
     stubs/freertos_sem_stub.c
 )
 target_include_directories(session_tests PRIVATE
     stubs
-    ../components/session/include
-    ../components/link_rx_adapt/include
-    ../components/link_tcp/include
-    ../components/link/include
-    ../components/rx_pump/include
-    ../components/wire/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
+    ../components/device_link/include
 )
 target_compile_options(session_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME session_tests COMMAND session_tests)

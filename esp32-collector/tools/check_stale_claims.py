@@ -127,39 +127,44 @@ def sntp_is_landed():
         return None, "找不到 components/sntp_mgr"
     if not [f for f in os.listdir(comp) if f.endswith(".c")]:
         return None, "components/sntp_mgr 里没有 .c"
-    wiring = os.path.join(MAIN, "device_link_wiring.c")
-    if not os.path.exists(wiring):
-        return None, "找不到 main/device_link_wiring.c"
-    body = open(wiring, encoding="utf-8", errors="replace").read()
+    main_c = os.path.join(MAIN, "main.c")
+    if not os.path.exists(main_c):
+        return None, "找不到 main/main.c"
+    body = open(main_c, encoding="utf-8", errors="replace").read()
     if "sntp_mgr_create" not in body:
-        return False, "device_link_wiring.c 未调用 sntp_mgr_create"
-    return True, "components/sntp_mgr 存在且 device_link_wiring.c 调用了 sntp_mgr_create"
+        return False, "main.c 未调用 sntp_mgr_create"
+    return True, "components/sntp_mgr 存在且 main.c 调用了 sntp_mgr_create"
 
 
 def framing_is_landed():
-    """生产代码里出现成帧函数的**调用**（而非定义）⇒ 已修。"""
+    """生产代码里出现成帧/发送函数的**调用点**（而非定义）⇒ 已修。
+
+    R4.4 后生产成帧链为：device_link_tx.c:dl_tx_send_frame() 内调用
+    devlink_encode_frame()，device_link.c 的 device_link_send()/devlink_send_payload()
+    调用 dl_tx_send_frame()。只查定义会假绿，因此必须跳过定义行。
+    """
     targets = [
-        (os.path.join(MAIN, "device_link_wiring.c"), "devlink_encode_frame"),
-        (os.path.join(MAIN, "session_transport.c"), "stx_send_frame"),
+        (os.path.join(COMP, "device_link", "device_link_tx.c"), "devlink_encode_frame"),
+        (os.path.join(COMP, "device_link", "device_link.c"), "dl_tx_send_frame"),
     ]
     hits = []
+    def_re = lambda name: re.compile(r"\b(?:int|void|bool|static)\s+" + re.escape(name) + r"\s*\(")
     for path, name in targets:
         if not os.path.exists(path):
             continue
         body = open(path, encoding="utf-8", errors="replace").read()
-        if name not in body:
-            continue
         for i, line in enumerate(body.splitlines(), 1):
             if name not in line:
                 continue
-            # 定义行签名形如 "int devlink_encode_frame(" ⇒ 跳过
-            if "int " + name in line or "(*" in line:
+            if def_re(name).search(line):
+                continue          # 定义行，不是调用点
+            if "(*" in line:
+                continue          # 函数指针字段/声明
+            if name + "(" not in line:
                 continue
-            if "(" in line and "(" + name not in line:
-                pass
             hits.append("%s:%d" % (os.path.basename(path), i))
-    return (len(hits) > 0), ("成帧调用点: " + ", ".join(hits[:4]) if hits
-                            else "未找到成帧函数调用点")
+    return (len(hits) > 0), ("成帧/发送调用点: " + ", ".join(hits[:6]) if hits
+                            else "未找到成帧/发送函数调用点")
 
 
 def scan(claims):

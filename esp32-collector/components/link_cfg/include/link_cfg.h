@@ -38,7 +38,7 @@ extern "C" {
 
 /* Kconfig 兜底（唯一来源）：IDF 对 string 选项在 depends 不满足时不生成
  * #define，宿主构建更是没有任何 Kconfig ⇒ 两处都必须落到一个确定的默认值。
- * 放在头文件里，是为了让**所有**使用方（link_cfg.c / device_link_wiring.c /
+ * 放在头文件里，是为了让**所有**使用方（link_cfg.c / device_link.c /
  * 宿主测试）看到同一份兜底，而不是各自重抄一遍字面量。 */
 #ifndef CONFIG_EHOME_DEVICE_LINK_HOST
 #define CONFIG_EHOME_DEVICE_LINK_HOST "192.0.2.1"
@@ -50,7 +50,7 @@ extern "C" {
 /** host 缓冲大小（含 NUL）：方案 §4.4 规定域名长度上限 63 字节。 */
 #define LINK_CFG_HOST_MAX 64
 
-/* 命名结构体：device_link_wiring.h 用 `struct link_cfg` 前置声明，
+/* 命名结构体：device_link.h 用 `struct link_cfg` 前置声明，
  * 与 `link_cfg_t` 必须是同一个类型（C 的 tag 与 typedef 不共享名字）。 */
 typedef struct link_cfg {
     char     host[LINK_CFG_HOST_MAX];   /* IPv4 点分十进制，或域名（<= 63）*/

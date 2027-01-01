@@ -281,12 +281,6 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 #   固件发布工作流校验 host/port，本地构建需自行提供真实 EXTRA_SDKCONFIG_DEFAULTS。
 CONFIG_COLLECTOR_NODE_ID="1001"
 
-# Debug TCP Server (for parallel debugging with MQTT)
-# Production default: off.  The Kconfig option stays available for
-# bring-up; when off the code is #ifdef'd out of the image entirely.
-CONFIG_DEBUG_TCP_ENABLED=n
-CONFIG_DEBUG_TCP_PORT=8088
-
 # ============================================================================
 # SNTP —— mTLS 的**前置条件**（U6 / K11）
 #

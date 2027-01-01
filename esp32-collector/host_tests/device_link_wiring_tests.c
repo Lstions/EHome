@@ -22,7 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "device_link_wiring.h"
+#include "device_link.h"
 
 /* 测试用的 TLS IN 缓冲字节数。
  *

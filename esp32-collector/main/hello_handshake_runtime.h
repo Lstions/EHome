@@ -77,7 +77,7 @@ uint32_t hello_runtime_armed_nonce(const hello_runtime_t *runtime);
 
 /* === task-33：3.0 链路的 arm 路径（决策 B′）===
  *
- * 3.0 链路**不再自己生成 nonce**（此前是 device_link_wiring.c 的
+ * 3.0 链路**不再自己生成 nonce**（此前是 device_link.c 的
  * esp_random()|1，与 2.x 的定义并存 ⇒ P4 违反 ⇒ 真机 §138 的 stale nonce）。
  * 改用本入口：同一个分配器、同一个 armed_nonce 存储位，只是标记归属。
  *

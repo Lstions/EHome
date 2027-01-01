@@ -41,7 +41,7 @@ bool hello_handshake_has_failed(void);
 
 /* === task-33：3.0 链路的 arm 入口（决策 B′）===
  *
- * 3.0 链路（device_link_wiring.c）**不再自己生成 nonce**，改从这里取：
+ * 3.0 链路（device_link.c）**不再自己生成 nonce**，改从这里取：
  * 同一个 runtime、同一个分配器、同一个 armed_nonce 位。
  * 这样"本次握手的 nonce 归谁"只有一个答案（P4），校验方也自然认识它。
  *

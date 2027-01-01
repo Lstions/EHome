@@ -13,7 +13,6 @@
 
 #include "app_state.h"
 #include "app_callbacks.h"
-#include "net_policy.h"   /* D-03：TCP 启动决策（宿主可测纯函数）*/
 #include "config_apply_transaction.h"
 #include "periph_config_apply.h"
 #include "bus_manager.h"
@@ -31,7 +30,6 @@
 #include "sync_manager.h"
 #include "rgb_led.h"
 #include "wifi_mgr.h"
-#include "transport.h"
 #include "log_stream.h"
 #include "gpio_ctrl.h"
 #include "pwm_ctrl.h"
@@ -654,7 +652,7 @@ static void handle_config_applied(app_state_t *s, const uint8_t *data, size_t le
  * start/reconnect/retire/destroy"）：mqtt_supervisor_task（栈 4096，"mqtt_super"）、
  * wake_mqtt_supervisor()、ensure_mqtt_supervisor()、on_mqtt_owner_wake_cb()。
  * ⇒ 省下 **4096 B 栈 + TCB**（原来它一直在 [stack] 采样名单里，见 main.c）。
- * ⇒ 3.0 的链路任务自己拥有会话生命周期（device_link_wiring），不需要第二个监督者。 */
+ * ⇒ 3.0 的链路任务自己拥有会话生命周期（device_link），不需要第二个监督者。 */
 
 void on_wifi_state_cb(wifi_mgr_state_t state, void *ctx)
 {
@@ -673,30 +671,9 @@ void on_wifi_state_cb(wifi_mgr_state_t state, void *ctx)
          * is up and the first StatusReport has been sent. */
         /* ⭐ 2026-10-08（§194）：这里原先调 ensure_mqtt_supervisor(s) 唤醒 MQTT
          * 监督任务。MQTT 已移除 ⇒ **无需唤醒任何人**：3.0 的链路任务由
-         * device_link_wiring 自己驱动（它读 session 状态，不由 WiFi 回调触发）。 */
+         * device_link 自己驱动（它读 session 状态，不由 WiFi 回调触发）。 */
         ESP_LOGI(TAG, "WiFi connected");
 
-#ifdef CONFIG_DEBUG_TCP_ENABLED
-        /* D-03 修复（2026-10-06）：本块原先写在上面的 break 之后，属于
-         * 【不可达代码】—— 编译器不报错，sdkconfig 里开关也确实是 y，
-         * 但 TCP 传输因此【从不启动】。3.0 以 TCP 为主传输，不修则上线即不可用。
-         *
-         * 不只是"把代码挪上来"：决策改由宿主可测的纯函数给出
-         * （components/netpolicy），这样"该不该启动"不再只存在于控制流里，
-         * 而是有测试与变异自证兜底。 */
-        {
-            const bool tcp_configured = (s->tcp_transport != NULL
-                                         && s->tcp_transport->ops != NULL
-                                         && s->tcp_transport->ops->start != NULL);
-            const bool tcp_connected = (s->tcp_transport != NULL
-                                        && s->tcp_transport->state == TRANSPORT_CONNECTED);
-            /* 进入本 case 即 WiFi 已连上，故第三个参数为 true。 */
-            if (net_policy_should_start_tcp(tcp_configured, tcp_connected, true)) {
-                ESP_LOGI(TAG, "Starting TCP transport");
-                s->tcp_transport->ops->start(s->tcp_transport);
-            }
-        }
-#endif
         break;
 
     case WIFI_MGR_CONNECTING:
@@ -725,13 +702,11 @@ void on_wifi_state_cb(wifi_mgr_state_t state, void *ctx)
  *
  * 现在三条路径（MQTT / debug-TCP / 3.0）**都调本函数** ⇒ 不可能再漂移。
  *
- * @param t  该消息所属的 transport；NULL 表示"没有特定 transport"（回执走广播/MQTT）。
- *           ⚠ 只有 debug-TCP 那条路径会传非 NULL（它需要"从哪来、回哪去"）。
  * @return   true 表示这条消息被当作 ConfigManifest 处理（含应用动作）。
  *
  * ⚠ 本函数做**配置事务**（较重）。在 3.0 链路上它跑在 devlink 任务栈上
  *   （栈 6144 B，实测峰值 4168 B）—— 决策文档 §4 判据 3 要求实测其影响。 */
-bool ehome_handle_downlink(const uint8_t *data, size_t len, transport_t *t)
+bool ehome_handle_downlink(const uint8_t *data, size_t len)
 {
     /* ⚠ 不变式：这里用 app_state_get() 而**不是**调用方 ctx —— 因为本函数要能被
      * 3.0 链路（devlink_on_msg，其 dispatch 签名**没有 ctx**）调用。
@@ -763,12 +738,8 @@ bool ehome_handle_downlink(const uint8_t *data, size_t len, transport_t *t)
     const bool is_cfg = is_config_manifest(data, len);
     if (is_cfg) s->config_received = true;
 
-    /* ② 分发（回执路径随 transport 走）。 */
-    if (t != NULL) {
-        msg_handler_process_with_transport(data, len, t);
-    } else {
-        msg_handler_process(data, len);
-    }
+    /* ② 分发（R4.4：transport 已删除，上行经注入的 device_link_send）。 */
+    msg_handler_process(data, len);
 
     /* ③ 应用（**这一步此前只有 MQTT/debug-TCP 有**）。 */
     if (is_cfg) {
@@ -778,31 +749,7 @@ bool ehome_handle_downlink(const uint8_t *data, size_t len, transport_t *t)
     return is_cfg;
 }
 
-void on_transport_msg_cb(const uint8_t *data, size_t len, void *ctx)
-{
-    app_state_t *s = (app_state_t *)ctx;
-    if (!s || !data || len == 0) return;
-
-    ESP_LOGI(TAG, "Transport msg: %d bytes", (int)len);
-    /* 本路径保留那行"消息号"日志（排障用），其余全部委托给**唯一入口**。 */
-    ESP_LOGI(TAG, "is_config_manifest: %d, msg_type: 0x%02X",
-             (int)is_config_manifest(data, len), data[0]);
-
-    (void)ehome_handle_downlink(data, len, s->tcp_transport);
-}
-
-/* ==== Transport state callback ==== */
-
-void on_transport_state_cb(transport_state_t state, void *ctx)
-{
-    (void)ctx;
-    ESP_LOGI(TAG, "Transport state: %d", state);
-
-    if (state == TRANSPORT_CONNECTED) {
-    } else if (state == TRANSPORT_DISCONNECTED || state == TRANSPORT_FAILED) {
-        rgb_led_set_state(LED_STATE_MQTT_FAILED);
-    }
-}
+/* R4.4：debug TCP 与 transport 回调已删除；下行唯一入口为 ehome_handle_downlink。 */
 
 /* ⭐ 2026-10-08（§194）：**MQTT 的 4 个回调整体删除**（on_mqtt_state_cb /
  * on_mqtt_transport_cb / on_mqtt_ready_cb / on_mqtt_msg_cb）。
@@ -812,8 +759,9 @@ void on_transport_state_cb(transport_state_t state, void *ctx)
  *
  *   ① `crash_diag_report_pending()`（原在 on_mqtt_ready_cb 里）
  *      —— 那是"每次上线上报一条诊断记录（未确认崩溃 或 BOOT 原因）"。
- *      ⇒ 已迁到 3.0 会话**进入 READY 的唯一途径**（device_link_wiring.c 的
- *        HelloAck 被接受处）。语义不变：此时上行已可用，publish 才真有出口。
+ *      ⇒ 已迁到 3.0 会话**进入 READY 的唯一途径**（device_link.c 的 on_ready
+ *        回调，HelloAck 被接受进入 READY 时触发）。语义不变：此时上行已可用，
+ *        publish 才真有出口。
  *
  *   ② `hello_handshake_on_transport_connected()` / `on_ready()`
  *      —— 那两条是"带 generation 的传输上线通知"，喂 hello_handshake 的

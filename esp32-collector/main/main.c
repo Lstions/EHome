@@ -17,8 +17,10 @@
 #include "msg_handler_hooks.h"   /* B2：钩子的唯一声明处（禁止弱符号）*/
 #include "crash_diag.h"
 #include "boot_guard.h"
-#include "device_link_wiring.h"
-#include "session_transport.h"  /* 3.0 会话 → transport 适配（MQTT 已移除，唯一传输）*/
+#include "device_link.h"
+#include "sntp_mgr.h"
+#include "tls_guard.h"
+#include "hello_builder.h"
 #include "mem_guard.h"
 #include "msg_handler_internal.h"
 #include "config_mgr.h"
@@ -33,27 +35,26 @@
 #include "esp_wifi.h"
 #include "link_cfg.h"
 #include "link_psk.h"
+#include "tls_esp.h"
 /* BLE 本地管理仅在 CONFIG_EHOME_BLE_ENABLED 打开时编入；关闭时连头文件也不
  * 引入，与 main/CMakeLists.txt 不链接 ble_mgr/ble_ota 的开关保持一致。 */
 #if defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1)
 #include "ble_mgr.h"
 #include "ble_ota.h"
 #include "device_provisioning.h"
-#include "tls_esp.h"
 #endif
-#include "transport.h"
 #include "bus_dma.h"
 #include "log_stream.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_random.h"
+#include "esp_sntp.h"
+#include <time.h>
 #include "esp_async_memcpy.h"
 #include "freertos/semphr.h"
 #include <string.h>
 #include <stdlib.h>
-#ifdef CONFIG_DEBUG_TCP_ENABLED
-#include "ehome_tcp.h"
-#endif
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_ota_ops.h"
@@ -347,6 +348,112 @@ static void send_mem_report(void)
     msg_handler_publish(buf, n);
 }
 
+/* ---- SNTP（R4.4：sntp_mgr 归 main；device_link 只通过 now_epoch 回调取时间）----
+ *
+ * 所有判定（何时发起/等多久/退避/是否可信）仍在 sntp_mgr + tls_guard；
+ * 这里只做 esp_sntp 薄适配与 1 Hz 轮询（status_task）。 */
+#ifndef CONFIG_EHOME_NTP_SERVER
+#define CONFIG_EHOME_NTP_SERVER ""
+#endif
+
+static sntp_mgr_t *s_sntp;
+static bool s_sntp_started;
+static bool s_sntp_net_up;
+static sntp_mgr_state_t s_sntp_last = SNTP_MGR_DISABLED;
+
+static void sntp_io_start(void *ctx, const char *server)
+{
+    (void)ctx;
+    if (server == NULL || server[0] == '\0') return;
+    if (!s_sntp_started) {
+        esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+        esp_sntp_setservername(0, server);
+        esp_sntp_init();
+        s_sntp_started = true;
+        ESP_LOGI(TAG, "SNTP 已发起（server=%s）", server);
+        return;
+    }
+    if (!esp_sntp_restart()) {
+        ESP_LOGW(TAG, "esp_sntp_restart 返回 false（SNTP 未启用？）—— 本轮重试没有真正发出");
+    }
+}
+
+static bool sntp_io_get_time(void *ctx, uint64_t *epoch_out)
+{
+    (void)ctx;
+    if (epoch_out == NULL) return false;
+    time_t now = 0;
+    time(&now);
+    if (now <= 0) return false;
+    *epoch_out = (uint64_t)now;
+    return true;
+}
+
+static uint64_t sntp_io_now_ms(void *ctx)
+{
+    (void)ctx;
+    return (uint64_t)(esp_timer_get_time() / 1000);
+}
+
+static const sntp_mgr_io_t s_sntp_io = {
+    .start = sntp_io_start,
+    .get_time = sntp_io_get_time,
+    .now_ms = sntp_io_now_ms,
+};
+
+static void main_sntp_init(void)
+{
+    sntp_mgr_config_t scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.io = &s_sntp_io;
+    scfg.server = CONFIG_EHOME_NTP_SERVER;
+    scfg.wait_ms = 0;
+    scfg.is_time_trusted = tls_guard_time_is_trusted;
+    s_sntp = sntp_mgr_create(&scfg);
+    if (s_sntp != NULL) s_sntp_last = sntp_mgr_state(s_sntp);
+    if (s_sntp == NULL) {
+        ESP_LOGE(TAG, "sntp_mgr_create 失败（内存？）—— now_epoch 将返回 0");
+    } else if (sntp_mgr_state(s_sntp) == SNTP_MGR_DISABLED) {
+        ESP_LOGW(TAG, "未配置 NTP 服务器（CONFIG_EHOME_NTP_SERVER 为空）=> SNTP DISABLED");
+    } else {
+        ESP_LOGI(TAG, "SNTP 已装载：server=%s（网络就绪后发起）", CONFIG_EHOME_NTP_SERVER);
+    }
+}
+
+static uint64_t main_now_epoch(void)
+{
+    uint64_t epoch = 0;
+    bool have = (s_sntp != NULL) && sntp_mgr_now(s_sntp, &epoch);
+    return devlink_now_epoch_value(have, epoch);
+}
+
+static void main_sntp_poll(void)
+{
+    if (s_sntp == NULL) return;
+    bool net_up = (wifi_mgr_get_state() == WIFI_MGR_CONNECTED);
+    switch (devlink_net_edge(s_sntp_net_up, net_up)) {
+    case DEVLINK_NET_EDGE_UP:
+        s_sntp_net_up = true;
+        sntp_mgr_network_up(s_sntp);
+        break;
+    case DEVLINK_NET_EDGE_DOWN:
+        s_sntp_net_up = false;
+        sntp_mgr_network_down(s_sntp);
+        break;
+    case DEVLINK_NET_EDGE_NONE:
+    default:
+        break;
+    }
+    uint64_t epoch = 0;
+    sntp_mgr_state_t sst = sntp_mgr_poll(s_sntp, &epoch);
+    if (sst != s_sntp_last) {
+        ESP_LOGI(TAG, "SNTP %s -> %s（epoch=%llu）",
+                 sntp_mgr_state_name(s_sntp_last), sntp_mgr_state_name(sst),
+                 (unsigned long long)epoch);
+        s_sntp_last = sst;
+    }
+}
+
 /* ---- status_task — still in main.c (single-loop, minimal dependency) ---- */
 
 static void status_task(void *pv)
@@ -375,6 +482,7 @@ static void status_task(void *pv)
          * 所以可以放在这个周期任务里随手调用。不要放进 NVS —— 每 1s 写一次会磨损 flash。
          * 见 main/boot_guard.h 的说明。 */
         boot_guard_tick();
+        main_sntp_poll();
         /* OTA 回滚确认**不在本任务里**：它由独立的 ota_confirm 任务驱动
          * （在 wifi_mgr_start() 之前创建）。此处若再调用，会把确认重新绑回
          * “status_task 已创建”这条依赖上 —— 无 AP 时要先等满 30s 连接超时。 */
@@ -481,13 +589,13 @@ static void status_task(void *pv)
          * 而"栈峰值是多少"这个问题就会**再次变得不可回答**
          * （与 §138 同族：3.0 已就绪，判据却还挂在 MQTT 上）。
          *
-         * 判据改用 transport_any_connected()：
+         * 判据改用 device_link_is_ready()：
          *   - 它回答的正是这里要问的问题：**任一**传输已连接（3.0 TCP 或 MQTT）；
          *   - 实现已存在（transport.h:183），**不新增第二个判据**（P4）；
          *   - 发送本身走 msg_handler_publish → 当前传输/广播，两条路都通。
          *
          * ⚠ 注意本修正**不改变** MemReport 的内容与频率，只改"什么时候允许发"。 */
-        const bool mem_uplink_ready = transport_any_connected();
+        const bool mem_uplink_ready = device_link_is_ready();
         bool mem_send = false;
         {
             static bool s_mem_report_initial_sent = false;
@@ -513,9 +621,9 @@ static void status_task(void *pv)
          * 更糟的是同一个信号被喂给 wifi_mgr_check_liveness 当 "app_network_ok"，
          * 而它与 WiFi 毫无关系 ⇒ 会**反复拆一条健康的 WiFi**（wifi_mgr.c:266-268 同形态）。
          *
-         * ⇒ 用 transport_any_connected()（与上面 MemReport 同一谓词，**不新增第二份**，P4）。
+         * ⇒ 用 device_link_is_ready()（与上面 MemReport 同一谓词，**不新增第二份**，P4）。
          * ⚠ MQTT 已移除（§194）⇒ 现在它精确等于"3.0 会话已连接"。 */
-        const bool uplink_ready = transport_any_connected();
+        const bool uplink_ready = device_link_is_ready();
         (void)wifi_mgr_check_liveness(uplink_ready);
         if (uplink_ready) {
             /* ⚠ 旧确认点（mark_valid 挂在“首条 StatusReport 成功”之后）已删除：
@@ -550,13 +658,11 @@ static void on_sync_send_hello(void)
  * 真机实测（C6 + MQTT 死地址，§164）：t=334 与 t=31493 两次请求都被那条挡住。
  * ⇒ 教训：**判据要问"这件事需要什么"，不要问"某个特定实现是否在线"。**
  *
- * 现在只有一条传输 ⇒ 用 `transport_any_connected()`（transport.h:183）。
- * ⚠ 它是**注册表级**查询：遍历所有已注册 transport 的 is_connected()。
- *   当前只剩 session_transport（3.0）一个 ⇒ 语义精确等于"3.0 已连接"，
- *   且**不新增第二份判据**（P4）。 */
+ * 现在只有一条链路 ⇒ 用 `device_link_is_ready()`（会话 READY 的唯一判据），
+ * 不再经过 transport 注册表/广播，也不新增第二份判据（P4）。 */
 static bool on_sync_uplink_available(void)
 {
-    return transport_any_connected();
+    return device_link_is_ready();
 }
 
 /* ---- Weak-symbol bridges for msg_handler callbacks ---- */
@@ -979,50 +1085,122 @@ static void nvs_boot_init(void)
     nvs_reclaim_if_needed();
 }
 
-/* task-13：3.0 session transport 跟随 device_link_wiring 的当前 session。
- * main 保存唯一 transport 句柄；device_link_wiring 在会话重建安全点（销毁旧
- * 会话之前/新会话创建之后）回调这里，由 session_transport_rebind 串行更新。
- * 这属于 mTLS 3.0 上行，不是 BLE 本地管理，因此放在 BLE 开关之外。 */
-static transport_t *s_sess_transport;
-static SemaphoreHandle_t s_sess_bind_lock;
-
-/* 在锁内确保 3.0 session transport 存在并跟随当前会话。
- * §13：未配置首启时 device_link_wiring_init() 可能没有 session（无 PSK），
- * 首次蓝牙配网热生效后新 session 出现 ⇒ 这里延迟创建并注册 transport，避免
- * s_sess_transport 永久为 NULL（否则首次配网后仍无上行）。 */
-static void session_transport_ensure_locked(session_t *sess)
-{
-    if (sess == NULL) {
-        if (s_sess_transport != NULL) {
-            session_transport_rebind(s_sess_transport, NULL);
-        }
-        return;
-    }
-    if (s_sess_transport == NULL) {
-        transport_t *t3 = session_transport_create(sess);
-        if (t3 == NULL) {
-            /* MQTT 已移除 ⇒ 注册失败就是完全没有可用上行，必须响亮报错。 */
-            ESP_LOGE(TAG, "3.0 transport 注册失败 ⇒ **没有任何可用上行**（MQTT 已移除，无兜底）");
-            return;
-        }
-        s_sess_transport = t3;
-        ESP_LOGI(TAG, "3.0 session transport registered (late session creation / hot apply)");
-        /* 创建时已绑定初始 sess；再 rebind 一次确保与此刻 session 一致。 */
-        session_transport_rebind(t3, sess);
-    } else {
-        session_transport_rebind(s_sess_transport, sess);
-    }
-}
-
-static void on_devlink_session_change(struct session *new_session, void *ctx)
+/* R4.4：device_link 回调注入（原 device_link_wiring.c 的胶水归 device_link 组件；
+ * 组合根 main 只注入下行分发/Hello/身份/网络/时间/TLS I/O 与 READY 副作用）。 */
+static void main_dl_on_message(void *ctx, const uint8_t *payload, size_t len)
 {
     (void)ctx;
-    if (s_sess_bind_lock == NULL) {
-        s_sess_bind_lock = xSemaphoreCreateMutex();
+    (void)ehome_handle_downlink(payload, len);
+}
+
+static bool main_dl_arm_hello_nonce(void *ctx, uint32_t *nonce)
+{
+    (void)ctx;
+    return hello_handshake_arm_link_nonce(nonce);
+}
+
+static void main_dl_clear_hello_nonce(void *ctx)
+{
+    (void)ctx;
+    hello_handshake_clear_link_nonce();
+}
+
+static bool main_dl_hello_ack_accepted(void *ctx)
+{
+    (void)ctx;
+    return msg_handler_is_hello_ack_received();
+}
+
+static const char *main_dl_node_id(void *ctx)
+{
+    (void)ctx;
+    app_state_t *st = app_state_get();
+    return (st != NULL) ? st->node_id : NULL;
+}
+
+static bool main_dl_network_up(void *ctx)
+{
+    (void)ctx;
+    return wifi_mgr_get_state() == WIFI_MGR_CONNECTED;
+}
+
+static uint64_t main_dl_now_ms(void)
+{
+    return (uint64_t)(esp_timer_get_time() / 1000);
+}
+
+static uint32_t main_dl_rand_permille(void)
+{
+    return (uint32_t)(esp_random() % 1001u);
+}
+
+static void main_dl_on_ready(void *ctx)
+{
+    (void)ctx;
+    (void)crash_diag_report_pending();
+}
+
+/* 与 2.x 共用 hello_builder 的字段集；Hello 的字节由 main 注入的编码回调产出，
+ * device_link 只负责状态机/发送时机（不直接依赖 app_state/config_mgr/msg_handler）。 */
+static size_t main_dl_encode_hello(void *ctx, uint8_t *out, size_t cap, uint32_t nonce)
+{
+    (void)ctx;
+    if (nonce == 0) return 0;
+    const app_state_t *st = app_state_get();
+    const char *node_id = (st != NULL && st->node_id[0] != '\0') ? st->node_id : "";
+    if (node_id[0] == '\0') return 0;
+
+    const char *mid = config_mgr_get_last_known_manifest_id();
+    hello_identity_t ident;
+    hello_identity_collect(&ident);
+    if (ident.profile[0] == '\0') {
+        ESP_LOGE(TAG, "Hello: empty compile hw_profile; refusing to send");
+        return 0;
     }
-    if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
-    session_transport_ensure_locked((session_t *)new_session);
-    if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
+    hello_fields_t fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.node_id = node_id;
+    fields.fw_version = get_firmware_version();
+    fields.model = get_model_name();
+    fields.channel_count = config_mgr_get_active_channel_count();
+    fields.config_epoch = config_mgr_get_epoch();
+    fields.has_manifest = config_mgr_has_manifest();
+    fields.last_manifest_id = mid;
+    fields.handshake_nonce = nonce;
+    fields.hw_profile = ident.profile;
+    fields.flash_mb = ident.flash_mb;
+    fields.psram = ident.psram;
+    fields.elf_sha256 = ident.elf_sha256;
+
+    size_t len = 0;
+    frame_err_t ferr = hello_encode_fields(out, cap, &fields, &len);
+    if (ferr != FRAME_OK || len == 0) {
+        ESP_LOGE(TAG, "Hello encode failed (%d) —— not sending partial frame", (int)ferr);
+        return 0;
+    }
+    return len;
+}
+
+static void *main_tls_ctx_new(void *user, const device_link_tls_params_t *p)
+{
+    (void)user;
+    if (p == NULL) return NULL;
+    tls_esp_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.host = p->host;
+    c.port = p->port;
+    c.timeout_ms = p->timeout_ms;
+    c.psk = p->psk;
+    c.psk_len = p->psk_len;
+    c.psk_identity = p->psk_identity;
+    c.now_epoch = p->now_epoch;
+    return tls_esp_config_new(&c);
+}
+
+static void main_tls_ctx_free(void *user, void *tls_ctx)
+{
+    (void)user;
+    tls_esp_config_free((tls_esp_config_t *)tls_ctx);
 }
 
 /* ── BLE 本地管理（仅 CONFIG_EHOME_BLE_ENABLED=y）──────────────────────
@@ -1171,7 +1349,7 @@ static esp_err_t ble_ops_wifi_set(void *ctx, const char *ssid, const char *passw
  * 0=DOWN/DISABLED, 1=WAIT_HANDSHAKE/BACKOFF, 2=READY, 3=FATAL。 */
 static uint8_t ble_link_state_code(void)
 {
-    const char *st = device_link_wiring_state_name();
+    const char *st = device_link_state_name();
     if (st == NULL) return 0;
     if (strcmp(st, "READY") == 0) return 2;
     if (strcmp(st, "WAIT_HANDSHAKE") == 0 || strcmp(st, "BACKOFF") == 0) return 1;
@@ -1524,7 +1702,7 @@ static esp_err_t ble_prov_hot_apply(void *ctx)
 {
     (void)ctx;
     s_prov_hot_apply_called = true;
-    esp_err_t lerr = device_link_wiring_reload_psk_cfg();
+    esp_err_t lerr = device_link_reload_psk();
     if (lerr != ESP_OK) {
         ESP_LOGW(TAG, "BLE PROVISION: link hot reload failed: %s",
                  esp_err_to_name(lerr));
@@ -1643,7 +1821,7 @@ static esp_err_t ble_ops_provision(void *ctx, uint32_t request_id,
                 }
                 if (s_prov_hot_apply_called) {
                     /* 链路由热生效可能已被改动：恢复旧 NVS 后再请求安全点重载旧配置。 */
-                    esp_err_t rr = device_link_wiring_reload_psk_cfg();
+                    esp_err_t rr = device_link_reload_psk();
                     if (rr != ESP_OK) {
                         ESP_LOGW(TAG, "BLE PROVISION: rollback link reload failed: %s",
                                  esp_err_to_name(rr));
@@ -2095,18 +2273,6 @@ void app_main(void)
     scheduler_set_sample_submit(bus_core_submit_sample, bus_core_get_sample_free_slots);
     log_boot_heap("after ota+sched");
 
-    /* ---- Transports ---- */
-    /* ⭐ 2026-10-08（§194）：**MQTT 已彻底移除** —— 3.0 TCP+TLS 是**唯一**传输。
-     *
-     * 随之删掉的三样东西（它们的存在理由**只是**"在 MQTT 与 3.0 之间选一条"）：
-     *   · components/ehome_mqtt/ + link_mqtt/    —— MQTT 客户端与链路
-     *   · components/transport_sel/              —— "TCP 优先 / MQTT 兜底"选路
-     *   · main/uplink_arbiter.{c,h}              —— 让两条门互斥以**防双发**
-     *   · session_transport 的 gate 注入         —— 同上，只剩一条传输后无意义
-     * 只剩一条传输 ⇒ **双发在结构上不可能** ⇒ 那一整套互斥机制失去对象。
-     */
-    transport_manager_init();
-    log_boot_heap("after transport_init");
 
     /* ---- WiFi + callbacks ---- */
     wifi_mgr_register_state_cb(on_wifi_state_cb, s);
@@ -2178,6 +2344,10 @@ void app_main(void)
         on_wifi_state_cb(WIFI_MGR_DISCONNECTED, s);
     }
 
+#if defined(CONFIG_EHOME_DEVICE_LINK_ENABLED) && (CONFIG_EHOME_DEVICE_LINK_ENABLED == 1)
+    main_sntp_init();
+#endif
+
     /* ---- Background tasks ---- */
     /* StatusReport now carries runtime queue/performance metrics and nested
      * channel health.  Its bounded encoder buffers live on this call stack;
@@ -2229,52 +2399,36 @@ void app_main(void)
      * "未注入 ⇒ 拒绝执行"分支，而操作员看到的是"设备没反应"。 */
     device_op_wiring_init();
 
-    /* ⚠ 2026-10-07（heap tracing 实测）**本顺序是敏感的** —— 原注释的"顺序不敏感"已被否证。
-     *
-     * trace 窗口 = 一次 mTLS 连接，实测到的机制：
-     *   · `device_link_wiring_init()` 建 devlink 任务后，该任务**立刻**开始连接
-     *     （WiFi 此时已就绪）⇒ 进入 mbedTLS 握手；
-     *   · 而 app_main 继续往下走到 `bus_worker_start()`。当时它建 **7 个任务**
-     *     （report_tx + rx_task + cmd_u0..2 + cmd_spi + cmd_i2c），
-     *     **每个栈 4096 B、全在内部 RAM**（trace 里 7 条 4096 B 记录，调用栈指向
-     *     `xTaskCreatePinnedToCore` ← `report_path_init`/`bus_worker_start`）；
-     *     task-4 之后只剩 3 个任务（report_tx 6144 + rx_task 4096 + bus_engine 6144），
-     *     但下面的顺序敏感性结论仍适用于这 3 个任务与 TLS 握手的并发。
-     *   · 两者**并发** ⇒ 7×4096 的连续块需求与握手缓冲交错 ⇒ largest 塌到 7680。
-     *
-     * ⚠ **但"提前到链路之前"实测更差**（before_connect 的 largest 从 31744 掉到 12288）——
-     *   提前分配只是让堆**先被切碎**。⇒ **顺序改变不了总量**：
-     *   7×4096 栈 + TLS 缓冲之和本身就超出可用连续块。详见设计文档 §155。
-     * 默认关闭（CONFIG_EHOME_DEVICE_LINK_ENABLED=n）⇒ 本段对默认构建无影响。 */
-    /* task-13：注册会话生命周期回调（必须在 init 之前，确保重建路径不漏通知）。 */
-    if (s_sess_bind_lock == NULL) s_sess_bind_lock = xSemaphoreCreateMutex();
-    device_link_set_session_change_cb(on_devlink_session_change, NULL);
-    device_link_wiring_init();
-
-    /* task-21：把 3.0 会话注册成一条 transport，并注入**仲裁闸**。
-     *
-     * 为什么注册放在这里（而不是上面的 Transports 块）：
-     *   session 由 device_link_wiring_init() 创建并**持有**；上面那块跑的时候
-     *   device_link_wiring_session() 还是 NULL（未启用或尚未创建）。
-     *   本函数内部有运行期早退（CONFIG=n 时直接 return）⇒ 这里取到 NULL 即
-     *   "链路未启用"，静默跳过是**正确**的，不是失败。
-     *
-     * 为什么闸要单独注入：session_transport.c 是"纯判定 + 薄胶水"，让它直接
-     * include 仲裁层会把 IDF 依赖带进 SESSION_TRANSPORT_HOST_TEST 构建，
-     * 破坏那组宿主用例的可测性（见 session_transport.h 的说明）。
-     *
-     * ⚠ 不注册也不报错的原因：默认构建（CONFIG=n）本来就该**逐位不变**，
-     *   报错会让默认构建变吵；而"启用了却拿不到 session"才是真异常，
-     *   那种情况下面单独判并报错。 */
+    /* R4.4：device_link 组合根注入 + 启动。
+     * 先 init（不建任务）→ 注入 msg_handler 上行回调 → start 建 dev_link 任务；
+     * 这样首个 READY 触发的 on_ready（crash_diag_report_pending）已能经上行发出。 */
     {
-        /* 未配置首启时可能尚无 session（无 PSK）：session_transport_ensure_locked()
-         * 此时不创建；首次蓝牙配网热生效后由 on_devlink_session_change 延迟创建并注册。 */
-        if (s_sess_bind_lock == NULL) s_sess_bind_lock = xSemaphoreCreateMutex();
-        if (s_sess_bind_lock != NULL) xSemaphoreTake(s_sess_bind_lock, portMAX_DELAY);
-        session_transport_ensure_locked((session_t *)device_link_wiring_session());
-        if (s_sess_bind_lock != NULL) xSemaphoreGive(s_sess_bind_lock);
-        /* 不再注入 session_transport_set_gate()：那个闸的唯一用途是
-         * "在 MQTT 与 3.0 之间选一条以防双发"，只剩一条传输后无意义。 */
+        device_link_config_t dlcfg;
+        memset(&dlcfg, 0, sizeof(dlcfg));
+        dlcfg.on_message = main_dl_on_message;
+        dlcfg.arm_hello_nonce = main_dl_arm_hello_nonce;
+        dlcfg.clear_hello_nonce = main_dl_clear_hello_nonce;
+        dlcfg.hello_ack_accepted = main_dl_hello_ack_accepted;
+        dlcfg.encode_hello = main_dl_encode_hello;
+        dlcfg.get_node_id = main_dl_node_id;
+        dlcfg.network_up = main_dl_network_up;
+        dlcfg.now_epoch = main_now_epoch;
+        dlcfg.now_ms = main_dl_now_ms;
+        dlcfg.rand_permille = main_dl_rand_permille;
+        dlcfg.on_ready = main_dl_on_ready;
+        dlcfg.tls.io = tls_esp_io();
+        dlcfg.tls.ctx_new = main_tls_ctx_new;
+        dlcfg.tls.ctx_free = main_tls_ctx_free;
+
+        esp_err_t dl_err = (esp_err_t)device_link_init(&dlcfg);
+        msg_handler_set_uplink_send(device_link_send);
+        if (dl_err == ESP_OK) {
+            dl_err = (esp_err_t)device_link_start();
+        }
+        if (dl_err != ESP_OK) {
+            ESP_LOGW(TAG, "device_link init/start failed: %s (uplink unavailable)",
+                     esp_err_to_name(dl_err));
+        }
     }
 
     /* 8.3: Initialize task watchdog — 10 second timeout, panic on timeout
@@ -2290,29 +2444,6 @@ void app_main(void)
 
     bus_worker_start(&s->bus_runtime);
 
-#ifdef CONFIG_DEBUG_TCP_ENABLED
-    /* TCP transport (parallel with MQTT, debug only) */
-    ESP_LOGI(TAG, "Starting TCP transport on port %d", CONFIG_DEBUG_TCP_PORT);
-    tcp_transport_config_t tcp_cfg = {
-        .port        = CONFIG_DEBUG_TCP_PORT,
-        .max_clients = 4,
-    };
-    s->tcp_transport = tcp_transport_create(&tcp_cfg);
-    if (s->tcp_transport) {
-        s->tcp_transport->msg_cb = on_transport_msg_cb;
-        s->tcp_transport->msg_cb_ctx = s;
-        s->tcp_transport->state_cb = on_transport_state_cb;
-        s->tcp_transport->state_cb_ctx = NULL;
-        s->tcp_transport->ops->init(s->tcp_transport, NULL);
-        transport_register(s->tcp_transport);
-
-        if (wifi_mgr_get_state() == WIFI_MGR_CONNECTED
-            && s->tcp_transport->state != TRANSPORT_CONNECTED
-            && s->tcp_transport->ops->start) {
-            s->tcp_transport->ops->start(s->tcp_transport);
-        }
-    }
-#endif
 
     ESP_LOGI(TAG, "Init done, node=%s internal free=%u largest=%u",
              s->node_id,

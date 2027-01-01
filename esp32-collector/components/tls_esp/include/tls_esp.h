@@ -4,7 +4,7 @@
  *
  * 设备链路认证为纯 TLS 1.3 external PSK：
  *   - 不加载 CA / 客户端证书 / 私钥，不回退 TLS 1.2；
- *   - PSK 与 identity（node_id）由调用方提供（main/device_link_wiring.c 从
+ *   - PSK 与 identity（node_id）由调用方提供（main/main.c 从
  *     加密 NVS link_psk 读取，经蓝牙配网写入）；
  *   - PSK 配置缺失/非法 ⇒ 本地配置错误（hard_fatal=true），不发起握手；
  *   - 对端拒绝 PSK/identity/版本/套件 ⇒ TLS_FAIL_PSK_AUTH，可重试退避。

@@ -14,9 +14,6 @@
 #include "config_mgr.h"
 #include "esp_err.h"
 
-/* Forward declaration */
-typedef struct transport transport_t;
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,7 +33,6 @@ uint64_t msg_handler_get_current_server_time_ms(void);
 void msg_handler_reset_hello_ack(void);
 
 /* === Message processing === */
-void msg_handler_process_with_transport(const uint8_t *data, size_t len, transport_t *transport);
 void msg_handler_process(const uint8_t *data, size_t len);
 
 /* === Send outgoing messages === */
@@ -96,7 +92,11 @@ diag_ack_cb_t msg_handler_get_diag_ack_cb(void);
 
 void handler_diag_process_ack(frame_decoder_t *dec);
 
-/* === Publish raw frame via current transport (MQTT/TCP) === */
+/* === Uplink injection（组合根注入 device_link_send）=== */
+typedef esp_err_t (*msg_handler_uplink_send_fn)(const uint8_t *data, size_t len);
+void msg_handler_set_uplink_send(msg_handler_uplink_send_fn fn);
+
+/* === Publish raw frame via injected uplink (device_link_send) === */
 void msg_handler_publish(const uint8_t *data, size_t len);
 
 /* DIP: inject dma_pool for ResourceReport encoding */

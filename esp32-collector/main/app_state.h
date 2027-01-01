@@ -20,7 +20,6 @@
 #include "bus_worker.h"    /* P2-8: bus_runtime_t, write_rsp_cb_t, data_rpt_cb_t, pending_cmd_t */
 #include "config_mgr.h"
 #include "scheduler.h"
-#include "transport.h"
 #include "cmd_queue.h"
 
 #ifdef __cplusplus
@@ -48,9 +47,6 @@ typedef struct {
 
     /* ---- Config-manifest application lock ---- */
     SemaphoreHandle_t config_mutex;
-
-    /* ---- Transports ---- */
-    transport_t *tcp_transport;
 
     /* ---- Legacy per-controller queue slots (compatibility only) ----
      * task-4 (2027-01-01): the ten per-bus sample/control FreeRTOS queues

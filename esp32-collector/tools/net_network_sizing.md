@@ -39,11 +39,11 @@
 | `LWIP_TCPIP_RECVMBOX_SIZE` | 32 | **16** | TCPIP 任务邮箱；300 KB/s 下每段一条消息，16 条 ≈ 50 ms@满速；且必须 > TCP/UDP recvmbox | 同上 |
 | `LWIP_MAX_SOCKETS` | 10 | **6** | 纯 TCP 客户端：MQTT + OTA(TLS) + 瞬时 DNS，最多 3 并发 | 2× |
 | `LWIP_MAX_ACTIVE_TCP` | 16 | **6** | 同上 | 2× |
-| `LWIP_MAX_LISTENING_TCP` | 16 | **2** | 生产无监听端口（DEBUG_TCP 关） | 已富余 |
+| `LWIP_MAX_LISTENING_TCP` | 16 | **2** | 生产无监听端口（Debug TCP 已于 R4.4 删除） | 已富余 |
 | `LWIP_UDP_RECVMBOX_SIZE` | 6 | **6**（任务卡写 4，**不可实现**） | 只有 DNS/DHCP 请求-响应；IDF 硬范围 6..64（`lwip/Kconfig:859-862`），写 4 被 kconfig **静默夹到 6**（已实测 reconfigure 后落 6） | 下限即最优 |
 | `LWIP_TCP_SND_BUF_DEFAULT` / `LWIP_TCP_WND_DEFAULT` | 5760 / 5760 | **保持不变** | 4×MSS，是 MQTT 上行吞吐/时延敏感对；砍它=用 RAM 换 p99，违反 100 Hz 要求 | 不动 |
 | `MQTT_BUFFER_SIZE` / outbox 4096 | 2048 / 4096 | **保持不变** | outbox 4096 可容 ~10–40 条未确认 QoS1（100–400 B/帧）= 20–80 ms@500 Hz，与 5760 TCP 窗口匹配 | 不动 |
-| `DEBUG_TCP_ENABLED` | y | **n** | 生产关闭（Kconfig 保留可开；关时 `#ifdef` 完全移出镜像） | flash |
+| `DEBUG_TCP_ENABLED` | y | **删除** | R4.4 移除 Debug TCP 路径与对应 Kconfig（本表为历史决议记录） | flash |
 
 **关于 STATIC_RX=6 的取舍**：任务卡允许上调到 8。我维持 6，因为：
 (a) 6 已给 32 ms 突发吸收，远大于一个 10 ms 采样周期的排队；(b) 100 Hz 流是"平滑"的，
@@ -66,7 +66,6 @@ CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT=n
 CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=y           # 保留 Personal
 CONFIG_ESP_WIFI_ENABLE_SAE_H2E=y
 CONFIG_ESP_WIFI_WPA3_COMPATIBLE_SUPPORT=y
-CONFIG_DEBUG_TCP_ENABLED=n
 ```
 
 依据：
