@@ -6,8 +6,9 @@
  * link wrapper, while preserving the original ESP-IDF backend. Explicit
  * log_stream_emit() diagnostics and native logs share one bounded, non-blocking
  * capture ring. Disabled mode emits no stream traffic and captures no entries;
- * the TX task is created once on first start and stays resident/parked while
- * disabled, and fixed ring/TX/control storage remains statically resident.
+ * the TX task stack/TCB are statically resident and the task is created once
+ * on first start, staying parked while disabled. Capture ring/TX working
+ * buffers are allocated from internal RAM on start and freed on stop.
  */
 #ifndef LOG_STREAM_H
 #define LOG_STREAM_H
@@ -26,6 +27,12 @@ extern "C" {
 #define LOG_LEVEL_INFO    2
 #define LOG_LEVEL_DEBUG   3
 #define LOG_LEVEL_VERBOSE 4
+
+/* Internal-RAM heap peak requested by log_stream_start() for its capture
+ * state, 24-entry ring, 4-entry TX batch and 768-byte encode buffer (32-bit
+ * target buffers total 4,616 B; includes allocator headroom). Admission gates
+ * use this bound before calling start. */
+#define LOG_STREAM_START_HEAP_BYTES 4704u
 
 typedef void (*log_stream_publish_fn_t)(const uint8_t *data, size_t len);
 

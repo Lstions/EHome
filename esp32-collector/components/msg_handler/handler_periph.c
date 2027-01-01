@@ -5,10 +5,13 @@
  * Threading model (2027-01-01, 方案 §15.4 外设任务收敛):
  *   msg_handler 线程: 解析/去重；GPIO 直接执行（μs 级）；PWM 经
  *                     s_periph_cmd_queue 交给 periph_worker 异步执行。
- *   periph_worker（唯一常驻任务，3,072 B）: 处理完 PWM 命令后直接调用
+ *   periph_worker（唯一常驻任务，4,096 B）: 处理完 PWM 命令后直接调用
  *                     send_periph_rsp() 编码并发布 PeriphRsp。
  *   GPIO/ADC/DMA 钩子、错误与去重缓存重放路径同样调用 send_periph_rsp()
  *   直接发布。
+ *   管家 tick（LED 动画/按键恢复出厂）由 main 通过
+ *   handler_periph_set_housekeeping_tick() 注入，在 worker 上下文按 20 ms
+ *   绝对时间节拍执行；PWM 命令可随时唤醒 worker，不改变管家节拍相位。
  *
  * 合并前是 periph_worker + periph_rsp 两个任务、s_periph_cmd_queue +
  * s_periph_rsp_queue 两个队列；现在响应任务与响应队列均已移除，只保留
@@ -32,6 +35,7 @@
 #include "periph_owner.h"
 #include "periph_config_apply.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -41,6 +45,9 @@
 
 /* === Queue depths === */
 #define PERIPH_CMD_QUEUE_DEPTH   8
+/* 管家 tick 基础节拍：覆盖 rgb_led 呼吸 20 ms 步进；按键采样由
+ * factory_reset_tick 内部按 100/500 ms 分频。 */
+#define PERIPH_HOUSEKEEPING_TICK_MS 20
 
 /* === PeriphRsp item: 编码并发布的响应（原响应队列元素，现已不再入队） === */
 typedef struct {
@@ -55,7 +62,13 @@ typedef struct {
 } periph_rsp_item_t;
 
 /* === PeriphCmd item (sent to periph_cmd_queue for PWM async execution) === */
+typedef enum {
+    PERIPH_WORK_CMD = 0,   /* PWM 命令 */
+    PERIPH_WORK_WAKE = 1,  /* 仅唤醒 worker 重新读取管家回调注册 */
+} periph_work_kind_t;
+
 typedef struct {
+    periph_work_kind_t kind;
     uint32_t request_id;
     uint8_t  periph_type;
     uint8_t  resource_id;
@@ -77,6 +90,8 @@ static QueueHandle_t s_periph_cmd_queue = NULL;  /* PWM commands → periph_work
 static SemaphoreHandle_t s_dedup_mutex = NULL;
 static TaskHandle_t  s_periph_worker_task = NULL;
 static bool s_initialized = false;
+static handler_periph_housekeeping_fn s_housekeeping_tick = NULL;
+static void *s_housekeeping_ctx = NULL;
 typedef struct {
     uint32_t request_id;
     uint8_t periph_type, resource_id, action;
@@ -141,11 +156,10 @@ esp_err_t handler_periph_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    /* 4096 -> 3072（2026-10-05）：原 periph_worker 实测峰值 1544。
-     * §15.4 合并后为单任务：响应发布在 process_pwm_cmd_impl() 返回之后由
-     * worker 循环直接调用（两段栈帧不叠加），故保持 3,072 B 初始栈，
-     * 真机需用 uxTaskGetStackHighWaterMark 复核。 */
-    if (xTaskCreate(periph_worker_task, "periph_worker", 3072, NULL, 4,
+    /* 3,072 -> 4,096 B（R4.1 管家合并）：worker 除 PWM/响应外还周期执行
+     * LED/按键管家 tick 与 RMT 输出。响应发布仍在命令栈帧回收之后直接调用，
+     * 两段栈帧不叠加；真机需用 uxTaskGetStackHighWaterMark 复核。 */
+    if (xTaskCreate(periph_worker_task, "periph_worker", 4096, NULL, 4,
                     &s_periph_worker_task) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create periph worker task");
         vQueueDelete(s_periph_cmd_queue); s_periph_cmd_queue = NULL;
@@ -156,6 +170,41 @@ esp_err_t handler_periph_init(void)
     s_initialized = true;
     ESP_LOGI(TAG, "Periph handler initialized (cmd_queue=%p)", s_periph_cmd_queue);
     return ESP_OK;
+}
+
+static uint32_t periph_now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void periph_housekeeping_snapshot(handler_periph_housekeeping_fn *fn, void **ctx)
+{
+    if (s_dedup_mutex != NULL) {
+        xSemaphoreTake(s_dedup_mutex, portMAX_DELAY);
+    }
+    *fn = s_housekeeping_tick;
+    *ctx = s_housekeeping_ctx;
+    if (s_dedup_mutex != NULL) {
+        xSemaphoreGive(s_dedup_mutex);
+    }
+}
+
+void handler_periph_set_housekeeping_tick(handler_periph_housekeeping_fn fn, void *ctx)
+{
+    if (s_dedup_mutex != NULL) {
+        xSemaphoreTake(s_dedup_mutex, portMAX_DELAY);
+    }
+    s_housekeeping_tick = fn;
+    s_housekeeping_ctx = ctx;
+    if (s_dedup_mutex != NULL) {
+        xSemaphoreGive(s_dedup_mutex);
+    }
+    /* 唤醒阻塞在命令队列上的 worker，使其立即采用新的节拍配置；若队列满，
+     * worker 本就在处理命令，下一轮会重新读取注册信息。 */
+    if (s_periph_cmd_queue != NULL) {
+        periph_cmd_item_t wake = { .kind = PERIPH_WORK_WAKE };
+        (void)xQueueSend(s_periph_cmd_queue, &wake, 0);
+    }
 }
 
 /**
@@ -616,27 +665,74 @@ void msg_handler_send_periph_rsp(uint32_t request_id, bool success,
 }
 
 /* ========================================================================
- *  Periph worker task — drains PWM cmd queue, then publishes response directly
+ *  Periph worker task — PWM commands + optional housekeeping tick
  * ======================================================================== */
 
 static void periph_worker_task(void *pv)
 {
     (void)pv;
     periph_cmd_item_t item;
+    bool housekeeping_armed = false;
+    uint32_t next_housekeeping_ms = 0;
     ESP_LOGI(TAG, "periph_worker_task started");
 
-    while (1) {
-        if (xQueueReceive(s_periph_cmd_queue, &item, portMAX_DELAY) == pdTRUE) {
-            periph_cmd_result_t result;
-            /* 先在 process_pwm_cmd_impl() 内完成命令并回收其栈帧，再由 worker
-             * 直接调用响应发送函数，避免命令处理与编码/发布两段栈叠加。 */
-            process_pwm_cmd_impl(&item, &result);
-            send_periph_rsp(item.request_id, result.success, result.value,
-                            result.error_code, PERIPH_TYPE_PWM,
-                            item.resource_id, item.action);
+    for (;;) {
+        handler_periph_housekeeping_fn hk_fn = NULL;
+        void *hk_ctx = NULL;
+        periph_housekeeping_snapshot(&hk_fn, &hk_ctx);
+
+        if (hk_fn != NULL) {
+            uint32_t now_ms = periph_now_ms();
+            if (!housekeeping_armed) {
+                next_housekeeping_ms = now_ms;
+                housekeeping_armed = true;
+            }
+            if ((int32_t)(now_ms - next_housekeeping_ms) >= 0) {
+                /* 回调在 worker 上下文运行（main 注册的复合 tick：rgb_led_tick +
+                 * factory_reset_tick）；必须非阻塞，now_ms 为单调毫秒时钟。 */
+                hk_fn(now_ms, hk_ctx);
+                now_ms = periph_now_ms();
+                /* 保持 20 ms 绝对时间网格：PWM 命令唤醒不会加速管家节拍，回调耗时
+                 * 或跳过的拍子也不补调多次（回调按 now_ms 自行补帧）。 */
+                if ((int32_t)(now_ms - next_housekeeping_ms) >= 0) {
+                    const uint32_t late_ms = now_ms - next_housekeeping_ms;
+                    next_housekeeping_ms +=
+                        (late_ms / PERIPH_HOUSEKEEPING_TICK_MS + 1u) *
+                        PERIPH_HOUSEKEEPING_TICK_MS;
+                }
+            }
+        } else {
+            housekeeping_armed = false;
+        }
+
+        TickType_t wait_ticks = portMAX_DELAY;
+        if (hk_fn != NULL) {
+            const uint32_t now_ms = periph_now_ms();
+            const int32_t remain_ms =
+                (int32_t)(next_housekeeping_ms - now_ms);
+            uint32_t wait_ms = (remain_ms > 0) ? (uint32_t)remain_ms : 0u;
+            if (wait_ms > PERIPH_HOUSEKEEPING_TICK_MS) {
+                wait_ms = PERIPH_HOUSEKEEPING_TICK_MS;
+            }
+            wait_ticks = pdMS_TO_TICKS(wait_ms);
+            if (wait_ticks == 0) wait_ticks = 1;
+        }
+
+        if (xQueueReceive(s_periph_cmd_queue, &item, wait_ticks) == pdTRUE) {
+            if (item.kind == PERIPH_WORK_CMD) {
+                periph_cmd_result_t result;
+                /* 先在 process_pwm_cmd_impl() 内完成命令并回收其栈帧，再由 worker
+                 * 直接调用响应发送函数，避免命令处理与编码/发布两段栈叠加。 */
+                process_pwm_cmd_impl(&item, &result);
+                send_periph_rsp(item.request_id, result.success, result.value,
+                                result.error_code, PERIPH_TYPE_PWM,
+                                item.resource_id, item.action);
+            }
+            /* PERIPH_WORK_WAKE：仅用于唤醒重读管家回调注册，无业务动作。 */
         }
     }
 }
+
 
 /* ========================================================================
  *  Apply GPIO/PWM configs from ConfigManifest

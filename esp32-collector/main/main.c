@@ -220,6 +220,9 @@ static bool s_ota_pending_verify = false;
  *
  * volatile：由 main 任务写、ota_confirm 任务读（与 s_mem_low_event 同形态）。 */
 static volatile bool s_core_ready = false;
+/* R4.1：ota_confirm 任务仅 PENDING_VERIFY 启动创建；句柄用于状态任务按需采样
+ * （非 PENDING_VERIFY 启动时保持 NULL，避免对不存在的任务做 xTaskGetHandle）。 */
+static TaskHandle_t s_ota_confirm_task = NULL;
 
 static inline bool critical_ready(void) { return s_core_ready; }
 
@@ -297,7 +300,7 @@ static void ota_boot_validation_poll(app_state_t *s, uint32_t uptime_sec)
  *
  * 为什么用独立任务而不是 esp_timer：确认动作里要打日志、要调 IDF 的
  * esp_ota_mark_app_valid_cancel_rollback()（内部有 flash 写），放定时器回调
- * 里不合适；独立任务还能在 MemReport 里被观测到（见 status_task 的名单）。
+ * 里不合适；独立任务还能在 MemReport 里被观测到（见 status_task 按句柄采样）。
  */
 static void ota_confirm_task(void *pv)
 {
@@ -409,15 +412,17 @@ static void status_task(void *pv)
         }
         if (mem_periodic) {
             static const char *names[] = {
-                "status", "ota_confirm", "sync", "rx_task",
+                "status", "sync", "rx_task",
                 /* task-4（2027-01-01）：5 个按总线拆分的 cmd_u0/u1/u2/spi/i2c
                  * 任务已收敛为单个事件驱动 bus_engine（6144 B 栈）。 */
                 "bus_engine", "report_tx",
                 /* task-3（periph-merge）：periph_rsp 任务已删除，只保留
                  * periph_worker；继续采样一个不存在的名字只会带来每 60 s
                  * 一次无效的 xTaskGetHandle 查找。 */
-                "hello_super", "periph_worker", "rgb_led",
-                "factory_reset",
+                "hello_super", "periph_worker",
+                /* R4.1（管家合并）：rgb_led / factory_reset 任务已并入
+                 * periph_worker，不再单独存在；其栈水位随 periph_worker 观测。
+                 * ota_confirm 仅在 PENDING_VERIFY 启动创建，下面按句柄条件采样。 */
                 /* ⭐ task-34：以下两个任务此前**不在采样名单里**。
                  *
                  * 3.0 的链路任务（8 KB 栈）漏得最要命：它是 3.0 引入的新任务，
@@ -444,6 +449,16 @@ static void status_task(void *pv)
 #ifdef EHOME_MEM_DIAG
                 ESP_LOGI(TAG, "[stack] %-14s high_water=%u bytes free (unused)",
                          names[i], (unsigned)hw);
+#endif
+            }
+            /* ota_confirm 仅待确认启动存在（R4.1）：有句柄才采样，避免无效查找。 */
+            if (s_ota_confirm_task != NULL) {
+                const size_t hw = (size_t)uxTaskGetStackHighWaterMark(s_ota_confirm_task) *
+                                   sizeof(StackType_t);
+                if (hw < min_stack_free) min_stack_free = hw;
+#ifdef EHOME_MEM_DIAG
+                ESP_LOGI(TAG, "[stack] %-14s high_water=%u bytes free (unused)",
+                         "ota_confirm", (unsigned)hw);
 #endif
             }
             if (min_stack_free != (size_t)-1) {
@@ -1939,6 +1954,18 @@ static void ble_local_init(void)
 
 #endif /* defined(CONFIG_EHOME_BLE_ENABLED) && (CONFIG_EHOME_BLE_ENABLED == 1) */
 
+/* R4.1 管家 tick：由 periph_worker 以约 20 ms 绝对时间节拍在其上下文调用
+ * （见 handler_periph_set_housekeeping_tick），必须非阻塞。now_ms 由 worker
+ * 统一取自 esp_timer_get_time()/1000，rgb_led 与 factory_reset 共用同一基准。
+ * 注册点在两者 init 之后（app_main 的 LED/恢复出厂初始化段），初始化完成前
+ * 不会触发 tick。 */
+static void housekeeping_tick(uint32_t now_ms, void *ctx)
+{
+    (void)ctx;
+    rgb_led_tick(now_ms);
+    factory_reset_tick(now_ms);
+}
+
 /* ================================================================== */
 /*  app_main                                                          */
 /* ================================================================== */
@@ -1964,7 +1991,8 @@ void app_main(void)
     /* ---- OTA: boot validation ---- */
     /* 只**读**运行分区状态，不在这里确认（方案 §6.6）。
      * PENDING_VERIFY = 本次启动的镜像来自一次 OTA 且尚未被标 VALID ⇒ 置标志，
-     * 交给独立的 ota_confirm 任务（ota_boot_validation_poll，200ms 周期）：
+     * 交给独立的 ota_confirm 任务（ota_boot_validation_poll，200ms 周期；R4.1
+     * 起仅在该标志为真的启动中创建）：
      *   uptime >= OTA_CONFIRM_DELAY_S && !boot_guard_in_safe_mode() && critical_ready()
      * ⚠ 绝不要把确认挂到 WiFi / Hello / 首条 StatusReport 上，也不要在这里直接
      *   mark_valid —— “没确认就复位 ⇒ 引导器回退旧分区”，确认条件必须本地可达成。 */
@@ -2085,6 +2113,9 @@ void app_main(void)
     rgb_led_init(BOARD_LED_GPIO);
     rgb_led_start();
     factory_reset_init();
+    /* 管家回调注册放在 LED 与恢复出厂初始化之后：worker 不会在
+     * factory_reset_init() 记录窗口起点前调用 factory_reset_tick()。 */
+    handler_periph_set_housekeeping_tick(housekeeping_tick, NULL);
 
     /* ---- Server link cfg (task-7) ----
      * link_cfg 读取 NVS 覆盖值（无/坏则编译期默认）。设备链路认证为纯 TLS1.3 PSK
@@ -2109,17 +2140,23 @@ void app_main(void)
      * 已完成（NVS/配置/消息/Hello/外设/OTA/调度/传输/LED/恢复出厂），而
      * wifi_mgr_init() 是本地操作、wifi_mgr_start() 可能阻塞满连接超时。
      * ⇒ 无论 WiFi 是否连通、是否正在超时等待，确认都在 uptime≈30s 发生。
+     * R4.1：确认任务只在 s->ota_need_confirm 为真（PENDING_VERIFY 启动）时创建，
+     * 正常启动不占 3,072 B 栈/TCB；确认判据与任务逻辑不变。
      * 详见 s_core_ready 与 ota_confirm_task 的注释。 */
     s_core_ready = true;
-    if (xTaskCreate(ota_confirm_task, "ota_confirm", OTA_CONFIRM_TASK_STACK,
-                    (void *)s, 3, NULL) != pdPASS) {
-        /* 建任务失败 ⇒ 设备会永远停在 PENDING_VERIFY，下次复位被引导器回滚。
-         * 这与 handler_periph_init 失败同级：当前镜像不可能被确认，直接处理。 */
-        ESP_LOGE(TAG, "failed to create ota_confirm task; boot validation cannot run");
-        if (s->ota_need_confirm) {
+    /* R4.1：仅运行分区 PENDING_VERIFY（s->ota_need_confirm=true）时创建确认任务。
+     * 该标志在 app_main 早期按运行分区状态一次性赋值，运行期只会 true→false
+     * （确认成功），不会 false→true，因此非待确认启动不建任务也不会漏确认。 */
+    if (s->ota_need_confirm) {
+        if (xTaskCreate(ota_confirm_task, "ota_confirm", OTA_CONFIRM_TASK_STACK,
+                        (void *)s, 3, &s_ota_confirm_task) != pdPASS) {
+            /* 建任务失败 ⇒ 设备会永远停在 PENDING_VERIFY，下次复位被引导器回滚。
+             * 这与 handler_periph_init 失败同级：当前镜像不可能被确认，直接处理。 */
+            s_ota_confirm_task = NULL;
+            ESP_LOGE(TAG, "failed to create ota_confirm task; boot validation cannot run");
             ota_mark_invalid_rollback(OTA_ROLLBACK_ON_BOOT_FAIL);
+            esp_restart();
         }
-        esp_restart();
     }
 
     log_boot_heap("before wifi");

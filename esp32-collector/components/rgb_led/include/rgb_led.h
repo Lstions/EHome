@@ -5,7 +5,7 @@
  * 功能：
  * 1. WS2812 驱动 (RMT)
  * 11 种状态模式 (常亮/快闪/慢闪/呼吸等)
- * Kconfig 可选编译 (CONFIG_COLLECTOR_RGB_LED)
+ * R4.1：动画由管家节拍（rgb_led_tick）推进，不再拥有独立任务。
  */
 
 #pragma once
@@ -56,28 +56,23 @@ typedef struct {
 esp_err_t rgb_led_init(int gpio_pin);
 
 /**
- * @brief 设置 LED 状态
+ * @brief 设置 LED 状态（跨任务原子写）
  * @param state LED 状态
  */
 void rgb_led_set_state(led_state_t state);
 
 /**
  * @brief 获取当前 LED 状态
- * @return 当前状态
  */
 led_state_t rgb_led_get_state(void);
 
 /**
  * @brief 强制设置 LED 状态 (等同于 set_state，保留兼容)
- * @param state LED 状态
  */
 void rgb_led_set_state_force(led_state_t state);
 
 /**
  * @brief 设置 LED 颜色 (直接控制, 不使用状态机)
- * @param r 红色 (0-255)
- * @param g 绿色 (0-255)
- * @param b 蓝色 (0-255)
  */
 void rgb_led_set_color(uint8_t r, uint8_t g, uint8_t b);
 
@@ -87,15 +82,21 @@ void rgb_led_set_color(uint8_t r, uint8_t g, uint8_t b);
 void rgb_led_off(void);
 
 /**
- * @brief 启动 LED 状态机任务
- * @return ESP_OK on success
+ * @brief 启动 LED 动画（仅使能动画，不创建任务；需先 rgb_led_init）
+ * @return ESP_OK on success; ESP_ERR_INVALID_STATE if not initialized/already running
  */
 esp_err_t rgb_led_start(void);
 
 /**
- * @brief 停止 LED 状态机任务
+ * @brief 停止 LED 动画并熄灯（不删除共享 worker）
  */
 void rgb_led_stop(void);
+
+/**
+ * @brief 按绝对时间推进 LED 动画（由管家 tick 在 periph_worker 上下文调用）
+ * @param now_ms 单调毫秒时间，与启动时基准一致
+ */
+void rgb_led_tick(uint32_t now_ms);
 
 #ifdef __cplusplus
 }

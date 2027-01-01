@@ -1211,6 +1211,23 @@ target_include_directories(factory_reset_namespaces_tests PRIVATE
 target_compile_options(factory_reset_namespaces_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME factory_reset_namespaces COMMAND factory_reset_namespaces_tests)
 
+# ---- R4.1 管家 tick：rgb_led 绝对时间动画 + factory_reset 非阻塞按键状态机 ----
+add_executable(housekeeping_tests
+    housekeeping_tests.c
+    ../components/rgb_led/rgb_led.c
+    ../components/factory_reset/factory_reset.c
+    ../components/factory_reset/factory_reset_namespaces.c
+)
+target_include_directories(housekeeping_tests PRIVATE
+    ../components/rgb_led/host_test_stubs
+    ../components/rgb_led/include
+    ../components/factory_reset/include
+    stubs
+)
+target_compile_definitions(housekeeping_tests PRIVATE CONFIG_IDF_TARGET_ESP32S3=1)
+target_compile_options(housekeeping_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME housekeeping_tests COMMAND housekeeping_tests)
+
 # 向量文件在仓库根的 protocol/vectors/，从构建目录用相对路径找不到 => 显式传参
 # 后端（Go）侧的 S0 对锚。工具链自包含在 .tools/gotool，不在系统 PATH，
 # 故通过脚本运行（脚本会报出找不到工具链的原因）。

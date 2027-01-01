@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
 #include <pthread.h>
@@ -11,6 +12,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "log_capture.h"
 #include "log_capture_esp.h"
 #include "log_stream.h"
@@ -28,6 +30,7 @@ enum {
 static int s_failures;
 static bool s_create_succeeds;
 static bool s_detach_succeeds;
+static unsigned s_detach_fail_call; /* 1-based detach call that fails; 0 = none */
 static bool s_run_task_on_notify;
 static bool s_run_task_on_next_notify;
 static bool s_wait_times_out;
@@ -49,6 +52,71 @@ static pthread_barrier_t s_level_entered;
 static pthread_barrier_t s_allow_level_update;
 static pthread_barrier_t s_stop_waiting_for_user;
 static pthread_barrier_t s_allow_stop_delay;
+
+/* Lazy log_stream working-buffer allocator stub (internal RAM, 8-bit only).
+ * Tracks live blocks so tests can assert allocate/free/rollback and detect
+ * double/unknown frees; freed memory is poisoned to expose stale reads. */
+static unsigned s_alloc_calls;
+static unsigned s_free_calls;
+static unsigned s_null_free_calls;
+static unsigned s_bad_free_calls;
+static unsigned s_bad_alloc_caps;
+static unsigned s_alloc_fail_at; /* 1-based allocation call to fail; 0 = never */
+static size_t s_live_bytes;
+static struct {
+    void *ptr;
+    size_t size;
+} s_live_blocks[8];
+static unsigned s_live_blocks_count;
+
+void *heap_caps_malloc(size_t size, unsigned caps)
+{
+    s_alloc_calls++;
+    if (caps != (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) {
+        s_bad_alloc_caps++;
+    }
+    if (s_alloc_fail_at != 0 && s_alloc_calls == s_alloc_fail_at) {
+        return NULL;
+    }
+    if (size == 0) {
+        return NULL;
+    }
+    void *ptr = malloc(size);
+    if (ptr == NULL) {
+        return NULL;
+    }
+    if (s_live_blocks_count >= sizeof(s_live_blocks) / sizeof(s_live_blocks[0])) {
+        s_bad_free_calls++;
+        free(ptr);
+        return NULL;
+    }
+    s_live_blocks[s_live_blocks_count].ptr = ptr;
+    s_live_blocks[s_live_blocks_count].size = size;
+    s_live_blocks_count++;
+    s_live_bytes += size;
+    return ptr;
+}
+
+void heap_caps_free(void *ptr)
+{
+    if (ptr == NULL) {
+        s_null_free_calls++;
+        return;
+    }
+    s_free_calls++;
+    for (unsigned i = 0; i < s_live_blocks_count; ++i) {
+        if (s_live_blocks[i].ptr == ptr) {
+            size_t size = s_live_blocks[i].size;
+            s_live_bytes -= size;
+            memset(ptr, 0xA5, size);
+            s_live_blocks[i] = s_live_blocks[s_live_blocks_count - 1];
+            s_live_blocks_count--;
+            free(ptr);
+            return;
+        }
+    }
+    s_bad_free_calls++;
+}
 
 /* 常驻任务模拟：任务阻塞在等待通知处时用 longjmp 返回调用方；
  * 每次 notify 重新从任务入口执行并消费挂起的通知。 */
@@ -105,8 +173,19 @@ static void reset_stubs(void)
     }
     s_pending_notifies = 0;
 
+    /* A leaked live block means the previous case skipped stop/free rollback. */
+    if (s_live_blocks_count != 0) {
+        fprintf(stderr, "FAIL reset_stubs: %u live heap block(s), %zu bytes leaked\n",
+                s_live_blocks_count, s_live_bytes);
+        s_failures++;
+        while (s_live_blocks_count > 0) {
+            heap_caps_free(s_live_blocks[0].ptr);
+        }
+    }
+
     s_create_succeeds = true;
     s_detach_succeeds = true;
+    s_detach_fail_call = 0;
     s_run_task_on_notify = false;
     s_run_task_on_next_notify = false;
     s_wait_times_out = false;
@@ -124,6 +203,13 @@ static void reset_stubs(void)
     s_last_notify_active = false;
     s_last_notify_idle_bit = false;
     s_starting_wake_idle_preserved = false;
+    s_alloc_calls = 0;
+    s_free_calls = 0;
+    s_null_free_calls = 0;
+    s_bad_free_calls = 0;
+    s_bad_alloc_caps = 0;
+    s_alloc_fail_at = 0;
+    s_live_bytes = 0;
 }
 
 void host_log_record(char level, const char *tag, const char *format, ...)
@@ -342,6 +428,9 @@ bool log_capture_esp_detach(void)
 {
     s_detach_calls++;
     s_attached_capture = NULL;
+    if (s_detach_fail_call != 0 && s_detach_calls == s_detach_fail_call) {
+        return false;
+    }
     return s_detach_succeeds;
 }
 
@@ -368,6 +457,8 @@ static void publish_probe(const uint8_t *data, size_t len)
 static void test_start_failure_detaches_and_returns_stopped(void)
 {
     reset_stubs();
+    CHECK(s_alloc_calls == 0 && s_live_blocks_count == 0,
+          "fixture: no heap buffers before first start");
     s_create_succeeds = false;
     CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_FAIL,
           "task creation failure must be reported to the caller");
@@ -377,6 +468,85 @@ static void test_start_failure_detaches_and_returns_stopped(void)
     CHECK(s_attach_calls == 1 && s_detach_calls == 2,
           "failed start must detach the initialized capture");
     CHECK(s_notify_calls == 0, "failed task must not be notified");
+    CHECK(s_alloc_calls == 4, "working buffers allocated before attach");
+    CHECK(s_free_calls == 4 && s_live_blocks_count == 0 && s_live_bytes == 0,
+          "task creation failure frees lazy working buffers");
+    CHECK(s_bad_alloc_caps == 0 && s_bad_free_calls == 0 && s_null_free_calls == 0,
+          "buffer allocation uses internal 8-bit caps and valid frees");
+}
+
+static void test_task_create_failure_with_detach_timeout_retains_buffers(void)
+{
+    reset_stubs();
+    /* First detach (start pre-check) succeeds; rollback detach after task
+     * creation failure times out, simulating a wrapper reader still holding
+     * the old capture pointer. */
+    s_create_succeeds = false;
+    s_detach_fail_call = 2;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_FAIL,
+          "task creation failure with detach timeout still reports ESP_FAIL");
+    CHECK(!log_stream_is_active(), "failed start restores STOPPED");
+    CHECK(s_create_calls == 1 && s_attach_calls == 1 && s_detach_calls == 2,
+          "task creation failed after attach and rollback detach timeout");
+    CHECK(s_alloc_calls == 4 && s_free_calls == 0 &&
+          s_live_blocks_count == 4 && s_live_bytes > 0,
+          "detach timeout must retain working buffers (no UAF)");
+    CHECK(s_bad_alloc_caps == 0 && s_bad_free_calls == 0 &&
+          s_null_free_calls == 0,
+          "retained buffers stay tracked without invalid frees");
+
+    /* Stopped paths must not touch retained buffers. */
+    log_stream_emit(LOG_LEVEL_ERROR, "TEST", "retained after failed start");
+    CHECK(log_stream_set_level(LOG_LEVEL_DEBUG) == ESP_ERR_INVALID_STATE,
+          "set_level rejected while stopped with retained buffers");
+    CHECK(s_live_blocks_count == 4 && s_free_calls == 0,
+          "stopped paths leave retained buffers untouched");
+
+    /* A later stop retries detach and releases only once it succeeds. */
+    s_detach_fail_call = 0;
+    s_detach_succeeds = true;
+    unsigned free_before = s_free_calls;
+    CHECK(log_stream_stop() == ESP_OK,
+          "stop retries detach for buffers retained by failed start");
+    CHECK(s_detach_calls == 3, "stop attempted detach once for reclaim");
+    CHECK(s_free_calls == free_before + 4 && s_live_blocks_count == 0 &&
+          s_live_bytes == 0,
+          "stop frees retained buffers after successful detach");
+    CHECK(s_alloc_calls == 4, "reclaim stop must not allocate");
+
+    /* Repeated stop with nothing retained is idempotent and does not detach. */
+    unsigned free_after = s_free_calls;
+    CHECK(log_stream_stop() == ESP_OK, "repeated stop after reclaim is OK");
+    CHECK(s_detach_calls == 3 && s_free_calls == free_after &&
+          s_live_blocks_count == 0,
+          "repeated stop does not re-detach or double-free empty buffers");
+}
+
+static void test_start_alloc_failure_rolls_back_without_attach(void)
+{
+    /* Fail each of the four lazy allocations in turn: return ESP_ERR_NO_MEM,
+     * keep STOPPED, never attach, and free all earlier partial allocations. */
+    for (unsigned fail_at = 1; fail_at <= 4; ++fail_at) {
+        reset_stubs();
+        s_alloc_fail_at = fail_at;
+        CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_ERR_NO_MEM,
+              "allocation failure must return ESP_ERR_NO_MEM");
+        CHECK(!log_stream_is_active(), "allocation failure restores STOPPED");
+        CHECK(s_attach_calls == 0, "allocation failure must not attach capture");
+        CHECK(s_create_calls == 0, "allocation failure must not create task");
+        CHECK(s_notify_calls == 0, "allocation failure must not notify task");
+        CHECK(s_detach_calls == 1, "start still completed its pre-attach detach");
+        CHECK(s_alloc_calls == fail_at, "allocation stops at the injected failure");
+        CHECK(s_free_calls == fail_at - 1 && s_live_blocks_count == 0 &&
+              s_live_bytes == 0,
+              "partial allocations are freed on allocation failure");
+        CHECK(s_bad_alloc_caps == 0 && s_bad_free_calls == 0 &&
+              s_null_free_calls == 0,
+              "allocation failure rollback uses internal 8-bit caps only");
+        /* A failed start must leave nothing for the next start to trip over. */
+        s_alloc_fail_at = 0;
+        CHECK(!log_stream_is_active(), "stream remains STOPPED after rollback");
+    }
 }
 
 static void test_start_success_and_running_start_updates_without_second_task(void)
@@ -390,6 +560,11 @@ static void test_start_success_and_running_start_updates_without_second_task(voi
           "successful start must create one worker and attach one capture");
     CHECK(s_create_success_calls == 1, "worker must be created exactly once");
     CHECK(s_notify_calls == 1, "worker start gate must be released once");
+    CHECK(s_alloc_calls == 4 && s_live_blocks_count == 4 && s_live_bytes > 0,
+          "start allocates four working buffers");
+    CHECK(s_bad_alloc_caps == 0, "working buffers use internal 8-bit RAM");
+    CHECK(s_live_bytes <= LOG_STREAM_START_HEAP_BYTES,
+          "live working heap stays within admission budget");
 
     log_stream_start(LOG_LEVEL_VERBOSE);
     CHECK(s_create_calls == 1, "start while RUNNING must not create another task");
@@ -404,6 +579,9 @@ static void test_start_success_and_running_start_updates_without_second_task(voi
     CHECK(log_stream_stop() == ESP_OK, "cooperative worker completion reaches STOPPED");
     CHECK(!log_stream_is_active(), "cooperative worker completion must reach STOPPED");
     CHECK(s_delete_calls == 0, "worker must never self-delete");
+    CHECK(s_free_calls == 4 && s_live_blocks_count == 0 && s_live_bytes == 0,
+          "stop frees all working buffers");
+    CHECK(s_attached_capture == NULL, "stop detaches capture before releasing buffers");
 }
 
 static void test_worker_created_once_and_never_deleted(void)
@@ -414,19 +592,103 @@ static void test_worker_created_once_and_never_deleted(void)
 
     CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start reuses resident worker");
     CHECK(s_create_calls == 0, "start must not recreate the resident worker");
+    CHECK(s_alloc_calls == 4 && s_live_blocks_count == 4,
+          "restart allocates working buffers again");
     s_run_task_on_notify = false;
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK, "stop succeeds");
+    CHECK(s_free_calls == 4 && s_live_blocks_count == 0,
+          "first stop frees working buffers");
     CHECK(s_delete_calls == 0, "worker must not self-delete on stop");
     CHECK(s_create_calls == 0, "stop must not create a worker");
 
     CHECK(log_stream_start(LOG_LEVEL_WARN) == ESP_OK, "restart succeeds");
     CHECK(s_create_calls == 0, "restart must reuse the resident worker");
     CHECK(s_create_success_calls == 1, "only one worker may ever be created");
+    CHECK(s_alloc_calls == 8 && s_live_blocks_count == 4,
+          "second restart reallocates working buffers");
     s_run_task_on_notify = false;
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK, "second stop succeeds");
+    CHECK(s_free_calls == 8 && s_live_blocks_count == 0,
+          "second stop frees working buffers");
     CHECK(s_delete_calls == 0, "worker still never self-deletes");
+}
+
+static void test_lazy_buffers_allocated_released_and_reused(void)
+{
+    reset_stubs();
+    CHECK(s_alloc_calls == 0 && s_live_blocks_count == 0,
+          "idle stream holds no working heap buffers");
+    unsigned creates_before = s_create_calls;
+    unsigned create_success_before = s_create_success_calls;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start allocates buffers");
+    CHECK(s_alloc_calls == 4 && s_live_blocks_count == 4,
+          "start allocates capture/ring/batch/tx buffers");
+    CHECK(s_bad_alloc_caps == 0, "working buffers use internal 8-bit RAM");
+    CHECK(s_live_bytes > 0 && s_live_bytes <= LOG_STREAM_START_HEAP_BYTES,
+          "live heap peak is bounded by LOG_STREAM_START_HEAP_BYTES");
+    CHECK(s_create_calls == creates_before, "resident worker must be reused");
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "stop releases buffers");
+    CHECK(s_free_calls == 4 && s_live_blocks_count == 0 && s_live_bytes == 0,
+          "stop frees all four working buffers and clears pointers");
+    CHECK(s_attached_capture == NULL, "stop detached capture before free");
+    CHECK(s_alloc_calls == 4, "stop must not allocate");
+
+    /* Stopped paths must not dereference freed storage or double-free. */
+    unsigned frees_after_stop = s_free_calls;
+    log_stream_emit(LOG_LEVEL_ERROR, "TEST", "after stop");
+    CHECK(log_stream_set_level(LOG_LEVEL_DEBUG) == ESP_ERR_INVALID_STATE,
+          "set_level is rejected after stop");
+    CHECK(log_stream_stop() == ESP_OK, "stop on STOPPED is idempotent");
+    CHECK(s_free_calls == frees_after_stop && s_live_blocks_count == 0 &&
+          s_bad_free_calls == 0 && s_null_free_calls == 0,
+          "stopped paths never touch or double-free buffers");
+    CHECK(s_alloc_calls == 4, "stopped paths never allocate");
+
+    CHECK(log_stream_start(LOG_LEVEL_WARN) == ESP_OK, "restart allocates buffers");
+    CHECK(s_alloc_calls == 8 && s_live_blocks_count == 4,
+          "restart allocates a fresh working set");
+    CHECK(s_create_calls == creates_before &&
+          s_create_success_calls == create_success_before,
+          "restart still reuses the single resident log_tx task");
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "second stop releases buffers");
+    CHECK(s_free_calls == frees_after_stop + 4 && s_live_blocks_count == 0,
+          "second stop frees the restarted working set");
+}
+
+static void test_restart_alloc_failure_rolls_back(void)
+{
+    reset_stubs();
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start");
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "stop");
+
+    unsigned alloc_before = s_alloc_calls;
+    unsigned free_before = s_free_calls;
+    unsigned attach_before = s_attach_calls;
+    s_alloc_fail_at = alloc_before + 3; /* fail the third (tx_batch) allocation */
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_ERR_NO_MEM,
+          "restart allocation failure returns ESP_ERR_NO_MEM");
+    CHECK(!log_stream_is_active(), "failed restart restores STOPPED");
+    CHECK(s_attach_calls == attach_before, "failed restart must not attach capture");
+    CHECK(s_alloc_calls == alloc_before + 3,
+          "restart allocation stops at injected failure");
+    CHECK(s_free_calls == free_before + 2 && s_live_blocks_count == 0 &&
+          s_live_bytes == 0,
+          "partial restart allocations freed");
+    CHECK(s_bad_alloc_caps == 0 && s_bad_free_calls == 0,
+          "restart rollback uses valid internal 8-bit allocations/frees");
+
+    s_alloc_fail_at = 0;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK,
+          "start succeeds after allocation failure rollback");
+    CHECK(s_live_blocks_count == 4, "successful start owns four buffers");
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+    CHECK(s_live_blocks_count == 0, "cleanup leaves no live buffers");
 }
 
 static void test_stop_timeout_stays_stopping_and_blocks_restart(void)
@@ -441,6 +703,8 @@ static void test_stop_timeout_stays_stopping_and_blocks_restart(void)
           "unconverged stop must report failure");
     CHECK(!log_stream_is_active(), "STOPPING must not report active");
     CHECK(s_delete_calls == 0, "timeout must never force-delete the worker");
+    CHECK(s_free_calls == 0 && s_live_blocks_count == 4,
+          "timed-out stop keeps working buffers alive");
 
     unsigned creates_before = s_create_calls;
     CHECK(log_stream_start(LOG_LEVEL_DEBUG) == ESP_ERR_INVALID_STATE,
@@ -451,13 +715,19 @@ static void test_stop_timeout_stays_stopping_and_blocks_restart(void)
     s_run_task_on_next_notify = true;
     xTaskNotifyGive(&s_task_token);
     CHECK(!log_stream_is_active(), "late worker completion must settle at STOPPED");
+    CHECK(s_free_calls == 0 && s_live_blocks_count == 4,
+          "late cooperative exit does not free buffers behind stop's back");
 
     s_run_task_on_notify = false;
     s_wait_times_out = false;
     log_stream_start(LOG_LEVEL_WARN);
     CHECK(log_stream_is_active(), "restart should work only after cooperative completion");
+    CHECK(s_free_calls == 4 && s_alloc_calls == 8 && s_live_blocks_count == 4,
+          "restart releases buffers retained by timed-out stop, then reallocates");
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+    CHECK(s_free_calls == 8 && s_live_blocks_count == 0,
+          "cleanup stop frees restarted buffers");
 }
 
 static void test_start_emits_only_real_esp_log(void)
@@ -515,6 +785,8 @@ static void test_stop_waits_for_inflight_set_level_and_blocks_restart(void)
           "stop thread create failed");
     (void)pthread_barrier_wait(&s_stop_waiting_for_user);
     CHECK(!log_stream_is_active(), "stop must publish STOPPING before waiting for set-level");
+    CHECK(s_free_calls == 0 && s_live_blocks_count == 4,
+          "stop must not free buffers while a capture user is in flight");
     unsigned creates_before = s_create_calls;
     CHECK(log_stream_start(LOG_LEVEL_WARN) == ESP_ERR_INVALID_STATE,
           "start must reject while STOPPING");
@@ -526,6 +798,8 @@ static void test_stop_waits_for_inflight_set_level_and_blocks_restart(void)
     (void)pthread_barrier_wait(&s_allow_stop_delay);
     CHECK(pthread_join(stopper, NULL) == 0, "stop thread join failed");
     CHECK(!log_stream_is_active(), "stop must settle after in-flight set-level leaves");
+    CHECK(s_free_calls == 4 && s_live_blocks_count == 0,
+          "stop frees buffers only after capture readers drop to zero");
     CHECK(s_delete_calls == 0, "worker must not self-delete after set-level quiescence");
 
     (void)pthread_barrier_destroy(&s_level_entered);
@@ -545,6 +819,8 @@ static void test_start_failure_when_detach_fails(void)
     CHECK(s_attach_calls == 0, "failed detach must not touch capture/ring");
     CHECK(s_create_calls == creates_before, "failed detach must not create a task");
     CHECK(s_notify_calls == 0, "failed detach must not notify the task");
+    CHECK(s_alloc_calls == 0 && s_live_blocks_count == 0,
+          "failed detach must not allocate working buffers");
 }
 
 static void test_immediate_stop_before_worker_runs_converges(void)
@@ -552,6 +828,7 @@ static void test_immediate_stop_before_worker_runs_converges(void)
     reset_stubs();
     CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start succeeds");
     CHECK(log_stream_is_active(), "precondition running");
+    CHECK(s_live_blocks_count == 4, "start owns working buffers");
     /* Worker has not run yet: start's notify was not dispatched to it. */
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK,
@@ -559,6 +836,8 @@ static void test_immediate_stop_before_worker_runs_converges(void)
     CHECK(!log_stream_is_active(), "stream must be STOPPED");
     CHECK(s_delete_calls == 0, "worker must not self-delete");
     CHECK(s_create_success_calls == 1, "worker stays resident");
+    CHECK(s_free_calls == 4 && s_live_blocks_count == 0,
+          "immediate stop frees working buffers");
 }
 
 static void test_start_clears_idle_after_init_before_running(void)
@@ -587,6 +866,7 @@ static void test_start_clears_idle_after_init_before_running(void)
     s_run_task_on_notify = false;
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+    CHECK(s_live_blocks_count == 0, "cleanup stop leaves no live buffers");
 }
 
 static void test_starting_wake_does_not_touch_idle_bit(void)
@@ -623,17 +903,75 @@ static void test_starting_wake_does_not_touch_idle_bit(void)
     s_run_task_on_notify = false;
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+    CHECK(s_free_calls == 8 && s_live_blocks_count == 0,
+          "restart/stop cycle frees both working sets");
 }
 
 static void test_stop_detach_failure_still_converges(void)
 {
     reset_stubs();
     CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start");
+    CHECK(s_live_blocks_count == 4, "start owns working buffers");
     s_detach_succeeds = false;
     s_run_task_on_next_notify = true;
     CHECK(log_stream_stop() == ESP_OK,
           "detach failure warns but must still converge to STOPPED");
     CHECK(!log_stream_is_active(), "stream must be STOPPED");
+    CHECK(s_free_calls == 0 && s_live_blocks_count == 4,
+          "detach failure keeps buffers alive for possibly in-flight readers");
+
+    /* Stopped paths must not touch the retained buffers. */
+    log_stream_emit(LOG_LEVEL_ERROR, "TEST", "after detach failure stop");
+    CHECK(log_stream_set_level(LOG_LEVEL_DEBUG) == ESP_ERR_INVALID_STATE,
+          "set_level rejected while stopped after detach failure");
+    CHECK(s_free_calls == 0 && s_live_blocks_count == 4,
+          "stopped paths leave retained buffers untouched");
+
+    /* Repeated stop retries detach and reclaims the retained buffers. */
+    s_detach_succeeds = true;
+    unsigned free_before = s_free_calls;
+    CHECK(log_stream_stop() == ESP_OK,
+          "repeated stop reclaims buffers retained by detach timeout");
+    CHECK(s_detach_calls == 3 && s_free_calls == free_before + 4 &&
+          s_live_blocks_count == 0 && s_live_bytes == 0,
+          "repeated stop detaches then frees retained buffers");
+    CHECK(s_alloc_calls == 4, "reclaim stop must not allocate");
+
+    /* Now a normal start/stop cycle allocates and frees a fresh working set. */
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK,
+          "restart after successful detach succeeds");
+    CHECK(s_alloc_calls == 8 && s_live_blocks_count == 4,
+          "restart allocates a fresh working set after reclaim");
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+    CHECK(s_free_calls == 8 && s_live_blocks_count == 0,
+          "cleanup stop frees reallocated buffers");
+}
+
+static void test_start_after_detach_timeout_releases_stale_buffers(void)
+{
+    reset_stubs();
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK, "start");
+    s_detach_succeeds = false;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "stop with detach timeout");
+    CHECK(s_free_calls == 0 && s_live_blocks_count == 4 && s_detach_calls == 2,
+          "detach timeout stop retains buffers");
+
+    /* Next start retries detach, frees stale buffers only after success, then
+     * allocates a fresh set. */
+    s_detach_succeeds = true;
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_start(LOG_LEVEL_INFO) == ESP_OK,
+          "start after detach timeout succeeds once detach quiesces");
+    CHECK(s_detach_calls == 3 && s_free_calls == 4 && s_alloc_calls == 8 &&
+          s_live_blocks_count == 4,
+          "start frees stale buffers after successful detach, then reallocates");
+    s_run_task_on_next_notify = true;
+    CHECK(log_stream_stop() == ESP_OK, "cleanup stop");
+    CHECK(s_free_calls == 8 && s_live_blocks_count == 0,
+          "cleanup stop frees restarted buffers");
 }
 
 /* 回归：log_tx 的栈必须足够容纳 log_tx -> publish -> MQTT -> lwIP 这条链。
@@ -670,14 +1008,19 @@ static void test_log_tx_stack_is_large_enough_for_publish_path(void)
     s_run_task_on_next_notify = true;
     log_stream_stop();
     CHECK(!log_stream_is_active(), "stack regression case must return to STOPPED");
+    CHECK(s_live_blocks_count == 0, "stack regression case leaves no live buffers");
 }
 
 int main(void)
 {
     /* Must run before the resident worker is created for the first time. */
     test_start_failure_detaches_and_returns_stopped();
+    test_task_create_failure_with_detach_timeout_retains_buffers();
+    test_start_alloc_failure_rolls_back_without_attach();
     test_start_success_and_running_start_updates_without_second_task();
     test_worker_created_once_and_never_deleted();
+    test_lazy_buffers_allocated_released_and_reused();
+    test_restart_alloc_failure_rolls_back();
     test_stop_timeout_stays_stopping_and_blocks_restart();
     test_start_emits_only_real_esp_log();
     test_stop_waits_for_inflight_set_level_and_blocks_restart();
@@ -686,6 +1029,7 @@ int main(void)
     test_start_clears_idle_after_init_before_running();
     test_starting_wake_does_not_touch_idle_bit();
     test_stop_detach_failure_still_converges();
+    test_start_after_detach_timeout_releases_stale_buffers();
     test_log_tx_stack_is_large_enough_for_publish_path();
 
     if (s_failures != 0) {

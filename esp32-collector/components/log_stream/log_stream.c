@@ -12,6 +12,7 @@
 #include "log_capture.h"
 #include "log_capture_esp.h"
 #include "frame_codec.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -67,17 +68,26 @@ typedef enum {
 
 #define LOG_STREAM_TX_CYCLE_MS 250
 
-/* Capture storage is static so a wrapper that was already in flight at detach
- * can never observe freed memory. log_capture_esp_detach() also waits for such
- * readers before stop returns or a subsequent start reinitializes the ring. */
-static log_capture_t s_capture;
-static log_capture_entry_t s_ring[RING_CAPACITY];
-static log_capture_entry_t s_tx_batch[LOG_BATCH_MAX];
-static uint8_t s_tx_buf[LOG_TX_BUF_SIZE];
+/* Working buffers are allocated from internal 8-bit RAM on the first
+ * log_stream_start() and released by log_stream_stop() only after native
+ * capture has been detached (all wrapper readers left) and every explicit
+ * capture user has left. Pointers are NULL after a normal release; a stop
+ * whose native detach timed out retains them until the next start retries
+ * detach, so in-flight wrapper readers never see freed memory. */
+static log_capture_t *s_capture;
+static log_capture_entry_t *s_ring;
+static log_capture_entry_t *s_tx_batch;
+static uint8_t *s_tx_buf;
+
+#define LOG_STREAM_WORK_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 
 static _Atomic(TaskHandle_t) s_task;
 static atomic_uint s_state;
 static atomic_uint s_capture_users;
+/* Non-zero while log_stream_stop() owns the RUNNING->STOPPING->STOPPED
+ * transition. Worker/user callbacks must not publish STOPPED (and let a new
+ * start race buffer release) until stop has finished its cleanup. */
+static atomic_uint s_stop_holders;
 static atomic_uint s_level;
 /* s_seq is NOT atomic: it is only accessed by the single log_tx_task FreeRTOS
  * task during RUNNING. The STOPPED→STARTING→RUNNING state machine barrier ensures
@@ -104,7 +114,8 @@ static EventGroupHandle_t s_task_events;
  * 所以"打开日志开关就重启/无效"的真正机制不是配置没生效，而是**任务创建
  * 在满资源占用下必然失败**，且失败被静默降级成"日志不推"，开关看起来像没反应。
  *
- * 改为静态分配后，这条路径不再依赖运行时堆：
+ * 任务栈/TCB 改为静态分配后，创建路径不再依赖运行时堆（capture/ring/TX
+ * 工作缓冲另行在 start 时从内部堆懒分配，见文件上方）：
  *   - 创建不会因堆碎片/耗尽而失败；
  *   - 代价是 RAM 常驻（原本 xTaskCreate 也是按最大栈预留，量级相同）；
  *   - 与文件已有的 LOG_STREAM_OWNED_RAM_BYTES 门禁一致 —— 那个门禁
@@ -117,35 +128,86 @@ static EventGroupHandle_t s_task_events;
 static StaticTask_t s_log_tx_tcb;
 static StackType_t s_log_tx_stack[LOG_TX_STACK / sizeof(StackType_t)];
 
-/* Compile-time gate for firmware-owned known storage plus configured task stack.
- * Static ring/TX/control storage is resident even while disabled. This is only a
- * lower-bound accounting gate: dynamically allocated TCB, allocator metadata,
- * per-task TLS, and target runtime overhead require C6/S3 hardware measurement. */
-/* 预算随 LOG_TX_STACK 上调（1536 -> 4096，见上面的栈溢出分析）。
- * 这是**上界门禁**：一旦有人再加静态缓冲或抬栈，必须同时复核这个数，
- * 否则门禁会在无人察觉时失去意义。 */
-/* 6656 -> 10240: the diagnostic ring grew from 4 to 24 entries so a failed
- * config transaction keeps its step/error lines long enough for log_tx to
- * drain them. Still a hard gate: any further buffer/stack increase must be
- * re-reviewed against this number and the DIRAM budget. */
-#define LOG_STREAM_OWNED_RAM_BUDGET_BYTES 10240U
+/* Compile-time gate for persistent firmware-owned static RAM: the static
+ * log_tx stack/TCB, event-group storage, pointers and control state. The
+ * capture/ring/TX buffers moved to lazy heap (LOG_STREAM_WORK_HEAP_BYTES);
+ * their admission peak is LOG_STREAM_START_HEAP_BYTES in log_stream.h.
+ * 10240 -> 5120 after moving the ~4.6 KB working set off .bss; any further
+ * static buffer/stack increase must be re-reviewed against this gate. */
+#define LOG_STREAM_OWNED_RAM_BUDGET_BYTES 5120U
 #define LOG_STREAM_OWNED_RAM_BYTES ( \
-    sizeof(s_capture) + sizeof(s_ring) + sizeof(s_tx_batch) + sizeof(s_tx_buf) + \
-    LOG_TX_STACK + sizeof(s_task) + sizeof(s_state) + sizeof(s_capture_users) + \
+    LOG_TX_STACK + sizeof(s_log_tx_tcb) + sizeof(s_task) + sizeof(s_state) + \
+    sizeof(s_capture_users) + sizeof(s_stop_holders) + sizeof(s_level) + \
     sizeof(s_seq) + sizeof(s_publish) + sizeof(s_task_events_storage) + \
-    sizeof(s_task_events))
+    sizeof(s_task_events) + sizeof(s_capture) + sizeof(s_ring) + \
+    sizeof(s_tx_batch) + sizeof(s_tx_buf))
 _Static_assert(LOG_STREAM_OWNED_RAM_BYTES <= LOG_STREAM_OWNED_RAM_BUDGET_BYTES,
                "log_stream firmware-owned static/stack/control RAM exceeds budget");
+
+/* Heap working set: four internal-RAM allocations, all or nothing. */
+#define LOG_STREAM_WORK_HEAP_BYTES ( \
+    sizeof(log_capture_t) + sizeof(log_capture_entry_t) * RING_CAPACITY + \
+    sizeof(log_capture_entry_t) * LOG_BATCH_MAX + LOG_TX_BUF_SIZE)
+_Static_assert(LOG_STREAM_WORK_HEAP_BYTES <= LOG_STREAM_START_HEAP_BYTES,
+               "log_stream heap working set exceeds LOG_STREAM_START_HEAP_BYTES");
 
 static uint8_t bounded_level(uint8_t level)
 {
     return level > LOG_LEVEL_VERBOSE ? LOG_LEVEL_VERBOSE : level;
 }
 
+static void release_work_buffers(void)
+{
+    if (s_capture != NULL) {
+        heap_caps_free(s_capture);
+        s_capture = NULL;
+    }
+    if (s_ring != NULL) {
+        heap_caps_free(s_ring);
+        s_ring = NULL;
+    }
+    if (s_tx_batch != NULL) {
+        heap_caps_free(s_tx_batch);
+        s_tx_batch = NULL;
+    }
+    if (s_tx_buf != NULL) {
+        heap_caps_free(s_tx_buf);
+        s_tx_buf = NULL;
+    }
+}
+
+static esp_err_t alloc_work_buffers(void)
+{
+    /* Any stale buffers left by a stop whose detach timed out are replaced
+     * only after the caller has completed detach with no active readers. */
+    release_work_buffers();
+    s_capture = (log_capture_t *)heap_caps_malloc(sizeof *s_capture, LOG_STREAM_WORK_CAPS);
+    if (s_capture == NULL) goto fail;
+    s_ring = (log_capture_entry_t *)heap_caps_malloc(
+        sizeof *s_ring * RING_CAPACITY, LOG_STREAM_WORK_CAPS);
+    if (s_ring == NULL) goto fail;
+    s_tx_batch = (log_capture_entry_t *)heap_caps_malloc(
+        sizeof *s_tx_batch * LOG_BATCH_MAX, LOG_STREAM_WORK_CAPS);
+    if (s_tx_batch == NULL) goto fail;
+    s_tx_buf = (uint8_t *)heap_caps_malloc(LOG_TX_BUF_SIZE, LOG_STREAM_WORK_CAPS);
+    if (s_tx_buf == NULL) goto fail;
+    return ESP_OK;
+fail:
+    release_work_buffers();
+    return ESP_ERR_NO_MEM;
+}
+
+static bool work_buffers_present(void)
+{
+    return s_capture != NULL || s_ring != NULL ||
+           s_tx_batch != NULL || s_tx_buf != NULL;
+}
+
 static void maybe_finish_stop(void)
 {
     if (atomic_load_explicit(&s_state, memory_order_seq_cst) != LOG_STREAM_STOPPING ||
-        s_task_events == NULL) {
+        s_task_events == NULL ||
+        atomic_load_explicit(&s_stop_holders, memory_order_seq_cst) != 0) {
         return;
     }
     EventBits_t bits = xEventGroupWaitBits(s_task_events, LOG_TASK_IDLE_BIT,
@@ -195,7 +257,7 @@ static void log_tx_task(void *pv)
         }
         while (atomic_load_explicit(&s_state, memory_order_acquire) == LOG_STREAM_RUNNING) {
             const TickType_t cycle_start = xTaskGetTickCount();
-            size_t count = log_capture_drain(&s_capture, s_tx_batch, LOG_BATCH_MAX);
+            size_t count = log_capture_drain(s_capture, s_tx_batch, LOG_BATCH_MAX);
             if (count > 0) {
                 log_stream_entry_t entries[LOG_BATCH_MAX];
                 for (size_t i = 0; i < count; ++i) {
@@ -210,14 +272,14 @@ static void log_tx_task(void *pv)
                 size_t encoded_len = 0;
                 log_stream_publish_fn_t publish =
                     atomic_load_explicit(&s_publish, memory_order_acquire);
-                if (log_stream_encode(s_tx_buf, sizeof(s_tx_buf), &encoded_len,
+                if (log_stream_encode(s_tx_buf, LOG_TX_BUF_SIZE, &encoded_len,
                                       s_seq++, entries, count) == FRAME_OK &&
                     publish != NULL) {
                     /* MQTT publish paths log internally. Keep those diagnostics out
                      * of this same ring to prevent a publish -> log -> publish loop. */
-                    log_capture_suppress(&s_capture);
+                    log_capture_suppress(s_capture);
                     publish(s_tx_buf, encoded_len);
-                    log_capture_resume(&s_capture);
+                    log_capture_resume(s_capture);
                 }
             }
 
@@ -268,16 +330,25 @@ esp_err_t log_stream_start(uint8_t level)
         }
     }
 
-    /* Complete a previous bounded detach before reinitializing static storage. */
+    /* Complete a previous bounded detach before replacing working buffers. */
     if (!log_capture_esp_detach()) {
         atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
         return ESP_FAIL;
     }
 
-    log_capture_init(&s_capture, s_ring, RING_CAPACITY, level);
+    esp_err_t alloc_err = alloc_work_buffers();
+    if (alloc_err != ESP_OK) {
+        /* Nothing was attached yet; alloc_work_buffers() already freed any
+         * partial allocation and left all pointers NULL. */
+        atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
+        ESP_LOGE(TAG, "Failed to allocate log stream working buffers");
+        return alloc_err;
+    }
+
+    log_capture_init(s_capture, s_ring, RING_CAPACITY, level);
     atomic_store_explicit(&s_level, level, memory_order_release);
     s_seq = 0;
-    log_capture_esp_attach(&s_capture);
+    log_capture_esp_attach(s_capture);
 
     /* 静态创建：满负载下堆只有约 13.7KB 时 xTaskCreate 会失败，
      * 详见 s_log_tx_tcb 处的说明。xTaskCreateStatic 不分配堆。
@@ -289,7 +360,15 @@ esp_err_t log_stream_start(uint8_t level)
                                  NULL, LOG_TX_PRIO,
                                  s_log_tx_stack, &s_log_tx_tcb);
         if (task == NULL) {
-            (void)log_capture_esp_detach();
+            /* Roll back only after native readers are confirmed gone. If
+             * detach timed out, a wrapper may still hold the old capture
+             * pointer: keep the working buffers alive and let a later stop or
+             * start retry detach before replacing/freeing them. */
+            if (log_capture_esp_detach()) {
+                release_work_buffers();
+            } else {
+                ESP_LOGW(TAG, "native log readers did not quiesce during start rollback");
+            }
             atomic_store_explicit(&s_state, LOG_STREAM_STOPPED, memory_order_release);
             ESP_LOGE(TAG, "Failed to create log_tx_task");
             return ESP_FAIL;
@@ -307,16 +386,53 @@ esp_err_t log_stream_start(uint8_t level)
 
 esp_err_t log_stream_stop(void)
 {
+    /* Hold off worker/user attempts to publish STOPPED while this call owns
+     * buffer release; a late worker exit after a timeout can still settle the
+     * state once this caller returns. */
+    atomic_fetch_add_explicit(&s_stop_holders, 1, memory_order_seq_cst);
     unsigned expected = LOG_STREAM_RUNNING;
     if (!atomic_compare_exchange_strong_explicit(
             &s_state, &expected, LOG_STREAM_STOPPING,
             memory_order_acq_rel, memory_order_acquire)) {
-        return expected == LOG_STREAM_STOPPED ? ESP_OK : ESP_ERR_INVALID_STATE;
+        if (expected == LOG_STREAM_STOPPED) {
+            /* Already stopped, but an earlier detach timeout may have left
+             * working buffers allocated. Claim STOPPED->STOPPING so no start
+             * can race the retry, then detach and release if it succeeds. */
+            unsigned reclaim_expected = LOG_STREAM_STOPPED;
+            if (atomic_compare_exchange_strong_explicit(
+                    &s_state, &reclaim_expected, LOG_STREAM_STOPPING,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                if (work_buffers_present()) {
+                    if (log_capture_esp_detach()) {
+                        release_work_buffers();
+                    } else {
+                        ESP_LOGW(TAG, "native log readers did not quiesce before timeout");
+                    }
+                }
+                unsigned stop_expected = LOG_STREAM_STOPPING;
+                (void)atomic_compare_exchange_strong_explicit(
+                    &s_state, &stop_expected, LOG_STREAM_STOPPED,
+                    memory_order_seq_cst, memory_order_seq_cst);
+                atomic_fetch_sub_explicit(&s_stop_holders, 1, memory_order_seq_cst);
+                maybe_finish_stop();
+                return atomic_load_explicit(&s_state, memory_order_acquire) ==
+                               LOG_STREAM_STOPPED
+                           ? ESP_OK
+                           : ESP_ERR_INVALID_STATE;
+            }
+            atomic_fetch_sub_explicit(&s_stop_holders, 1, memory_order_seq_cst);
+            maybe_finish_stop();
+            return reclaim_expected == LOG_STREAM_STOPPED ? ESP_OK : ESP_ERR_INVALID_STATE;
+        }
+        atomic_fetch_sub_explicit(&s_stop_holders, 1, memory_order_seq_cst);
+        maybe_finish_stop();
+        return ESP_ERR_INVALID_STATE;
     }
 
-    if (!log_capture_esp_detach()) {
-        /* Pointer is already detached. Static storage remains untouched and a
-         * later start retries reader quiescence before reinitializing it. */
+    const bool detached = log_capture_esp_detach();
+    if (!detached) {
+        /* Native readers may still hold the old capture pointer. Keep the
+         * buffers alive; a later start retries detach before replacing them. */
         ESP_LOGW(TAG, "native log readers did not quiesce before timeout");
     }
 
@@ -346,6 +462,8 @@ esp_err_t log_stream_stop(void)
         /* Never force-delete: the worker may be inside publish. It owns its
          * exit and will move STOPPING -> STOPPED after publish returns. */
         ESP_LOGW(TAG, "log_tx_task stop timed out; awaiting cooperative exit");
+        atomic_fetch_sub_explicit(&s_stop_holders, 1, memory_order_seq_cst);
+        maybe_finish_stop();
         return ESP_FAIL;
     }
 
@@ -355,11 +473,24 @@ esp_err_t log_stream_stop(void)
         if ((TickType_t)(xTaskGetTickCount() - leave_start) >=
             pdMS_TO_TICKS(LOG_TASK_STOP_TIMEOUT_MS)) {
             ESP_LOGW(TAG, "explicit log producers did not quiesce before timeout");
+            atomic_fetch_sub_explicit(&s_stop_holders, 1, memory_order_seq_cst);
+            maybe_finish_stop();
             return ESP_FAIL;
         }
         taskYIELD();
         vTaskDelay(1);
     }
+    /* Task is IDLE and explicit users are gone. Native readers are gone only
+     * when detach returned true; free while state is still STOPPING so no
+     * racing start can allocate/attach until cleanup is complete. */
+    if (detached) {
+        release_work_buffers();
+    }
+    unsigned expected_stop = LOG_STREAM_STOPPING;
+    (void)atomic_compare_exchange_strong_explicit(
+        &s_state, &expected_stop, LOG_STREAM_STOPPED,
+        memory_order_seq_cst, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&s_stop_holders, 1, memory_order_seq_cst);
     maybe_finish_stop();
     if (atomic_load_explicit(&s_state, memory_order_acquire) == LOG_STREAM_STOPPED) {
         ESP_LOGI(TAG, "Stopped");
@@ -375,7 +506,7 @@ esp_err_t log_stream_set_level(uint8_t level)
         return ESP_ERR_INVALID_STATE;
     }
     level = bounded_level(level);
-    log_capture_set_level(&s_capture, level);
+    log_capture_set_level(s_capture, level);
     atomic_store_explicit(&s_level, level, memory_order_release);
     capture_user_leave();
     log_stream_emit(LOG_LEVEL_INFO, TAG, "remote level set=%u", level);
@@ -400,7 +531,7 @@ void log_stream_emit(uint8_t level, const char *tag, const char *fmt, ...)
 
     va_list args;
     va_start(args, fmt);
-    (void)log_capture_pushv(&s_capture, level, (uint64_t)esp_timer_get_time(),
+    (void)log_capture_pushv(s_capture, level, (uint64_t)esp_timer_get_time(),
                             tag, fmt, args);
     va_end(args);
     capture_user_leave();

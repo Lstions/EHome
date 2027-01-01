@@ -109,6 +109,12 @@ void handler_periph_process(frame_decoder_t *dec);
 esp_err_t handler_periph_apply_configs(const config_manifest_t *cfg);
 esp_err_t handler_periph_apply_configs_locked(const config_manifest_t *cfg);
 
+/* 管家周期回调：由 periph_worker 在自身上下文调用（约 20 ms 节拍），
+ * 回调必须非阻塞；now_ms 为单调毫秒时钟（与 factory_reset_init 共用 esp_timer 基准）。
+ * 传 NULL 取消注册，worker 回到纯阻塞等待 PWM 命令。 */
+typedef void (*handler_periph_housekeeping_fn)(uint32_t now_ms, void *ctx);
+void handler_periph_set_housekeeping_tick(handler_periph_housekeeping_fn fn, void *ctx);
+
 /* === Weak callbacks - implemented in main.c, declared in handler modules === */
 void on_modbus_scan_req_received(const char *request_id,
     uint32_t start_addr, uint32_t end_addr, uint32_t timeout_ms);

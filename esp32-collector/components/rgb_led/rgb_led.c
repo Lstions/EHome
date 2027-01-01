@@ -1,14 +1,17 @@
 /**
  * @file rgb_led.c
  * @brief RGB LED 状态指示驱动实现 (WS2812 on GPIO8)
+ *
+ * R4.1：不再拥有独立任务。rgb_led_tick(now_ms) 由 periph_worker 的管家
+ * 节拍调用，按绝对时间计算呼吸/闪烁步进（不按唤醒次数计数），因此 PWM 命令
+ * 打断或队列提前唤醒不会使动画节拍漂移/加速。状态由原子变量跨任务访问。
  */
 
-#include <string.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include "driver/rmt_tx.h"
 #include "esp_log.h"
-#include "esp_check.h"
 #include "rgb_led.h"
 
 static const char *TAG = "rgb_led";
@@ -26,9 +29,17 @@ static const char *TAG = "rgb_led";
 // Static variables
 static rmt_channel_handle_t s_rmt_chan = NULL;
 static rmt_encoder_handle_t s_encoder = NULL;
-static led_state_t s_current_state = LED_STATE_BOOTING;
-static TaskHandle_t s_task_handle = NULL;
+static atomic_int s_current_state = ATOMIC_VAR_INIT(LED_STATE_BOOTING);
+static atomic_bool s_anim_enabled = ATOMIC_VAR_INIT(false);
+static bool s_initialized = false;
 static int s_gpio_pin = 8;  // Default: ESP32-S3 built-in RGB LED
+
+// 动画状态（仅由管家 tick 在 worker 上下文推进）
+static bool s_mode_valid = false;
+static led_state_t s_mode_state = LED_STATE_BOOTING;
+static uint32_t s_mode_start_ms = 0;
+static uint32_t s_last_step = 0;
+static bool s_step_rendered = false;
 
 // LED state colors (GRB format for WS2812)
 static const led_color_t s_state_colors[LED_STATE_MAX] = {
@@ -81,19 +92,6 @@ static const led_mode_t s_state_modes[LED_STATE_MAX] = {
     [LED_STATE_SYNCING]          = MODE_FAST_BLINK,
     [LED_STATE_CONFIG_LAG]       = MODE_SLOW_BLINK,
 };
-
-/**
- * @brief WS2812 encoder (simple bit-bang approach using RMT)
- */
-static size_t ws2812_encode(rmt_encoder_t *encoder, rmt_channel_handle_t channel,
-                            const void *data, size_t data_size,
-                            rmt_encode_state_t *ret_state)
-{
-    // Simple approach: use the built-in RMT encoder
-    // For now, we'll use a direct GPIO approach instead
-    *ret_state = RMT_ENCODING_COMPLETE;
-    return 0;
-}
 
 /**
  * @brief Set LED color using RMT
@@ -181,23 +179,27 @@ esp_err_t rgb_led_init(int gpio_pin)
         return err;
     }
 
+    s_mode_valid = false;
+    s_step_rendered = false;
+    s_initialized = true;
     ESP_LOGI(TAG, "RGB LED initialized on GPIO%d", s_gpio_pin);
     return ESP_OK;
 }
 
 void rgb_led_set_state(led_state_t state)
 {
-    if (state >= LED_STATE_MAX) {
+    if ((int)state < 0 || state >= LED_STATE_MAX) {
         ESP_LOGE(TAG, "Invalid LED state: %d", state);
         return;
     }
 
-    if (state == s_current_state) {
+    led_state_t prev = (led_state_t)atomic_exchange_explicit(
+        &s_current_state, (int)state, memory_order_acq_rel);
+    if (prev == state) {
         return;  // 相同状态，不重复日志
     }
 
-    ESP_LOGI(TAG, "LED state: %d -> %d", s_current_state, state);
-    s_current_state = state;
+    ESP_LOGI(TAG, "LED state: %d -> %d", (int)prev, (int)state);
 }
 
 void rgb_led_set_state_force(led_state_t state)
@@ -208,7 +210,7 @@ void rgb_led_set_state_force(led_state_t state)
 
 led_state_t rgb_led_get_state(void)
 {
-    return s_current_state;
+    return (led_state_t)atomic_load_explicit(&s_current_state, memory_order_acquire);
 }
 
 void rgb_led_set_color(uint8_t r, uint8_t g, uint8_t b)
@@ -222,127 +224,146 @@ void rgb_led_off(void)
 }
 
 /**
- * @brief LED state machine task
+ * @brief 呼吸亮度序列（绝对 step 索引；每 20 ms 一步，与旧任务逐次迭代一致）。
+ * step 0..49: 5..250；step>=49: 250->245..5->10..245, 98 步周期。
  */
-static void rgb_led_task(void *arg)
+static uint8_t breath_brightness(uint32_t step)
 {
-    uint32_t tick = 0;
-    uint8_t brightness = 0;
-    int8_t breath_dir = 1;
-
-    ESP_LOGI(TAG, "LED task started");
-
-    while (1) {
-        led_state_t state = s_current_state;
-        led_mode_t mode = s_state_modes[state];
-        led_color_t color = s_state_colors[state];
-
-        switch (mode) {
-        case MODE_OFF:
-            rgb_led_off();
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-
-        case MODE_SOLID:
-            rgb_led_set_color(color.r, color.g, color.b);
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-
-        case MODE_SLOW_BLINK:
-            if (tick % 20 < 10) {
-                rgb_led_set_color(color.r, color.g, color.b);
-            } else {
-                rgb_led_off();
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-
-        case MODE_FAST_BLINK:
-            if (tick % 4 < 2) {
-                rgb_led_set_color(color.r, color.g, color.b);
-            } else {
-                rgb_led_off();
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-
-        case MODE_DOUBLE_BLINK:
-            {
-                uint32_t phase = tick % 12;
-                if (phase < 2 || (phase >= 3 && phase < 5)) {
-                    rgb_led_set_color(color.r, color.g, color.b);
-                } else {
-                    rgb_led_off();
-                }
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-
-        case MODE_TRIPLE_BLINK:
-            {
-                uint32_t phase = tick % 16;
-                if (phase < 2 || (phase >= 3 && phase < 5) || (phase >= 6 && phase < 8)) {
-                    rgb_led_set_color(color.r, color.g, color.b);
-                } else {
-                    rgb_led_off();
-                }
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-
-        case MODE_BREATHING:
-            brightness += breath_dir * 5;
-            if (brightness >= 250) breath_dir = -1;
-            if (brightness <= 5) breath_dir = 1;
-            rgb_led_set_color(
-                (color.r * brightness) / 255,
-                (color.g * brightness) / 255,
-                (color.b * brightness) / 255
-            );
-            vTaskDelay(pdMS_TO_TICKS(20));
-            break;
-
-        default:
-            rgb_led_off();
-            vTaskDelay(pdMS_TO_TICKS(100));
-            break;
-        }
-
-        tick++;
+    if (step < 50u) {
+        return (uint8_t)(5u * (step + 1u));
     }
+    const uint32_t phase = (step - 49u) % 98u;
+    if (phase == 0u) return 250u;
+    if (phase <= 49u) return (uint8_t)(250u - 5u * phase);
+    return (uint8_t)(5u * (phase - 48u));
+}
+
+void rgb_led_tick(uint32_t now_ms)
+{
+    if (!s_initialized) return;
+    if (!atomic_load_explicit(&s_anim_enabled, memory_order_acquire)) return;
+
+    led_state_t state = (led_state_t)atomic_load_explicit(&s_current_state,
+                                                          memory_order_acquire);
+    if ((int)state < 0 || state >= LED_STATE_MAX) state = LED_STATE_BOOTING;
+
+    if (!s_mode_valid || state != s_mode_state) {
+        /* 进入新状态：动画相位从当前绝对时间重新起算（模式切换立即生效）。 */
+        s_mode_valid = true;
+        s_mode_state = state;
+        s_mode_start_ms = now_ms;
+        s_step_rendered = false;
+    }
+
+    const uint32_t elapsed_ms = now_ms - s_mode_start_ms;
+    const led_mode_t mode = s_state_modes[state];
+    const led_color_t color = s_state_colors[state];
+    uint32_t step;
+
+    switch (mode) {
+    case MODE_BREATHING: {
+        step = elapsed_ms / 20u;
+        if (s_step_rendered && step == s_last_step) return;
+        const uint8_t brightness = breath_brightness(step);
+        rgb_led_set_color((uint8_t)(((uint32_t)color.r * brightness) / 255u),
+                          (uint8_t)(((uint32_t)color.g * brightness) / 255u),
+                          (uint8_t)(((uint32_t)color.b * brightness) / 255u));
+        break;
+    }
+    case MODE_OFF:
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        rgb_led_off();
+        break;
+    case MODE_SOLID:
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        rgb_led_set_color(color.r, color.g, color.b);
+        break;
+    case MODE_SLOW_BLINK:
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        if (step % 20u < 10u) {
+            rgb_led_set_color(color.r, color.g, color.b);
+        } else {
+            rgb_led_off();
+        }
+        break;
+    case MODE_FAST_BLINK:
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        if (step % 4u < 2u) {
+            rgb_led_set_color(color.r, color.g, color.b);
+        } else {
+            rgb_led_off();
+        }
+        break;
+    case MODE_DOUBLE_BLINK: {
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        const uint32_t phase = step % 12u;
+        if (phase < 2u || (phase >= 3u && phase < 5u)) {
+            rgb_led_set_color(color.r, color.g, color.b);
+        } else {
+            rgb_led_off();
+        }
+        break;
+    }
+    case MODE_TRIPLE_BLINK: {
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        const uint32_t phase = step % 16u;
+        if (phase < 2u || (phase >= 3u && phase < 5u) ||
+            (phase >= 6u && phase < 8u)) {
+            rgb_led_set_color(color.r, color.g, color.b);
+        } else {
+            rgb_led_off();
+        }
+        break;
+    }
+    default:
+        step = elapsed_ms / 100u;
+        if (s_step_rendered && step == s_last_step) return;
+        rgb_led_off();
+        break;
+    }
+
+    s_last_step = step;
+    s_step_rendered = true;
 }
 
 esp_err_t rgb_led_start(void)
 {
-    if (s_task_handle != NULL) {
-        ESP_LOGW(TAG, "LED task already running");
+    if (!s_initialized) {
+        ESP_LOGE(TAG, "RGB LED not initialized");
         return ESP_ERR_INVALID_STATE;
     }
-
-    BaseType_t ret = xTaskCreate(
-        rgb_led_task,
-        "rgb_led",
-        2048,
-        NULL,
-        3,  // Low priority
-        &s_task_handle
-    );
-
-    if (ret != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create LED task");
-        return ESP_ERR_NO_MEM;
+    if (atomic_load_explicit(&s_anim_enabled, memory_order_acquire)) {
+        ESP_LOGW(TAG, "LED animation already running");
+        return ESP_ERR_INVALID_STATE;
     }
-
+    /* 下一次 tick 重新开始当前状态的动画相位；不创建任务。 */
+    s_mode_valid = false;
+    s_step_rendered = false;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(&s_anim_enabled, &expected, true,
+                                                 memory_order_acq_rel,
+                                                 memory_order_acquire)) {
+        ESP_LOGW(TAG, "LED animation already running");
+        return ESP_ERR_INVALID_STATE;
+    }
     ESP_LOGI(TAG, "LED state machine started");
     return ESP_OK;
 }
 
 void rgb_led_stop(void)
 {
-    if (s_task_handle != NULL) {
-        vTaskDelete(s_task_handle);
-        s_task_handle = NULL;
+    const bool was_running = atomic_exchange_explicit(&s_anim_enabled, false,
+                                                      memory_order_acq_rel);
+    if (was_running) {
+        s_mode_valid = false;
+        s_step_rendered = false;
         rgb_led_off();
-        ESP_LOGI(TAG, "LED task stopped");
+        ESP_LOGI(TAG, "LED animation stopped");
     }
 }

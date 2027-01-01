@@ -1,6 +1,6 @@
 idf_component_register(SRCS "factory_reset.c" "factory_reset_namespaces.c"
                        INCLUDE_DIRS "include"
-                       REQUIRES esp_driver_gpio nvs_flash rgb_led freertos)
+                       REQUIRES esp_driver_gpio nvs_flash rgb_led freertos esp_timer)
 
 # ⚠ factory_reset_namespaces.c **刻意不依赖任何 IDF 头**（纯数据 + 纯判定）
 # ⇒ 它可以直接进宿主测试（见 host_tests/factory_reset_namespaces_tests.c）。

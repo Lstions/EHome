@@ -191,14 +191,16 @@ static esp_err_t log_stream_apply_state(bool enabled, uint8_t level)
         if (enabled) {
             if (!log_stream_is_active()) {
                 /* WS-E water gate on the START transition only (stopping or
-                 * changing level on a live stream costs nothing).  log_stream
-                 * was already changed to a static task, but its publish path
-                 * still needs contiguous buffers; refusing the start is
-                 * harmless (next sync retries) whereas failing the whole
-                 * transaction for a diagnostic side channel is not. */
-                if (!mem_guard_can_start(2048)) {
-                    ESP_LOGW(TAG, "[memgate] phase=B step=log_stream need=2048 "
+                 * changing level on a live stream costs nothing).  The log_tx
+                 * task stack/TCB are static, but capture/ring/TX working
+                 * buffers are allocated from internal RAM by log_stream_start();
+                 * gate on that actual heap peak. Refusing the start is harmless
+                 * (next sync retries) whereas failing the whole transaction for
+                 * a diagnostic side channel is not. */
+                if (!mem_guard_can_start(LOG_STREAM_START_HEAP_BYTES)) {
+                    ESP_LOGW(TAG, "[memgate] phase=B step=log_stream need=%u "
                                   "largest=%u free=%u floor=%u rc=SKIP",
+                             (unsigned)LOG_STREAM_START_HEAP_BYTES,
                              (unsigned)mem_guard_largest(), (unsigned)mem_guard_free(),
                              (unsigned)mem_guard_floor_bytes());
                     return ESP_OK;
@@ -211,11 +213,14 @@ static esp_err_t log_stream_apply_state(bool enabled, uint8_t level)
             err = log_stream_stop();
         }
         if (err == ESP_OK) return ESP_OK;
-        /* Only lifecycle-transient outcomes are worth retrying: a stop that is
-         * still waiting on the worker reports ESP_FAIL, and a start/stop that
-         * collides with an in-flight transition reports ESP_ERR_INVALID_STATE.
+        /* Only transient outcomes are worth retrying: a stop that is still
+         * waiting on the worker reports ESP_FAIL, a start/stop that collides
+         * with an in-flight transition reports ESP_ERR_INVALID_STATE, and a
+         * lazy buffer allocation that lost the heap race reports ESP_ERR_NO_MEM.
          * Anything else is a genuine error the caller should still see. */
-        if (err != ESP_FAIL && err != ESP_ERR_INVALID_STATE) return err;
+        if (err != ESP_FAIL && err != ESP_ERR_INVALID_STATE && err != ESP_ERR_NO_MEM) {
+            return err;
+        }
         vTaskDelay(pdMS_TO_TICKS(LOG_STREAM_SETTLE_DELAY_MS));
     }
     ESP_LOGW(TAG, "log stream did not settle (want=%d); deferring to next sync",
@@ -347,13 +352,14 @@ static const config_apply_ops_t s_manifest_tx_ops = {
     /* WS-E memory needs: the contiguous allocation each step is expected to
      * make.  apply_buses keeps only SPI (~1.35 KB) and I2C (~1.42 KB) driver
      * rebuilds because the preinstall step installs UARTs beforehand, so 4 KiB
-     * bounds it.  arena_need reserves the transaction workspace. */
+     * bounds it.  log_stream uses its lazy working-buffer heap peak (gated
+     * non-fatally at phase B).  arena_need reserves the transaction workspace. */
     .preflight_need            = 4096u,
     .step_need_apply_dma       = 1024u,
     .step_need_apply_peripherals = 1024u,
     .step_need_apply_buses     = 4096u,
     .step_need_apply_scheduler = 1024u,
-    .step_need_apply_log_stream = 2048u,
+    .step_need_apply_log_stream = LOG_STREAM_START_HEAP_BYTES,
     .arena_need                = 1152u,
 };
 
