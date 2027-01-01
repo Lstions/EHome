@@ -2,14 +2,25 @@
  * @file handler_periph.c
  * @brief Peripheral Command (PeriphCmd 0x1B) handler — GPIO + PWM
  *
- * Threading model:
- *   GPIO: executed directly in MQTT callback (μs-level ops)
- *   PWM:  forwarded to periph_worker task via periph_cmd_queue
- *   PeriphRsp: NOT sent directly in MQTT callback (deadlock risk).
- *              Results go to periph_rsp_queue → periph_rsp_task → publish.
+ * Threading model (2027-01-01, 方案 §15.4 外设任务收敛):
+ *   msg_handler 线程: 解析/去重；GPIO 直接执行（μs 级）；PWM 经
+ *                     s_periph_cmd_queue 交给 periph_worker 异步执行。
+ *   periph_worker（唯一常驻任务，3,072 B）: 处理完 PWM 命令后直接调用
+ *                     send_periph_rsp() 编码并发布 PeriphRsp。
+ *   GPIO/ADC/DMA 钩子、错误与去重缓存重放路径同样调用 send_periph_rsp()
+ *   直接发布。
  *
- * The periph_rsp_task (created in main.c) drains periph_rsp_queue and calls
- * msg_handler_publish() which routes through transport/MQTT safely.
+ * 合并前是 periph_worker + periph_rsp 两个任务、s_periph_cmd_queue +
+ * s_periph_rsp_queue 两个队列；现在响应任务与响应队列均已移除，只保留
+ * s_periph_cmd_queue 的异步命令解耦。旧注释要求“不在 MQTT 回调里发布”
+ * 是为了避开 esp-mqtt 回调内 publish 的死锁；MQTT 已于 2026-10-08 下线，
+ * 当前本 handler 运行在 dev_link / debug-TCP 任务上，同层其它 handler 也
+ * 直接调用 msg_handler_publish_checked()（其路由指针由 s_publish_mutex 保护，
+ * 传输实现自带并发保护）。
+ *
+ * ⚠ 发布可能因传输背压/发送超时阻塞：worker 在发布完当前响应前不会取下一条
+ * PWM 命令（队列深度 8 可吸收突发）；接口线程的 GPIO/错误响应也会同步等待。
+ * 外设命令为低频请求-响应语义，合并后需在真机确认响应时延与 worker 栈水位。
  */
 
 #include "msg_handler.h"
@@ -30,9 +41,8 @@
 
 /* === Queue depths === */
 #define PERIPH_CMD_QUEUE_DEPTH   8
-#define PERIPH_RSP_QUEUE_DEPTH   8
 
-/* === PeriphRsp item (sent to periph_rsp_queue) === */
+/* === PeriphRsp item: 编码并发布的响应（原响应队列元素，现已不再入队） === */
 typedef struct {
     uint32_t request_id;
     bool     success;
@@ -55,12 +65,17 @@ typedef struct {
     size_t   config_len;
 } periph_cmd_item_t;
 
+/* === PWM command result: process_pwm_cmd_impl() 只计算结果，由 worker 发响应 === */
+typedef struct {
+    bool     success;
+    uint32_t value;
+    uint8_t  error_code;
+} periph_cmd_result_t;
+
 /* === Queues === */
 static QueueHandle_t s_periph_cmd_queue = NULL;  /* PWM commands → periph_worker */
-static QueueHandle_t s_periph_rsp_queue = NULL;  /* Results → periph_rsp_task */
 static SemaphoreHandle_t s_dedup_mutex = NULL;
 static TaskHandle_t  s_periph_worker_task = NULL;
-static TaskHandle_t  s_periph_rsp_task = NULL;
 static bool s_initialized = false;
 typedef struct {
     uint32_t request_id;
@@ -88,13 +103,13 @@ static uint8_t s_dedup_next;
 
 /* === Forward declarations === */
 static void periph_worker_task(void *pv);
-static void periph_rsp_task_func(void *pv);
 static void send_periph_rsp(uint32_t request_id, bool success, uint32_t value,
                              uint8_t error_code, uint8_t periph_type,
                              uint8_t resource_id, uint8_t action);
+static void publish_periph_rsp(const periph_rsp_item_t *rsp);
 static void process_gpio_cmd(uint32_t request_id, uint8_t pin, uint8_t action,
                               uint32_t value, const uint8_t *config, size_t config_len);
-static void process_pwm_cmd_impl(periph_cmd_item_t *item);
+static void process_pwm_cmd_impl(periph_cmd_item_t *item, periph_cmd_result_t *result);
 
 /* ========================================================================
  *  Public API — called by msg_handler.c dispatch
@@ -117,48 +132,35 @@ esp_err_t handler_periph_init(void)
     periph_owner_transaction_end();
 
     s_periph_cmd_queue = xQueueCreate(PERIPH_CMD_QUEUE_DEPTH, sizeof(periph_cmd_item_t));
-    s_periph_rsp_queue = xQueueCreate(PERIPH_RSP_QUEUE_DEPTH, sizeof(periph_rsp_item_t));
-	s_dedup_mutex = xSemaphoreCreateMutex();
+    s_dedup_mutex = xSemaphoreCreateMutex();
 
-    if (!s_periph_cmd_queue || !s_periph_rsp_queue || !s_dedup_mutex) {
-        ESP_LOGE(TAG, "Failed to create periph queues");
-		if (s_periph_cmd_queue) { vQueueDelete(s_periph_cmd_queue); s_periph_cmd_queue = NULL; }
-		if (s_periph_rsp_queue) { vQueueDelete(s_periph_rsp_queue); s_periph_rsp_queue = NULL; }
-		if (s_dedup_mutex) { vSemaphoreDelete(s_dedup_mutex); s_dedup_mutex = NULL; }
+    if (!s_periph_cmd_queue || !s_dedup_mutex) {
+        ESP_LOGE(TAG, "Failed to create periph queue/mutex");
+        if (s_periph_cmd_queue) { vQueueDelete(s_periph_cmd_queue); s_periph_cmd_queue = NULL; }
+        if (s_dedup_mutex) { vSemaphoreDelete(s_dedup_mutex); s_dedup_mutex = NULL; }
         return ESP_ERR_NO_MEM;
     }
 
-    /* 4096 -> 3072（2026-10-05）：实测峰值 1544，保留约 2 倍余量。
-     * 见 bus_worker.c 中 REPORT_TASK_STACK 处的完整说明。 */
+    /* 4096 -> 3072（2026-10-05）：原 periph_worker 实测峰值 1544。
+     * §15.4 合并后为单任务：响应发布在 process_pwm_cmd_impl() 返回之后由
+     * worker 循环直接调用（两段栈帧不叠加），故保持 3,072 B 初始栈，
+     * 真机需用 uxTaskGetStackHighWaterMark 复核。 */
     if (xTaskCreate(periph_worker_task, "periph_worker", 3072, NULL, 4,
                     &s_periph_worker_task) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create periph worker task");
-		vQueueDelete(s_periph_cmd_queue); s_periph_cmd_queue = NULL;
-		vQueueDelete(s_periph_rsp_queue); s_periph_rsp_queue = NULL;
-		vSemaphoreDelete(s_dedup_mutex); s_dedup_mutex = NULL;
-        return ESP_ERR_NO_MEM;
-    }
-    /* 4096 -> 3072（2026-10-05）：实测峰值 1620，保留约 1.9 倍余量。 */
-    if (xTaskCreate(periph_rsp_task_func, "periph_rsp", 3072, NULL, 4,
-                    &s_periph_rsp_task) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create periph response task");
-        vTaskDelete(s_periph_worker_task);
-        s_periph_worker_task = NULL;
-		vQueueDelete(s_periph_cmd_queue); s_periph_cmd_queue = NULL;
-		vQueueDelete(s_periph_rsp_queue); s_periph_rsp_queue = NULL;
-		vSemaphoreDelete(s_dedup_mutex); s_dedup_mutex = NULL;
+        vQueueDelete(s_periph_cmd_queue); s_periph_cmd_queue = NULL;
+        vSemaphoreDelete(s_dedup_mutex); s_dedup_mutex = NULL;
         return ESP_ERR_NO_MEM;
     }
 
     s_initialized = true;
-    ESP_LOGI(TAG, "Periph handler initialized (cmd_queue=%p, rsp_queue=%p)",
-             s_periph_cmd_queue, s_periph_rsp_queue);
+    ESP_LOGI(TAG, "Periph handler initialized (cmd_queue=%p)", s_periph_cmd_queue);
     return ESP_OK;
 }
 
 /**
  * @brief Process incoming PeriphCmd (0x1B).
- * Called from msg_handler_process() in MQTT callback context.
+ * Called from msg_handler_process() in dev_link / debug-TCP task context.
  *
  * GPIO: executed directly (μs-level, no blocking).
  * PWM:  forwarded to periph_worker via s_periph_cmd_queue.
@@ -250,12 +252,13 @@ void handler_periph_process(frame_decoder_t *dec)
                 .action = action, .running = s_dedup[i].running,
             };
             xSemaphoreGive(s_dedup_mutex);
-            if (xQueueSend(s_periph_rsp_queue, &cached, pdMS_TO_TICKS(100)) != pdTRUE) {
-                ESP_LOGW(TAG, "Cached PeriphRsp replay queue full, request_id=%lu", (unsigned long)request_id);
-            }
-        } else {
-            xSemaphoreGive(s_dedup_mutex);
+            ESP_LOGW(TAG, "Ignoring duplicate PeriphCmd request_id=%lu", (unsigned long)request_id);
+            /* 缓存重放不走响应队列：直接重发原终态响应。发布失败时缓存仍保留，
+             * 后续重复请求可再次重放（与旧实现一致）。 */
+            publish_periph_rsp(&cached);
+            return;
         }
+        xSemaphoreGive(s_dedup_mutex);
         ESP_LOGW(TAG, "Ignoring duplicate PeriphCmd request_id=%lu", (unsigned long)request_id);
         return;
     }
@@ -278,7 +281,7 @@ void handler_periph_process(frame_decoder_t *dec)
 
     switch (periph_type) {
     case PERIPH_TYPE_GPIO:
-        /* GPIO ops are μs-level — execute directly in callback */
+        /* GPIO ops are μs-level — execute directly in msg_handler context */
         process_gpio_cmd(request_id, resource_id, action, value, config_data, config_len);
         break;
 
@@ -332,7 +335,7 @@ void handler_periph_process(frame_decoder_t *dec)
 }
 
 /* ========================================================================
- *  GPIO command processing (direct in callback)
+ *  GPIO command processing (direct in msg_handler context)
  * ======================================================================== */
 
 static void process_gpio_cmd(uint32_t request_id, uint8_t pin, uint8_t action,
@@ -402,8 +405,8 @@ static void process_gpio_cmd(uint32_t request_id, uint8_t pin, uint8_t action,
         return;
     }
 
-    /* The response queue is not peripheral state. Release before enqueueing so
-     * manifest transactions are never delayed by response backpressure. */
+    /* PeriphRsp 发布不属于外设状态：先释放事务锁再发布，避免传输背压拖住
+     * manifest 事务（旧实现在入响应队列前释放，现改为直接发布前释放）。 */
     periph_owner_transaction_end();
 
     /* Map esp_err_t to periph error code */
@@ -424,9 +427,8 @@ static void process_gpio_cmd(uint32_t request_id, uint8_t pin, uint8_t action,
  *  PWM command processing (executed in periph_worker task)
  * ======================================================================== */
 
-static void process_pwm_cmd_impl(periph_cmd_item_t *item)
+static void process_pwm_cmd_impl(periph_cmd_item_t *item, periph_cmd_result_t *result)
 {
-    uint32_t request_id = item->request_id;
     uint8_t  channel = item->resource_id;
     uint8_t  action = item->action;
     uint32_t value = item->value;
@@ -439,18 +441,17 @@ static void process_pwm_cmd_impl(periph_cmd_item_t *item)
 
     ret = periph_owner_transaction_begin();
     if (ret != ESP_OK) {
-        send_periph_rsp(request_id, false, 0, PERIPH_ERR_HW_ERROR,
-                        PERIPH_TYPE_PWM, channel, action);
+        *result = (periph_cmd_result_t){ .success = false, .value = 0,
+                                         .error_code = PERIPH_ERR_HW_ERROR };
         return;
     }
 
     switch (action) {
     case PWM_ACTION_SET_DUTY:
         if (value > PWM_DUTY_MAX) {
-            error_code = PERIPH_ERR_INVALID_PARAM;
             periph_owner_transaction_end();
-            send_periph_rsp(request_id, false, 0, error_code,
-                            PERIPH_TYPE_PWM, channel, action);
+            *result = (periph_cmd_result_t){ .success = false, .value = 0,
+                                             .error_code = PERIPH_ERR_INVALID_PARAM };
             return;
         }
         ret = pwm_ctrl_set_duty(channel, (uint16_t)value);
@@ -469,8 +470,8 @@ static void process_pwm_cmd_impl(periph_cmd_item_t *item)
         /* config = [pin:1B, freq:4B LE, duty:2B LE, resolution:1B] */
         if (!config || config_len < 8) {
             periph_owner_transaction_end();
-            send_periph_rsp(request_id, false, 0, PERIPH_ERR_INVALID_PARAM,
-                            PERIPH_TYPE_PWM, channel, action);
+            *result = (periph_cmd_result_t){ .success = false, .value = 0,
+                                             .error_code = PERIPH_ERR_INVALID_PARAM };
             return;
         }
         uint8_t pin = config[0];
@@ -501,11 +502,13 @@ static void process_pwm_cmd_impl(periph_cmd_item_t *item)
 
     default:
         periph_owner_transaction_end();
-        send_periph_rsp(request_id, false, 0, PERIPH_ERR_INVALID_ACTION,
-                        PERIPH_TYPE_PWM, channel, action);
+        *result = (periph_cmd_result_t){ .success = false, .value = 0,
+                                         .error_code = PERIPH_ERR_INVALID_ACTION };
         return;
     }
 
+    /* 先释放外设事务锁，再交给 worker 记录去重缓存并发布响应（旧实现同样在
+     * send_periph_rsp 之前释放，避免响应背压拖住 manifest 事务）。 */
     periph_owner_transaction_end();
     if (ret != ESP_OK) {
         if (ret == ESP_ERR_INVALID_ARG) error_code = PERIPH_ERR_INVALID_PARAM;
@@ -513,20 +516,62 @@ static void process_pwm_cmd_impl(periph_cmd_item_t *item)
         else if (ret == ESP_ERR_PIN_CONFLICT) error_code = PERIPH_ERR_PIN_CONFLICT;
         else if (ret == ESP_ERR_INVALID_STATE) error_code = PERIPH_ERR_NOT_CONFIGURED;
         else error_code = PERIPH_ERR_HW_ERROR;
-        send_periph_rsp(request_id, false, 0, error_code,
-                        PERIPH_TYPE_PWM, channel, action);
+        *result = (periph_cmd_result_t){ .success = false, .value = 0,
+                                         .error_code = error_code };
     } else {
-        send_periph_rsp(request_id, true, rsp_value, PERIPH_ERR_OK,
-                        PERIPH_TYPE_PWM, channel, action);
+        *result = (periph_cmd_result_t){ .success = true, .value = rsp_value,
+                                         .error_code = PERIPH_ERR_OK };
     }
 }
 
 /* ========================================================================
- *  PeriphRsp queue + task
+ *  PeriphRsp encode + publish
  * ======================================================================== */
 
 /**
- * @brief Enqueue PeriphRsp for async sending (never call publish from callback).
+ * @brief 编码 PeriphRsp 并通过当前传输发布（原 periph_rsp_task 的主体）。
+ *
+ * 现在由调用者直接调用：PWM 响应在 periph_worker 任务中发布；GPIO/ADC/DMA
+ * 与参数错误响应在 msg_handler 线程发布；去重命中由 handler_periph_process()
+ * 重放缓存终态。发布失败时缓存终态仍保留，重复请求可再次重放。
+ */
+static void publish_periph_rsp(const periph_rsp_item_t *rsp)
+{
+    /* Encode PeriphRsp frame */
+    uint8_t buf[128];
+    frame_encoder_t enc;
+    frame_encoder_init(&enc, buf, sizeof(buf), MSG_PERIPH_RSP);
+    frame_encode_varint(&enc, PERIPH_RSP_F_REQUEST_ID, rsp->request_id);
+    frame_encode_varint(&enc, PERIPH_RSP_F_SUCCESS, rsp->success ? 1 : 0);
+    frame_encode_varint(&enc, PERIPH_RSP_F_VALUE, rsp->value);
+    if (rsp->error_code != PERIPH_ERR_OK) {
+        frame_encode_varint(&enc, PERIPH_RSP_F_ERROR_CODE, rsp->error_code);
+    }
+    /* Optional periph_type and resource identity for async events. */
+    frame_encode_varint(&enc, PERIPH_RSP_F_PERIPH_TYPE, rsp->periph_type);
+    frame_encode_varint(&enc, PERIPH_RSP_F_RESOURCE_ID, rsp->resource_id);
+    frame_encode_varint(&enc, PERIPH_RSP_F_ACTION, rsp->action);
+    if (rsp->periph_type == PERIPH_TYPE_PWM) {
+        frame_encode_varint(&enc, PERIPH_RSP_F_RUNNING, rsp->running ? 1 : 0);
+    }
+
+    ESP_LOGI(TAG, "PeriphRsp: req=%lu, success=%d, value=%lu, err=%d, type=%d, resource_id=%d",
+             (unsigned long)rsp->request_id, rsp->success,
+             (unsigned long)rsp->value, rsp->error_code,
+             rsp->periph_type, rsp->resource_id);
+
+    /* Publish failure retains the cached terminal response. A QoS1
+     * redelivery of the command replays this exact response. */
+    if (msg_handler_publish_checked(frame_encoder_data(&enc), frame_encoder_size(&enc)) != ESP_OK) {
+        ESP_LOGW(TAG, "PeriphRsp publish failed; awaiting duplicate request for replay");
+    }
+}
+
+/**
+ * @brief 记录去重缓存终态并直接发布 PeriphRsp（不再经响应队列）。
+ *
+ * 所有命令响应（GPIO/PWM/ADC/DMA/错误）都经此函数；旧实现先写入
+ * s_periph_rsp_queue 再由 periph_rsp_task 发布，现已合并为同步发布。
  */
 static void send_periph_rsp(uint32_t request_id, bool success, uint32_t value,
                              uint8_t error_code, uint8_t periph_type,
@@ -546,7 +591,8 @@ static void send_periph_rsp(uint32_t request_id, bool success, uint32_t value,
         }
     }
     xSemaphoreGive(s_dedup_mutex);
-    periph_rsp_item_t item = {
+
+    periph_rsp_item_t rsp = {
         .request_id  = request_id,
         .success     = success,
         .value       = value,
@@ -556,21 +602,10 @@ static void send_periph_rsp(uint32_t request_id, bool success, uint32_t value,
         .action      = action,
         .running     = running,
     };
-
-    if (s_periph_rsp_queue == NULL) {
-        ESP_LOGE(TAG, "periph_rsp_queue not initialized, dropping rsp");
-        return;
-    }
-
-    /* Non-blocking send — if queue is full, log and drop */
-    if (xQueueSend(s_periph_rsp_queue, &item, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "periph_rsp_queue full, dropping rsp (req=%lu)",
-                 (unsigned long)request_id);
-    }
+    publish_periph_rsp(&rsp);
 }
 
-/* Public wrapper for app-layer hooks (ADC read) that need to answer a
- * PeriphCmd but must not publish from the transport callback context. */
+/* Public wrapper for app-layer hooks (ADC read / DMA selftest). */
 void msg_handler_send_periph_rsp(uint32_t request_id, bool success,
                                  uint32_t value, uint8_t error_code,
                                  uint8_t periph_type, uint8_t resource_id,
@@ -580,62 +615,25 @@ void msg_handler_send_periph_rsp(uint32_t request_id, bool success,
                     resource_id, action);
 }
 
-/**
- * @brief PeriphRsp task — drains rsp queue and publishes via transport.
- * This is the ONLY place that calls msg_handler_publish() for PeriphRsp,
- * ensuring we never publish from MQTT callback context (deadlock prevention).
- */
-static void periph_rsp_task_func(void *pv)
-{
-    periph_rsp_item_t item;
-    ESP_LOGI(TAG, "periph_rsp_task started");
-
-    while (1) {
-        if (xQueueReceive(s_periph_rsp_queue, &item, portMAX_DELAY) == pdTRUE) {
-            /* Encode PeriphRsp frame */
-            uint8_t buf[128];
-            frame_encoder_t enc;
-            frame_encoder_init(&enc, buf, sizeof(buf), MSG_PERIPH_RSP);
-            frame_encode_varint(&enc, PERIPH_RSP_F_REQUEST_ID, item.request_id);
-            frame_encode_varint(&enc, PERIPH_RSP_F_SUCCESS, item.success ? 1 : 0);
-            frame_encode_varint(&enc, PERIPH_RSP_F_VALUE, item.value);
-            if (item.error_code != PERIPH_ERR_OK) {
-                frame_encode_varint(&enc, PERIPH_RSP_F_ERROR_CODE, item.error_code);
-            }
-            /* Optional periph_type and resource identity for async events. */
-            frame_encode_varint(&enc, PERIPH_RSP_F_PERIPH_TYPE, item.periph_type);
-            frame_encode_varint(&enc, PERIPH_RSP_F_RESOURCE_ID, item.resource_id);
-            frame_encode_varint(&enc, PERIPH_RSP_F_ACTION, item.action);
-            if (item.periph_type == PERIPH_TYPE_PWM) {
-                frame_encode_varint(&enc, PERIPH_RSP_F_RUNNING, item.running ? 1 : 0);
-            }
-
-            ESP_LOGI(TAG, "PeriphRsp: req=%lu, success=%d, value=%lu, err=%d, type=%d, resource_id=%d",
-                     (unsigned long)item.request_id, item.success,
-                     (unsigned long)item.value, item.error_code,
-                     item.periph_type, item.resource_id);
-
-            /* Publish failure retains the cached terminal response. A QoS1
-             * redelivery of the command re-enqueues this exact response. */
-            if (msg_handler_publish_checked(frame_encoder_data(&enc), frame_encoder_size(&enc)) != ESP_OK) {
-                ESP_LOGW(TAG, "PeriphRsp publish failed; awaiting duplicate request for replay");
-            }
-        }
-    }
-}
-
 /* ========================================================================
- *  Periph worker task — drains PWM cmd queue and executes
+ *  Periph worker task — drains PWM cmd queue, then publishes response directly
  * ======================================================================== */
 
 static void periph_worker_task(void *pv)
 {
+    (void)pv;
     periph_cmd_item_t item;
     ESP_LOGI(TAG, "periph_worker_task started");
 
     while (1) {
         if (xQueueReceive(s_periph_cmd_queue, &item, portMAX_DELAY) == pdTRUE) {
-            process_pwm_cmd_impl(&item);
+            periph_cmd_result_t result;
+            /* 先在 process_pwm_cmd_impl() 内完成命令并回收其栈帧，再由 worker
+             * 直接调用响应发送函数，避免命令处理与编码/发布两段栈叠加。 */
+            process_pwm_cmd_impl(&item, &result);
+            send_periph_rsp(item.request_id, result.success, result.value,
+                            result.error_code, PERIPH_TYPE_PWM,
+                            item.resource_id, item.action);
         }
     }
 }
