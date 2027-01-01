@@ -26,6 +26,7 @@
 #include "sync_manager.h"
 #include "ota.h"
 #include "ota_local.h"   /* BLE OTA_END 真实版本 getter（ota_local_version） */
+#include "ota_internal.h" /* R4.4/R4.2：ota_abort_source(OTA_SOURCE_BLE) 统一入口 */
 #include "rgb_led.h"
 #include "factory_reset.h"
 #include "wifi_mgr.h"
@@ -1821,7 +1822,7 @@ static esp_err_t ble_ops_ota_end(void *ctx, const uint8_t *sha256_opt,
 static esp_err_t ble_ops_ota_abort(void *ctx, bool *aborted)
 {
     (void)ctx;
-    ble_ota_abort();
+    ota_abort_source(OTA_SOURCE_BLE);
     ble_ota_status_t st;
     memset(&st, 0, sizeof st);
     ble_ota_status(&st);
@@ -1844,12 +1845,12 @@ static void ble_bulk_write_bridge(void *ctx, const uint8_t *data, size_t len)
     (void)ble_ota_push(data, len);
 }
 
-/* 连接建立/断开/复位回调：中止当前 BLE OTA（非阻塞，由写入任务异步清句柄）。 */
+/* 连接建立/断开/复位回调：经统一 source-aware 入口中止当前 BLE OTA。 */
 static void ble_link_state_bridge(void *ctx, bool connected)
 {
     (void)ctx;
     (void)connected;
-    ble_ota_abort();
+    ota_abort_source(OTA_SOURCE_BLE);
 }
 
 static const ble_proto_ops_t s_ble_ops = {

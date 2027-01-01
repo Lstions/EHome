@@ -36,19 +36,21 @@ menu "EHome BLE OTA"
             Advertised in OTA_BEGIN field 10 (chunk_max).
 
     config EHOME_BLE_OTA_TASK_STACK_SIZE
-        int "BLE OTA flash writer task stack size (bytes)"
+        int "BLE OTA flash writer stack size (bytes, deprecated)"
         range 2048 8192
         default 4096
         help
-            Stack for the independent flash writer task. Flash writes run
-            there, not in the NimBLE host task.
+            Kept for sdkconfig compatibility only. R4.2 removed the separate
+            BLE writer task: BLE OTA drains/writes on the shared static-stack
+            ota_task worker (OTA_TASK_STACK_BYTES in components/ota/ota.c).
 
     config EHOME_BLE_OTA_TASK_PRIORITY
-        int "BLE OTA flash writer task priority"
+        int "BLE OTA flash writer task priority (deprecated)"
         range 1 24
         default 5
         help
-            FreeRTOS priority of the flash writer task.
+            Kept for sdkconfig compatibility only. The shared ota_task worker
+            keeps its own priority in components/ota/ota.c.
 
     config EHOME_BLE_OTA_IDLE_TIMEOUT_MS
         int "BLE OTA no-data timeout (ms)"

@@ -2,8 +2,9 @@
  * ble_ota_tests.c -- BLE OTA 会话层（环形队列/偏移校验/状态/超时/中止）宿主测试
  *
  * 被测 ble_ota.c 直接编译；ota_local_* 用可控假实现替代（记录写入镜像、
- * 注入 begin/write/finish 错误）；FreeRTOS 任务创建使用 stubs 的 xTaskCreate
- * （不真正运行任务），测试通过内部入口 ble_ota_process_pending() 驱动排空。
+ * 注入 begin/write/finish 错误）；共享 OTA worker 钩子（ota_worker_*）用桩
+ * 记录注册/懒启动/唤醒，测试通过 ble_ota_process_pending()/ble_ota_worker_poll()
+ * 驱动排空。
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -107,6 +108,46 @@ void ota_staging_release(ota_staging_owner_t owner)
 }
 
 /* ==================================================================== */
+/* 共享 OTA worker 假实现（真实实现在 ota.c；验证 BLE 不再建独立任务）    */
+/* ==================================================================== */
+static bool g_ota_worker_started;
+static esp_err_t g_ota_worker_start_err;
+static int g_ota_worker_ensure_calls;
+static int g_ota_worker_wake_calls;
+static int g_ota_worker_set_ops_calls;
+static bool g_ota_worker_hook_registered;
+static uint32_t g_ota_worker_poll_period_ms;
+static ota_ble_worker_ops_t g_ota_worker_ops;
+
+esp_err_t ota_worker_ensure_started(void)
+{
+    g_ota_worker_ensure_calls++;
+    if (g_ota_worker_start_err != ESP_OK) return g_ota_worker_start_err;
+    g_ota_worker_started = true;
+    return ESP_OK;
+}
+
+void ota_worker_wake(void)
+{
+    g_ota_worker_wake_calls++;
+}
+
+void ota_worker_set_ble_ops(const ota_ble_worker_ops_t *ops, uint32_t poll_period_ms)
+{
+    g_ota_worker_set_ops_calls++;
+    if (ops != NULL) {
+        g_ota_worker_ops = *ops;
+        g_ota_worker_hook_registered = true;
+        g_ota_worker_poll_period_ms = poll_period_ms;
+    } else {
+        g_ota_worker_ops.poll = NULL;
+        g_ota_worker_ops.abort = NULL;
+        g_ota_worker_hook_registered = false;
+        g_ota_worker_poll_period_ms = 0;
+    }
+}
+
+/* ==================================================================== */
 /* ota_local 假实现（新契约：finish 只校验并输出身份；commit_boot 切分区）   */
 /* ==================================================================== */
 #define FAKE_PART_SIZE 65536u
@@ -131,6 +172,7 @@ static void (*g_during_finish_hook)(void);
 static void (*g_during_write_hook)(void);
 
 uint32_t ota_local_partition_size(void) { return g_part_size; }
+const char *ota_local_version(void) { return g_local_version; }
 
 esp_err_t ota_local_begin(uint64_t total_size, const uint8_t sha256[32],
                           const char *version)
@@ -197,6 +239,12 @@ fw_validate_result_t ota_local_finish(fw_image_identity_t *out_identity)
         out_identity->flash_mb = 16;
         out_identity->psram = true;
     }
+    if (g_parsed_version != NULL) {
+        memset(g_local_version, 0, sizeof g_local_version);
+        size_t n = strlen(g_parsed_version);
+        if (n >= sizeof g_local_version) n = sizeof g_local_version - 1u;
+        memcpy(g_local_version, g_parsed_version, n);
+    }
     return FW_VALIDATE_OK;
 }
 
@@ -255,6 +303,15 @@ static void reset_fakes(void)
     g_staging_acquires = 0;
     g_staging_releases = 0;
     g_writes_without_staging = 0;
+    g_ota_worker_started = false;
+    g_ota_worker_start_err = ESP_OK;
+    g_ota_worker_ensure_calls = 0;
+    g_ota_worker_wake_calls = 0;
+    g_ota_worker_set_ops_calls = 0;
+    g_ota_worker_hook_registered = false;
+    g_ota_worker_poll_period_ms = 0;
+    g_ota_worker_ops.poll = NULL;
+    g_ota_worker_ops.abort = NULL;
     g_test_time_us = 0;
 }
 
@@ -314,12 +371,20 @@ static void test_init_and_begin(void)
     CHECK(g_alloc_calls == 0, "init does not allocate ring queue");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE && g_staging_acquires == 0,
           "init does not acquire staging");
-    CHECK(!ble_ota_writer_task_created(), "init does not create writer task");
+    CHECK(!g_ota_worker_started && g_ota_worker_ensure_calls == 0,
+          "init does not start the shared OTA worker");
+    CHECK(g_ota_worker_hook_registered && g_ota_worker_ops.poll != NULL &&
+          g_ota_worker_ops.abort != NULL && g_ota_worker_poll_period_ms == 250,
+          "init registers BLE poll/abort hooks on the shared OTA worker");
     ble_ota_deinit();
+    CHECK(!g_ota_worker_hook_registered && g_ota_worker_ops.poll == NULL &&
+          g_ota_worker_ops.abort == NULL,
+          "deinit unregisters BLE worker hooks");
 
     start_case();
     CHECK(g_alloc_calls == 0, "no queue alloc after init");
-    CHECK(!ble_ota_writer_task_created(), "no writer task after init");
+    CHECK(!g_ota_worker_started && g_ota_worker_ensure_calls == 0,
+          "no shared worker start after init");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "no staging owner after init");
     ble_ota_status_t st;
     ble_ota_status(&st);
@@ -343,7 +408,8 @@ static void test_init_and_begin(void)
     CHECK(g_begin_calls == 0, "no local begin on rejected args");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE && g_staging_acquires == 0,
           "rejected begin does not acquire staging");
-    CHECK(!ble_ota_writer_task_created(), "rejected begin does not create task");
+    CHECK(!g_ota_worker_started && g_ota_worker_ensure_calls == 0,
+          "rejected begin does not start shared worker");
     ble_ota_status(&st);
     CHECK(st.state == BLE_OTA_STATE_IDLE && st.last_error == 0,
           "rejected begin leaves idle/no error");
@@ -355,7 +421,8 @@ static void test_init_and_begin(void)
           "failed local begin releases staging");
     CHECK(g_staging_acquires == 1 && g_staging_releases == 1,
           "failed local begin acquire/release balanced");
-    CHECK(!ble_ota_writer_task_created(), "failed local begin does not create task");
+    CHECK(!g_ota_worker_started && g_ota_worker_ensure_calls == 0,
+          "failed local begin does not start shared worker");
     g_http_busy = false;
 
     make_payload(512, 1);
@@ -363,7 +430,9 @@ static void test_init_and_begin(void)
     CHECK(ble_ota_begin(512, sha, "2.10.0", &out) == ESP_OK, "begin ok");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "begin acquires BLE staging");
     CHECK(g_staging_acquires == 2, "successful begin acquires staging once");
-    CHECK(ble_ota_writer_task_created(), "begin lazily creates writer task");
+    CHECK(g_ota_worker_started && g_ota_worker_ensure_calls == 1,
+          "begin lazily starts the shared OTA worker");
+    CHECK(g_ota_worker_wake_calls >= 1, "begin wakes the shared OTA worker");
     CHECK(g_alloc_calls == 0, "begin does not heap-allocate queue");
     CHECK(out.chunk_max == 249 && out.window_bytes == 4096 &&
           out.max_image_size == FAKE_PART_SIZE && out.partition_size == FAKE_PART_SIZE,
@@ -903,8 +972,9 @@ static void test_local_begin_errors(void)
     ble_ota_deinit();
 }
 
-/* 共享 staging 生命周期：begin 获取 BLE owner、finish/abort/断连/deinit 释放，
- * 释放后写入任务不得再访问缓冲；HTTP/VERIFY 占用时 begin 拒绝。 */
+/* 共享 staging + 共享 OTA worker 生命周期：begin 获取 BLE owner、懒启动 worker，
+ * finish/abort/断连/deinit 释放，释放后 worker 不得再访问缓冲；HTTP/VERIFY
+ * 占用时 begin 拒绝。 */
 static void test_staging_lifecycle(void)
 {
     uint8_t sha[32] = {0};
@@ -913,7 +983,8 @@ static void test_staging_lifecycle(void)
 
     start_case();
     CHECK(g_alloc_calls == 0, "no heap allocation at init");
-    CHECK(ble_ota_writer_task_created() == false, "init leaves writer task unborn");
+    CHECK(!g_ota_worker_started && g_ota_worker_ensure_calls == 0,
+          "init leaves shared OTA worker unstarted");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "init leaves staging free");
 
     /* 外部（HTTP/VERIFY）占用 staging 时 begin 被拒绝，且不破坏其 owner。 */
@@ -926,15 +997,17 @@ static void test_staging_lifecycle(void)
           "begin rejected while HTTP owns staging");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_HTTP, "external owner preserved");
     CHECK(g_begin_calls == 0, "local begin not called when staging busy");
-    CHECK(!ble_ota_writer_task_created(), "no writer task created on busy staging");
+    CHECK(!g_ota_worker_started && g_ota_worker_ensure_calls == 0,
+          "busy staging does not start shared OTA worker");
     ota_staging_release(OTA_STAGING_OWNER_HTTP);
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "external HTTP release");
 
-    /* 首次 begin 获取 BLE owner 并懒创建写入任务。 */
+    /* 首次 begin 获取 BLE owner 并懒启动共享 OTA worker。 */
     int acquires_before = g_staging_acquires;
     CHECK(ble_ota_begin(400, sha, "v1", NULL) == ESP_OK, "begin acquires staging");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "begin owns BLE staging");
-    CHECK(ble_ota_writer_task_created(), "begin lazily creates writer task");
+    CHECK(g_ota_worker_started && g_ota_worker_ensure_calls == 1,
+          "begin lazily starts shared OTA worker");
     CHECK(g_staging_acquires == acquires_before + 1, "begin acquires staging once");
 
     /* 主动 abort/断连：writer/process_pending 处理中止后释放 staging。 */
@@ -954,7 +1027,8 @@ static void test_staging_lifecycle(void)
     make_payload(200, 12);
     CHECK(ble_ota_begin(200, sha, "v2", NULL) == ESP_OK, "second begin ok");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "second begin owns staging");
-    CHECK(ble_ota_writer_task_created(), "writer task stays resident");
+    CHECK(g_ota_worker_ensure_calls == 2,
+          "second begin reuses the already-resident shared OTA worker");
     CHECK(push_raw(0, g_payload, 200) == ESP_OK, "push 200");
     CHECK(ble_ota_finish() == ESP_OK, "finish drains and commits");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "finish releases staging");
@@ -978,10 +1052,56 @@ static void test_staging_lifecycle(void)
     CHECK(ble_ota_begin(100, sha, "v4", NULL) == ESP_OK, "begin before deinit");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_BLE, "staging held before deinit");
     ble_ota_deinit();
-    CHECK(!ble_ota_writer_task_created(), "deinit clears writer task");
+    CHECK(!g_ota_worker_hook_registered,
+          "deinit unregisters BLE hooks from the shared OTA worker");
     CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "deinit releases staging");
     CHECK(g_writes_without_staging == 0, "all writes happened with staging held");
     CHECK(g_alloc_calls == 0, "no heap allocation throughout lifecycle");
+}
+
+static void test_shared_worker_poll_and_start_failure(void)
+{
+    uint8_t sha[32] = {0};
+    ble_ota_status_t st;
+    make_payload(300, 21);
+
+    /* Worker start failure rolls back local begin/staging and does not attach
+     * a BLE session. */
+    start_case();
+    g_ota_worker_start_err = ESP_ERR_NO_MEM;
+    CHECK(ble_ota_begin(300, sha, "v1", NULL) == ESP_ERR_NO_MEM,
+          "shared worker start failure propagates ESP_ERR_NO_MEM");
+    CHECK(!ble_ota_active(), "worker start failure leaves session inactive");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE && g_local_open == false,
+          "worker start failure releases staging and aborts local OTA");
+    ble_ota_status(&st);
+    CHECK(st.state == BLE_OTA_STATE_IDLE, "worker start failure leaves IDLE");
+    g_ota_worker_start_err = ESP_OK;
+    ble_ota_deinit();
+
+    /* worker poll hook drives drain and reports whether polling is needed. */
+    start_case();
+    CHECK(ble_ota_begin(300, sha, "v2", NULL) == ESP_OK, "begin for poll");
+    CHECK(g_ota_worker_wake_calls >= 1, "begin wakes shared worker");
+    int wake_before = g_ota_worker_wake_calls;
+    CHECK(push_raw(0, g_payload, 100) == ESP_OK, "push 100");
+    CHECK(g_ota_worker_wake_calls == wake_before + 1,
+          "push wakes the shared OTA worker");
+    CHECK(ble_ota_worker_poll(), "poll reports active while receiving");
+    ble_ota_status(&st);
+    CHECK(st.bytes_written == 100 && st.state == BLE_OTA_STATE_RECEIVING,
+          "worker poll drained queued data to flash");
+    CHECK(g_writes_without_staging == 0, "poll writes only with staging held");
+
+    ble_ota_abort();
+    CHECK(g_ota_worker_wake_calls == wake_before + 2,
+          "abort wakes the shared OTA worker");
+    CHECK(!ble_ota_worker_poll(), "poll reports inactive after abort service");
+    CHECK(g_staging_owner == OTA_STAGING_OWNER_NONE, "abort releases staging");
+
+    /* Registered abort hook is the BLE-only abort entry used by ota_abort_source(BLE). */
+    CHECK(g_ota_worker_ops.abort != NULL, "abort hook registered");
+    ble_ota_deinit();
 }
 
 int main(void)
@@ -995,6 +1115,7 @@ int main(void)
     test_verifying_abort_disconnect_and_commit();
     test_local_begin_errors();
     test_staging_lifecycle();
+    test_shared_worker_poll_and_start_failure();
     if (g_failures != 0) {
         printf("ble_ota_tests: %d failure(s)\n", g_failures);
         return 1;

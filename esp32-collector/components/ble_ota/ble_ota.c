@@ -1,6 +1,6 @@
 /**
  * @file ble_ota.c
- * @brief BLE 本地固件升级会话实现（环形队列 + 独立 Flash 写入任务）
+ * @brief BLE 本地固件升级会话实现（共享 OTA staging 环 + 复用 OTA 单 worker）
  */
 
 #include "ble_ota.h"
@@ -15,7 +15,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "freertos/task.h"
 
 #define TAG "ble_ota"
 
@@ -28,12 +27,6 @@
 #ifndef CONFIG_EHOME_BLE_OTA_CHUNK_MAX
 #define CONFIG_EHOME_BLE_OTA_CHUNK_MAX 249
 #endif
-#ifndef CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE
-#define CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE 4096
-#endif
-#ifndef CONFIG_EHOME_BLE_OTA_TASK_PRIORITY
-#define CONFIG_EHOME_BLE_OTA_TASK_PRIORITY 5
-#endif
 #ifndef CONFIG_EHOME_BLE_OTA_IDLE_TIMEOUT_MS
 #define CONFIG_EHOME_BLE_OTA_IDLE_TIMEOUT_MS 15000
 #endif
@@ -42,8 +35,8 @@
 #define BLE_OTA_WRITE_CHUNK_MAX 4096u
 _Static_assert(BLE_OTA_WRITE_CHUNK_MAX == OTA_WRITE_CHUNK_MAX,
                "BLE writer chunk limit must match shared OTA staging buffer");
-/* 写入任务无事件时最长等待（也是超时检查周期）。 */
-#define BLE_OTA_TASK_POLL_MS 250u
+/* 共享 OTA worker 在 BLE 会话期间的最长轮询间隔（也是超时检查周期）。 */
+#define BLE_OTA_WORKER_POLL_MS 250u
 
 _Static_assert((int)BLE_OTA_ERR_NOT_RUNNING == (int)OTA_LOCAL_ERR_NOT_RUNNING,
                "error code drift");
@@ -85,7 +78,6 @@ _Static_assert((int)BLE_OTA_ERR_SIZE_MISMATCH == (int)OTA_LOCAL_ERR_SIZE_MISMATC
                "error code drift");
 
 static bool s_inited;
-static volatile bool s_stop;
 static uint8_t *s_queue;        /* 共享 staging 缓冲（仅 BLE 持有 owner 期间有效） */
 static uint32_t s_queue_size;
 static uint32_t s_window_bytes;
@@ -95,8 +87,6 @@ static bool s_staging_owned;    /* 当前是否持有 OTA_STAGING_OWNER_BLE */
 
 static SemaphoreHandle_t s_lock;      /* 状态/计数/环形队列元数据 */
 static SemaphoreHandle_t s_io_lock;   /* 串行化 Flash 操作与中止清理 */
-static SemaphoreHandle_t s_wake;      /* 唤醒写入任务 */
-static TaskHandle_t s_task;
 
 static uint8_t  s_state = BLE_OTA_STATE_IDLE;
 static uint32_t s_total;
@@ -106,7 +96,12 @@ static uint32_t s_last_error = BLE_OTA_ERR_NONE;
 static volatile bool s_abort_requested;
 static uint32_t s_last_data_ms;
 static uint8_t  s_sha[32];
-static char     s_version[BLE_OTA_VERSION_MAX];
+
+/* 注册到 ota.c 统一 worker 的 BLE 钩子；无独立 BLE 任务/栈。 */
+static const ota_ble_worker_ops_t s_ble_worker_ops = {
+    .poll = ble_ota_worker_poll,
+    .abort = ble_ota_abort,
+};
 
 static uint32_t now_ms(void)
 {
@@ -206,19 +201,6 @@ static void release_staging_locked(void)
     }
 }
 
-static void copy_version(char *dst, const char *src)
-{
-    memset(dst, 0, BLE_OTA_VERSION_MAX);
-    if (src == NULL) {
-        return;
-    }
-    size_t n = strlen(src);
-    if (n >= BLE_OTA_VERSION_MAX) {
-        n = BLE_OTA_VERSION_MAX - 1u;
-    }
-    memcpy(dst, src, n);
-}
-
 /**
  * @brief 处理挂起的中止请求：调用 ota_local_abort() 释放 flash 句柄。
  *
@@ -311,24 +293,6 @@ static esp_err_t drain_locked(bool include_verifying)
     }
 }
 
-static void ble_ota_writer_task(void *arg)
-{
-    (void)arg;
-    ESP_LOGI(TAG, "writer task started (stack=%u prio=%u)",
-             (unsigned)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE,
-             (unsigned)CONFIG_EHOME_BLE_OTA_TASK_PRIORITY);
-    for (;;) {
-        (void)xSemaphoreTake(s_wake, pdMS_TO_TICKS(BLE_OTA_TASK_POLL_MS));
-        if (__atomic_load_n(&s_stop, __ATOMIC_ACQUIRE)) {
-            break;
-        }
-        ble_ota_process_pending();
-    }
-    ESP_LOGI(TAG, "writer task exiting");
-    s_task = NULL;
-    vTaskDelete(NULL);
-}
-
 void ble_ota_process_pending(void)
 {
     if (!s_inited) {
@@ -370,6 +334,19 @@ void ble_ota_process_pending(void)
     }
 }
 
+bool ble_ota_worker_poll(void)
+{
+    ble_ota_process_pending();
+    if (!s_inited) {
+        return false;
+    }
+    lock_state();
+    const bool active = (s_state == BLE_OTA_STATE_RECEIVING) ||
+                        (s_state == BLE_OTA_STATE_VERIFYING);
+    unlock_state();
+    return active;
+}
+
 esp_err_t ble_ota_init(void)
 {
     if (s_inited) {
@@ -387,16 +364,15 @@ esp_err_t ble_ota_init(void)
 
     s_lock = xSemaphoreCreateMutex();
     s_io_lock = xSemaphoreCreateMutex();
-    s_wake = xSemaphoreCreateBinary();
-    if (s_lock == NULL || s_io_lock == NULL || s_wake == NULL) {
+    if (s_lock == NULL || s_io_lock == NULL) {
         goto fail;
     }
-    /* 懒生命周期：init 只初始化锁/状态，不分配队列、不创建写入任务。
-     * 环形队列复用 ota.c 的共享 staging 缓冲，在 ble_ota_begin() 获取。 */
+    /* 懒生命周期：init 只初始化锁/状态并注册共享 worker 钩子，不分配队列、
+     * 不创建任务。环形队列复用 ota.c 共享 staging，在 ble_ota_begin() 获取；
+     * BLE 排空/超时/中止由 ota.c 静态 ota_task worker 轮询执行。 */
     s_queue = NULL;
     s_queue_size = 0;
     s_staging_owned = false;
-    s_task = NULL;
     s_window_bytes = window;
     s_chunk_max = chunk_max;
     s_idle_timeout_ms = (uint32_t)CONFIG_EHOME_BLE_OTA_IDLE_TIMEOUT_MS;
@@ -408,10 +384,9 @@ esp_err_t ble_ota_init(void)
     set_abort_requested(false);
     s_last_data_ms = now_ms();
     memset(s_sha, 0, sizeof s_sha);
-    memset(s_version, 0, sizeof s_version);
-    __atomic_store_n(&s_stop, false, __ATOMIC_RELEASE);
+    ota_worker_set_ble_ops(&s_ble_worker_ops, BLE_OTA_WORKER_POLL_MS);
     s_inited = true;
-    ESP_LOGI(TAG, "initialized (lazy): queue_config=%u shared_staging=4096 window=%u chunk_max=%u timeout=%u ms",
+    ESP_LOGI(TAG, "initialized (lazy, shared worker): queue_config=%u shared_staging=4096 window=%u chunk_max=%u timeout=%u ms",
              (unsigned)qsize, (unsigned)s_window_bytes,
              (unsigned)s_chunk_max, (unsigned)s_idle_timeout_ms);
     return ESP_OK;
@@ -419,7 +394,6 @@ esp_err_t ble_ota_init(void)
 fail:
     if (s_lock != NULL) { vSemaphoreDelete(s_lock); s_lock = NULL; }
     if (s_io_lock != NULL) { vSemaphoreDelete(s_io_lock); s_io_lock = NULL; }
-    if (s_wake != NULL) { vSemaphoreDelete(s_wake); s_wake = NULL; }
     return ESP_ERR_NO_MEM;
 }
 
@@ -428,18 +402,10 @@ void ble_ota_deinit(void)
     if (!s_inited) {
         return;
     }
-    __atomic_store_n(&s_stop, true, __ATOMIC_RELEASE);
-    if (s_wake != NULL) {
-        (void)xSemaphoreGive(s_wake);
-    }
-    /* 正常固件运行期不调用；仅停机/宿主测试使用。等待写入任务退出需真实
-     * 任务调度，调用方必须保证无并发访问（LED/主流程已停止）。 */
-    vTaskDelay(pdMS_TO_TICKS(20));
+    /* Unregister first so the shared OTA worker stops polling BLE state. */
+    ota_worker_set_ble_ops(NULL, 0);
+    /* 正常固件运行期不调用；仅停机/宿主测试使用。调用方必须保证无并发访问。 */
     s_inited = false;
-    if (s_task != NULL) {
-        vTaskDelete(s_task);
-        s_task = NULL;
-    }
     if (s_lock != NULL && s_io_lock != NULL) {
         lock_io();
         /* 停机/测试场景：强制回 IDLE 后归还共享暂存，避免残留 owner 卡死
@@ -460,8 +426,6 @@ void ble_ota_deinit(void)
     s_staging_owned = false;
     if (s_lock != NULL) { vSemaphoreDelete(s_lock); s_lock = NULL; }
     if (s_io_lock != NULL) { vSemaphoreDelete(s_io_lock); s_io_lock = NULL; }
-    if (s_wake != NULL) { vSemaphoreDelete(s_wake); s_wake = NULL; }
-    s_task = NULL;
 }
 
 esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
@@ -528,23 +492,15 @@ esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
         return err;
     }
 
-    /* 懒创建写入任务：首次成功 OTA 创建，之后常驻；deinit 回收。 */
-    if (s_task == NULL) {
-        __atomic_store_n(&s_stop, false, __ATOMIC_RELEASE);
-        if (xTaskCreate(ble_ota_writer_task, "ble_ota",
-                        (uint32_t)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE, NULL,
-                        (UBaseType_t)CONFIG_EHOME_BLE_OTA_TASK_PRIORITY,
-                        &s_task) != pdPASS) {
-            ESP_LOGE(TAG, "failed to create writer task (stack=%u)",
-                     (unsigned)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE);
-            ota_local_abort();
-            ota_staging_release(OTA_STAGING_OWNER_BLE);
-            unlock_io();
-            return ESP_ERR_NO_MEM;
-        }
-        ESP_LOGI(TAG, "writer task created lazily (stack=%u prio=%u)",
-                 (unsigned)CONFIG_EHOME_BLE_OTA_TASK_STACK_SIZE,
-                 (unsigned)CONFIG_EHOME_BLE_OTA_TASK_PRIORITY);
+    /* 复用 ota.c 静态 4KB 栈 ota_task：首次 HTTP/BLE OTA 懒创建，之后常驻；
+     * BLE 不再创建独立 writer 任务/栈。 */
+    esp_err_t worker_err = ota_worker_ensure_started();
+    if (worker_err != ESP_OK) {
+        ESP_LOGE(TAG, "failed to start shared OTA worker: %s", esp_err_to_name(worker_err));
+        ota_local_abort();
+        ota_staging_release(OTA_STAGING_OWNER_BLE);
+        unlock_io();
+        return worker_err;
     }
 
     lock_state();
@@ -558,10 +514,10 @@ esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
     set_abort_requested(false);
     s_last_data_ms = now_ms();
     memcpy(s_sha, sha256, sizeof s_sha);
-    copy_version(s_version, version);
     s_state = BLE_OTA_STATE_RECEIVING;
     unlock_state();
     unlock_io();
+    ota_worker_wake();
 
     if (out != NULL) {
         out->chunk_max = s_chunk_max;
@@ -572,7 +528,9 @@ esp_err_t ble_ota_begin(uint64_t total_size, const uint8_t sha256[32],
     ESP_LOGI(TAG,
              "begin: total=%u chunk_max=%u window=%u partition_size=%u version=%s",
              (unsigned)s_total, (unsigned)s_chunk_max, (unsigned)s_window_bytes,
-             (unsigned)part_size, s_version[0] ? s_version : "(none)");
+             (unsigned)part_size,
+             (ota_local_version() != NULL && ota_local_version()[0])
+                 ? ota_local_version() : "(none)");
     return ESP_OK;
 }
 
@@ -582,9 +540,7 @@ static esp_err_t mark_push_error_locked(uint32_t code, esp_err_t ret)
     s_last_error = code;
     set_abort_requested(true);
     unlock_state();
-    if (s_wake != NULL) {
-        (void)xSemaphoreGive(s_wake);
-    }
+    ota_worker_wake();
     return ret;
 }
 
@@ -643,9 +599,7 @@ esp_err_t ble_ota_push(const uint8_t *data, size_t len)
     s_received += dlen;
     s_last_data_ms = now_ms();
     unlock_state();
-    if (s_wake != NULL) {
-        (void)xSemaphoreGive(s_wake);
-    }
+    ota_worker_wake();
     return ESP_OK;
 }
 
@@ -771,9 +725,6 @@ esp_err_t ble_ota_finish_checked(const uint8_t *sha256_opt)
             s_state = BLE_OTA_STATE_DONE;
             s_last_error = BLE_OTA_ERR_NONE;
             set_abort_requested(false);
-            if (parsed.version[0] != '\0') {
-                copy_version(s_version, parsed.version);
-            }
             committed = true;
             result = ESP_OK;
         } else {
@@ -814,8 +765,8 @@ void ble_ota_abort(void)
         }
     }
     unlock_state();
-    if (wake && s_wake != NULL) {
-        (void)xSemaphoreGive(s_wake);
+    if (wake) {
+        ota_worker_wake();
     }
 }
 
@@ -852,10 +803,5 @@ bool ble_ota_active(void)
 
 const char *ble_ota_version(void)
 {
-    return s_version;
-}
-
-bool ble_ota_writer_task_created(void)
-{
-    return s_task != NULL;
+    return ota_local_version();
 }

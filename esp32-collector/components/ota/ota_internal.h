@@ -1,10 +1,10 @@
 /**
  * @file ota_internal.h
- * @brief Internal OTA seams shared with future transports (BLE OTA).
+ * @brief Internal OTA seams shared by HTTP and BLE OTA.
  *
- * Not a user-facing header: it exists so the HTTP download path and a future
- * BLE GATT transfer can share ONE write path and ONE RAM policy without
- * pulling esp_ota_ops.h into ota.h (host tests include ota.h).
+ * Not a user-facing header: it exists so the HTTP download path and the BLE
+ * GATT transfer can share ONE write path, ONE RAM policy and ONE OTA worker
+ * without pulling esp_ota_ops.h into ota.h (host tests include ota.h).
  *
  * WS-C memory contract (Lead 2026-10-05):
  *   - The chunk buffer (s_ota_io_buf, 4 KiB) is a single static .bss buffer
@@ -13,16 +13,17 @@
  *     disabled for part of the operation, so touching PSRAM from this path
  *     would fault.  Never allocate this buffer through
  *     collector_mem_alloc_pref_psram(), and never relocate it.
- *   - A future BLE transport must call ota_write_chunk() with its own chunk
- *     (GATT writes are <= MTU-3, well under the 4096 bound) instead of keeping
- *     a second OTA buffer.  The function performs the handle/bounds checks;
- *     the caller owns retry/flow control.
+ *   - BLE calls ota_write_chunk() through ota_local_write() and shares the
+ *     same 4 KiB staging buffer (OTA_STAGING_OWNER_BLE) plus the static
+ *     ota_task worker (via ota_worker_* below).  The function performs the
+ *     handle/bounds checks; the caller owns retry/flow control.
  */
 #ifndef OTA_INTERNAL_H
 #define OTA_INTERNAL_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 #include "esp_ota_ops.h"
 
@@ -67,6 +68,54 @@ esp_err_t ota_staging_acquire(ota_staging_owner_t owner, uint8_t **buf, size_t *
  * buffer); owner NONE is ignored.  Safe to call on paths that may not own it.
  */
 void ota_staging_release(ota_staging_owner_t owner);
+
+/* OTA data source for source-aware abort/arbitration. */
+typedef enum {
+    OTA_SOURCE_HTTP = 0,
+    OTA_SOURCE_BLE,
+} ota_source_t;
+
+/* BLE transport hooks registered by ble_ota_init().  The shared OTA worker
+ * (ota_task, static 4 KiB stack/TCB) calls poll() to drain BLE ring data,
+ * service aborts and check the 15 s idle timeout; poll() returns true while
+ * the session still needs periodic polling.  abort() performs a BLE-only
+ * source-aware abort and must never touch an active HTTP OTA. */
+typedef struct {
+    bool (*poll)(void);
+    void (*abort)(void);
+} ota_ble_worker_ops_t;
+
+/**
+ * @brief Lazily ensure the single static OTA worker task exists.
+ *
+ * Reuses ota.c's static 4 KiB stack/TCB `ota_task` (xTaskCreateStatic) for
+ * both HTTP and BLE OTA.  Idempotent; first BLE OTA begin / HTTP ota_start()
+ * creates the task, later calls just return ESP_OK.  No heap task stack is
+ * allocated and no BLE queue is preallocated by this call.
+ */
+esp_err_t ota_worker_ensure_started(void);
+
+/** @brief Wake the shared OTA worker (no-op before the worker exists). */
+void ota_worker_wake(void);
+
+/**
+ * @brief Register or clear BLE hooks on the shared OTA worker.
+ *
+ * @param ops          BLE poll/abort hooks; NULL clears the registration.
+ * @param poll_period_ms polling period while BLE poll() returns true
+ *                       (0 selects the default 250 ms).
+ */
+void ota_worker_set_ble_ops(const ota_ble_worker_ops_t *ops, uint32_t poll_period_ms);
+
+/**
+ * @brief Source-aware abort request.
+ *
+ * OTA_SOURCE_HTTP only raises the HTTP abort flag when an HTTP OTA is active;
+ * it never calls the BLE abort hook.  OTA_SOURCE_BLE calls the registered BLE
+ * abort hook only and never touches HTTP state (so BLE disconnect/abort
+ * cannot abort an HTTP OTA, and HTTP abort cannot affect a BLE session).
+ */
+void ota_abort_source(ota_source_t source);
 
 /**
  * Write one firmware payload chunk to the running OTA update handle.

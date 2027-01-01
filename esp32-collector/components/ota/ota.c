@@ -35,38 +35,19 @@
 #define TAG "OTA"
 
 
-/* Stack for the OTA worker task, in bytes.
+/* Stack for the shared OTA worker task, in bytes (currently 4096 = 4 KB).
  *
- * ESP-IDF's xTaskCreate() takes the depth in BYTES, unlike vanilla FreeRTOS
- * which takes words (see freertos/task.h: "specified as the NUMBER OF BYTES.
- * Note that this differs from vanilla FreeRTOS").  So the value below is
- * passed straight through and the unit is not converted.
+ * ESP-IDF's xTaskCreateStatic() takes the depth in StackType_t words, unlike
+ * xTaskCreate() which takes bytes; see OTA_TASK_STACK_WORDS below.
  *
- * Sizing rationale: the two 4 KB HTTP staging buffers are file-scope `static`
- * (they live in .bss, not on this stack), and the mbedTLS record buffers are
- * heap-allocated via mbedtls_ssl_setup() (ssl.h declares in_buf as a pointer).
- * 8 KB is therefore stack for the call chain only, and matches what ESP-IDF's
- * own advanced_https_ota example uses (xTaskCreate(..., 1024 * 8, ...)).
- * Halving it from 16 KB matters because that value is what a device must have
- * free before it can accept an OTA at all; on 2026-10-01 a 16 KB request
- * failed outright on ESP32-S3 with ~14 KB free. */
-/* 4 KB（原 8KB，2026-10-05 实机测量后收紧）。
- *
- * 为什么敢降：本固件走**明文 HTTP**，两个 4KB 的下载暂存缓冲是 file-scope
- * static（在 .bss，不占这个栈），mbedTLS 的记录缓冲也由堆分配。
- * 因此这 8KB 里的"调用链"本身远用不到 8KB —— 8KB 是照抄 IDF
- * advanced_https_ota 示例（那条路径确实需要 TLS 握手栈）。
- *
- * 而 S3 的堆只有约 19KB 空闲，静态栈**常驻 .bss**：8KB 相当于拿走
- * 全部空闲的 42%。实测后果是 OTA 自己都跑不起来 ——
- *     free=9836 largest=3584  (OTA 启动时)
- *     free=2232 largest=1024  (下载中)
- *     E HTTP_CLIENT: Allocation failed (rx=2048 tx=1024, largest=1024)
- * 即"为了让 OTA 能启动而静态占的 8KB"，把 OTA 需要的 HTTP/lwIP
- * 缓冲挤掉了 —— 自己把自己饿死。降到 4KB 后总账才划算。
- *
- * 下面在升级成功路径上打印 uxTaskGetStackHighWaterMark，用实测确认余量；
- * 若余量不足会立刻在实测中暴露，而不是等到现场栈溢出。 */
+ * Sizing rationale: the shared 4 KB staging buffer (s_ota_io_buf) is a
+ * file-scope static in .bss, not on this stack; mbedTLS record buffers are
+ * heap-allocated.  The stack therefore holds only the call chain.  History:
+ * 16 KB -> 8 KB -> 4 KB (2026-10-05 measurement).  An 8 KB static .bss stack
+ * took ~42% of S3's ~19 KB free heap and starved HTTP/lwIP during OTA, so the
+ * worker was tightened to 4096 bytes.  The same worker now serves both HTTP
+ * and BLE OTA (BLE no longer has its own 4 KB writer stack), and the runtime
+ * high-water mark is logged from the worker paths to verify the 4 KB margin. */
 #define OTA_TASK_STACK_BYTES 4096
 
 /* OTA 任务的**静态**栈与 TCB（2026-10-05）。大小见 OTA_TASK_STACK_BYTES，
@@ -91,8 +72,8 @@
  *
  * 注意：StackType_t 在 Xtensa 上是 4 字节，而 xTaskCreateStatic 的栈深度
  * 以**字**为单位（xTaskCreate 用字节），故显式做除法并加编译期断言。
- * 首次 ota_start() 创建一次后任务常驻；失败/重试后由单槽命令邮箱复用同一
- * 任务，不再删除或重建静态 TCB。 */
+ * 首次 HTTP ota_start() 或 BLE ble_ota_begin() 创建一次后任务常驻；失败/重试
+ * 后由单槽命令邮箱复用同一任务，不再删除或重建静态 TCB。 */
 #define OTA_TASK_STACK_WORDS (OTA_TASK_STACK_BYTES / sizeof(StackType_t))
 _Static_assert(OTA_TASK_STACK_BYTES % sizeof(StackType_t) == 0,
                "OTA_TASK_STACK_BYTES must be a whole number of StackType_t words");
@@ -101,6 +82,14 @@ static StaticTask_t s_ota_tcb;
 static TaskHandle_t s_ota_task;
 /* 单槽命令邮箱：写入由 s_upgrading 串行化，常驻任务取件时先清空槽位。 */
 static ota_cmd_mailbox_t s_pending_cmd;
+
+/* Shared OTA worker BLE hooks (registered by ble_ota_init) and polling state.
+ * One static 4 KiB-stack worker executes HTTP OTA commands and, when BLE hooks
+ * are registered, drains the BLE session ring and services its timeout/abort. */
+#define OTA_BLE_POLL_DEFAULT_MS 250u
+static ota_ble_worker_ops_t s_ble_worker_ops;
+static bool s_ble_poll_active;
+static uint32_t s_ble_poll_period_ms = OTA_BLE_POLL_DEFAULT_MS;
 
 /* WS-C: ONE 4 KiB I/O buffer for both OTA phases (was rx[4096] + buf[4096]).
  *
@@ -115,11 +104,9 @@ static ota_cmd_mailbox_t s_pending_cmd;
  * would fault.  It is therefore a static .bss object, never allocated through
  * collector_mem_alloc_pref_psram().
  *
- * Future BLE OTA reuse: GATT writes arrive as arbitrary-size chunks; that
- * path should call ota_write_chunk() (declared in ota_internal.h, same
- * signature/checks) and keep the buffer ownership here -- it must NOT copy
- * the buffer or relocate it to PSRAM.  Promoting the pair to a public
- * begin/write/finish session API is the expected shape when BLE lands. */
+ * BLE OTA reuse: BLE holds the same buffer as its ring (OTA_STAGING_OWNER_BLE)
+ * and drains it via ota_write_chunk() from the shared ota_task worker; it must
+ * never copy/relocate the buffer to PSRAM. */
 #define OTA_IO_CHUNK_BYTES OTA_WRITE_CHUNK_MAX
 _Static_assert(OTA_IO_CHUNK_BYTES == 4096,
                "OTA chunk size is part of the single-buffer memory budget");
@@ -892,10 +879,10 @@ static ota_attempt_result_t ota_try_download(const ota_cmd_t *cmd,
 /* Forward declarations */
 static void ota_task_func(void *pvParameters);
 
-/* 常驻 OTA 任务：首次 ota_start() 创建一次，之后失败/重试都复用同一任务。 */
+/* 常驻 OTA 任务：首次 HTTP/BLE OTA 创建一次，之后失败/重试/BLE 会话都复用同一任务。 */
 static bool ota_task_ensure_started(void)
 {
-    if (s_ota_task != NULL) return true;
+    if (__atomic_load_n(&s_ota_task, __ATOMIC_ACQUIRE) != NULL) return true;
 
     /* 必须同时打最大连续块，只打 free heap 会误导；静态创建后此处不再依赖
      * 堆碎片，保留诊断用于识别回归。 */
@@ -910,10 +897,10 @@ static bool ota_task_ensure_started(void)
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
     /* 静态创建：栈与 TCB 都在 .bss，不从堆分配也不受碎片影响。返回即句柄，
      * 失败为 NULL（与 xTaskCreate 的 pdPASS 语义不同）。 */
-    s_ota_task = xTaskCreateStatic(ota_task_func, "ota_task",
-                                   OTA_TASK_STACK_WORDS, NULL, 5,
-                                   s_ota_stack, &s_ota_tcb);
-    if (s_ota_task == NULL) {
+    TaskHandle_t task = xTaskCreateStatic(ota_task_func, "ota_task",
+                                          OTA_TASK_STACK_WORDS, NULL, 5,
+                                          s_ota_stack, &s_ota_tcb);
+    if (task == NULL) {
         /* 静态分配后理论上不可达；保留失败上报，避免服务器等 30s 超时才重试。 */
         ESP_LOGE(TAG, "Failed to create ota_task (static): need %u bytes .bss "
                       "(this should be unreachable); free=%u largest=%u min_ever=%u (internal)",
@@ -923,7 +910,62 @@ static bool ota_task_ensure_started(void)
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         return false;
     }
+    __atomic_store_n(&s_ota_task, task, __ATOMIC_RELEASE);
     return true;
+}
+
+esp_err_t ota_worker_ensure_started(void)
+{
+    /* Callers are serialized by the existing OTA guards: ota_start() sets
+     * s_upgrading before calling this, and BLE begin() calls it after
+     * ota_local_begin()'s reserved/HTTP-busy check.  Keep the task handle
+     * publish atomic for wake()/poll paths; a future third caller must add a
+     * lock/CAS instead of calling this concurrently. */
+    return ota_task_ensure_started() ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+void ota_worker_wake(void)
+{
+    TaskHandle_t task = __atomic_load_n(&s_ota_task, __ATOMIC_ACQUIRE);
+    if (task != NULL) {
+        xTaskNotifyGive(task);
+    }
+}
+
+void ota_worker_set_ble_ops(const ota_ble_worker_ops_t *ops, uint32_t poll_period_ms)
+{
+    if (ops != NULL && (ops->poll != NULL || ops->abort != NULL)) {
+        s_ble_worker_ops = *ops;
+        s_ble_poll_period_ms = poll_period_ms != 0 ? poll_period_ms
+                                                   : OTA_BLE_POLL_DEFAULT_MS;
+    } else {
+        s_ble_worker_ops.poll = NULL;
+        s_ble_worker_ops.abort = NULL;
+    }
+    s_ble_poll_active = false;
+}
+
+/* Log the shared worker's stack high-water mark.  When called from ota_task
+ * this measures the current task via uxTaskGetStackHighWaterMark(NULL); when
+ * called from a transport task it queries the saved ota_task handle.  Keep the
+ * helper scalar-only (no stack buffers) so it does not perturb the margin. */
+static void ota_log_worker_stack(const char *phase)
+{
+    TaskHandle_t task = __atomic_load_n(&s_ota_task, __ATOMIC_ACQUIRE);
+    UBaseType_t hw_words;
+    if (task == NULL || task == xTaskGetCurrentTaskHandle()) {
+        hw_words = uxTaskGetStackHighWaterMark(NULL);
+    } else {
+        hw_words = uxTaskGetStackHighWaterMark(task);
+    }
+    const size_t high_water_free = (size_t)hw_words * sizeof(StackType_t);
+    const size_t used = high_water_free < (size_t)OTA_TASK_STACK_BYTES
+                            ? (size_t)OTA_TASK_STACK_BYTES - high_water_free
+                            : 0;
+    ESP_LOGI(TAG,
+             "[otamem] ota_task stack high_water=%u bytes remaining (used≈%u, total=%u) phase=%s",
+             (unsigned)high_water_free, (unsigned)used,
+             (unsigned)OTA_TASK_STACK_BYTES, phase != NULL ? phase : "unknown");
 }
 
 /* OTA start function */
@@ -957,7 +999,7 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
              cmd->ota_id, cmd->firmware_url, (unsigned long long)cmd->size_bytes);
 
     /* cmd 通过单槽邮箱交给常驻 ota_task，所有权在写入后归任务所有。 */
-    if (!ota_task_ensure_started()) {
+    if (ota_worker_ensure_started() != ESP_OK) {
         /* Report the failure instead of returning silently: SendOtaCommand()
          * treats no OtaProg as retryable and only fails after 3 attempts.
          * ota_id must still match the persisted replay identity for
@@ -969,22 +1011,15 @@ esp_err_t ota_start(const ota_cmd_t *cmd)
         return ESP_ERR_NO_MEM;
     }
     ota_cmd_mailbox_put(&s_pending_cmd, (ota_cmd_t *)cmd);
-    xTaskNotifyGive(s_ota_task);
+    ota_worker_wake();
     return ESP_OK;
 }
 
-/* OTA task entry point (resident: takes commands from the single-slot mailbox) */
-static void ota_task_func(void *pvParameters)
+/* Process one HTTP OTA command from the single-slot mailbox (shared worker). */
+static void ota_process_http_cmd(ota_cmd_t *cmd)
 {
-    (void)pvParameters;
-
     #define OTA_MAX_RETRIES 3
     static const int retry_delay_s[OTA_MAX_RETRIES] = {0, 2, 4};
-
-    for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        ota_cmd_t *cmd = ota_cmd_mailbox_take(&s_pending_cmd);
-        if (cmd == NULL) continue;
 
         ESP_LOGI(TAG, "=== ota_task_func START ===");
         ESP_LOGI(TAG, "  cmd->ota_id:      '%s'", cmd->ota_id);
@@ -1014,7 +1049,7 @@ static void ota_task_func(void *pvParameters)
             ota_report_progress(cmd->ota_id, 3, 0, pre_error);
             free(cmd);
             __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
-            continue;
+            return;
         }
 
         esp_err_t err = ESP_FAIL;
@@ -1051,7 +1086,7 @@ static void ota_task_func(void *pvParameters)
             free(cmd);
             /* 最后释放占用：新 ota_start 看到空闲时邮箱已空、旧命令已释放。 */
             __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
-            continue;
+            return;
         }
 
         /* 校验通过：设置启动分区前检查原子中止标志（中止不切换启动分区） */
@@ -1061,7 +1096,7 @@ static void ota_task_func(void *pvParameters)
             ota_report_progress(cmd->ota_id, 3, 0, "aborted");
             free(cmd);
             __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
-            continue;
+            return;
         }
 
         /* Validation OK — set boot partition and reboot */
@@ -1072,7 +1107,7 @@ static void ota_task_func(void *pvParameters)
             ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
             free(cmd);
             __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
-            continue;
+            return;
         }
 
         err = esp_ota_set_boot_partition(update_partition);
@@ -1082,7 +1117,7 @@ static void ota_task_func(void *pvParameters)
             ota_report_progress(cmd->ota_id, 3, 0, "Boot partition switch failed");
             free(cmd);
             __atomic_store_n(&s_upgrading, false, __ATOMIC_SEQ_CST);
-            continue;
+            return;
         }
 
         ESP_LOGI(TAG, "Boot partition set to next partition");
@@ -1090,13 +1125,10 @@ static void ota_task_func(void *pvParameters)
          * uxTaskGetStackHighWaterMark 返回的是**累计历史最小剩余**（保守最坏值），
          * 即"离栈溢出最近的时刻还差多少"——这正是选栈大小需要的数。
          *
-         * OTA_TASK_STACK_BYTES 从 16KB 降到 8KB 是照着 IDF 示例抄的量级，从未按
-         * 本固件实测用量论证；继续用这里打印的实测值决定能否进一步收紧。 */
+         * 当前 OTA_TASK_STACK_BYTES=4096（16KB→8KB→4KB，2026-10-05 实测收紧）；
+         * 继续用这里打印的实测值决定能否进一步收紧。 */
+        ota_log_worker_stack("http_commit");
         {
-            UBaseType_t hw = uxTaskGetStackHighWaterMark(NULL);
-            ESP_LOGI(TAG, "[otamem] ota_task stack: total=%u high_water_free=%u used≈%u",
-                     (unsigned)OTA_TASK_STACK_BYTES, (unsigned)(hw * sizeof(StackType_t)),
-                     (unsigned)(OTA_TASK_STACK_BYTES - hw * sizeof(StackType_t)));
             ESP_LOGI(TAG, "[otamem] heap now: free=%u largest=%u min_ever=%u (internal)",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1110,6 +1142,40 @@ static void ota_task_func(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_restart();
         /* esp_restart() 正常不返回；若返回则留在常驻循环等待下一次命令。 */
+}
+
+/* One shared-worker iteration: prefer HTTP mailbox work, otherwise poll BLE. */
+static void ota_worker_step(void)
+{
+    ota_cmd_t *cmd = ota_cmd_mailbox_take(&s_pending_cmd);
+    if (cmd != NULL) {
+        ota_process_http_cmd(cmd);
+        ota_log_worker_stack("http_done");
+        return;
+    }
+    const bool ble_was_active = s_ble_poll_active;
+    ota_ble_worker_ops_t ops = s_ble_worker_ops;
+    if (ops.poll != NULL) {
+        s_ble_poll_active = ops.poll();
+    } else {
+        s_ble_poll_active = false;
+    }
+    if (ble_was_active && !s_ble_poll_active) {
+        ota_log_worker_stack("ble_done");
+    }
+}
+
+/* Resident OTA worker: single static 4 KiB-stack task for HTTP and BLE OTA. */
+static void ota_task_func(void *pvParameters)
+{
+    (void)pvParameters;
+    for (;;) {
+        TickType_t wait = portMAX_DELAY;
+        if (s_ble_worker_ops.poll != NULL && s_ble_poll_active) {
+            wait = pdMS_TO_TICKS(s_ble_poll_period_ms);
+        }
+        (void)ulTaskNotifyTake(pdTRUE, wait);
+        ota_worker_step();
     }
 }
 
@@ -1121,4 +1187,22 @@ bool ota_is_upgrading(void)
 bool ota_http_is_upgrading(void)
 {
     return __atomic_load_n(&s_upgrading, __ATOMIC_SEQ_CST);
+}
+
+void ota_abort_source(ota_source_t source)
+{
+    if (source == OTA_SOURCE_HTTP) {
+        /* Only an active HTTP OTA owns the HTTP abort flag; a BLE session
+         * must never observe or trigger it. */
+        if (__atomic_load_n(&s_upgrading, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&s_abort_requested, true, __ATOMIC_SEQ_CST);
+        }
+        return;
+    }
+    if (source == OTA_SOURCE_BLE) {
+        ota_ble_worker_ops_t ops = s_ble_worker_ops;
+        if (ops.abort != NULL) {
+            ops.abort();
+        }
+    }
 }

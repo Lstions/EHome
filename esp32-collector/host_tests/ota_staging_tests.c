@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,9 +35,21 @@ static int g_failures = 0;
 /* ==================================================================== */
 /* 基础运行期桩                                                        */
 /* ==================================================================== */
+static unsigned g_stack_log_count;
+static char g_last_stack_log[192];
+
 void host_test_log_record(char level, const char *tag, const char *format, ...)
 {
-    (void)level; (void)tag; (void)format;
+    (void)level; (void)tag;
+    char line[192];
+    va_list args;
+    va_start(args, format);
+    (void)vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    if (strstr(line, "ota_task stack high_water") != NULL) {
+        g_stack_log_count++;
+        snprintf(g_last_stack_log, sizeof g_last_stack_log, "%s", line);
+    }
 }
 
 const char *esp_err_to_name(esp_err_t err)
@@ -345,6 +358,21 @@ esp_err_t esp_http_client_cleanup(esp_http_client_handle_t client)
 /* 测试辅助                                                              */
 /* ==================================================================== */
 static uint8_t g_fw[9000];
+static int g_fake_poll_calls;
+static bool g_fake_poll_result;
+static int g_fake_abort_calls;
+
+static bool fake_ble_poll(void)
+{
+    g_fake_poll_calls++;
+    return g_fake_poll_result;
+}
+
+static void fake_ble_abort(void)
+{
+    g_fake_abort_calls++;
+}
+
 static void fill_fw(size_t n)
 {
     for (size_t i = 0; i < n; i++) {
@@ -355,6 +383,21 @@ static void fill_fw(size_t n)
 static void reset_env(void)
 {
     s_staging_owner = OTA_STAGING_OWNER_NONE;
+    s_ota_task = NULL;
+    atomic_store(&s_pending_cmd, NULL);
+    s_ble_worker_ops.poll = NULL;
+    s_ble_worker_ops.abort = NULL;
+    s_ble_poll_active = false;
+    s_ble_poll_period_ms = OTA_BLE_POLL_DEFAULT_MS;
+    s_upgrading = false;
+    s_abort_requested = false;
+    host_task_create_static_calls = 0;
+    host_task_notify_give_calls = 0;
+    g_fake_poll_calls = 0;
+    g_fake_poll_result = false;
+    g_fake_abort_calls = 0;
+    g_stack_log_count = 0;
+    g_last_stack_log[0] = '\0';
     memset(g_flash, 0xFF, sizeof g_flash);
     g_update_exists = true;
     g_ota_open = false;
@@ -711,6 +754,128 @@ static void test_try_download_verify_staging(void)
     CHECK(s_staging_owner == OTA_STAGING_OWNER_NONE, "busy verify staging released");
 }
 
+/* Shared OTA worker: single static-stack ota_task, BLE poll hook and wake. */
+static void test_shared_worker_lifecycle(void)
+{
+    reset_env();
+    CHECK(s_ota_task == NULL, "worker absent before first ensure");
+    ota_worker_wake();
+    CHECK(host_task_notify_give_calls == 0, "wake before worker exists is a no-op");
+    CHECK(ota_worker_ensure_started() == ESP_OK, "worker ensure ok");
+    CHECK(s_ota_task != NULL && host_task_create_static_calls == 1,
+          "worker created once via static xTaskCreateStatic");
+    CHECK(ota_worker_ensure_started() == ESP_OK, "worker ensure idempotent");
+    CHECK(host_task_create_static_calls == 1,
+          "second ensure reuses the single static worker");
+    ota_worker_wake();
+    CHECK(host_task_notify_give_calls == 1, "worker wake notifies ota_task");
+
+    ota_ble_worker_ops_t ops = { .poll = fake_ble_poll, .abort = fake_ble_abort };
+    ota_worker_set_ble_ops(&ops, 0);
+    CHECK(s_ble_worker_ops.poll == fake_ble_poll &&
+          s_ble_worker_ops.abort == fake_ble_abort,
+          "BLE poll/abort hooks registered on shared worker");
+    CHECK(s_ble_poll_period_ms == OTA_BLE_POLL_DEFAULT_MS,
+          "default BLE poll period is 250 ms");
+    g_fake_poll_result = true;
+    ota_worker_step();
+    CHECK(g_fake_poll_calls == 1 && s_ble_poll_active,
+          "worker step invokes BLE poll hook and records active state");
+    g_fake_poll_result = false;
+    ota_worker_step();
+    CHECK(g_fake_poll_calls == 2 && !s_ble_poll_active,
+          "worker step clears active state when BLE poll finishes");
+
+    ota_worker_set_ble_ops(NULL, 0);
+    CHECK(s_ble_worker_ops.poll == NULL && s_ble_worker_ops.abort == NULL &&
+          !s_ble_poll_active,
+          "clearing BLE hooks resets poll state");
+    ota_worker_step();
+    CHECK(g_fake_poll_calls == 2, "no BLE poll after hooks cleared");
+}
+
+/* Source-aware abort: BLE abort never touches HTTP and vice versa. */
+static void test_source_aware_abort(void)
+{
+    reset_env();
+    ota_ble_worker_ops_t ops = { .poll = fake_ble_poll, .abort = fake_ble_abort };
+    ota_worker_set_ble_ops(&ops, 250);
+
+    s_upgrading = true;
+    s_abort_requested = false;
+    ota_abort_source(OTA_SOURCE_BLE);
+    CHECK(g_fake_abort_calls == 1 && !s_abort_requested,
+          "BLE abort does not set HTTP abort flag");
+    CHECK(s_upgrading, "BLE abort does not clear HTTP upgrading guard");
+
+    ota_abort_source(OTA_SOURCE_HTTP);
+    CHECK(s_abort_requested, "HTTP abort sets HTTP abort flag while active");
+    CHECK(g_fake_abort_calls == 1, "HTTP abort does not call BLE abort hook");
+
+    s_abort_requested = false;
+    s_upgrading = false;
+    ota_abort_source(OTA_SOURCE_HTTP);
+    CHECK(!s_abort_requested, "HTTP abort ignored when no HTTP OTA is active");
+    ota_abort_source(OTA_SOURCE_BLE);
+    CHECK(g_fake_abort_calls == 2, "BLE abort still routes to BLE hook only");
+
+    ota_worker_set_ble_ops(NULL, 0);
+    ota_abort_source(OTA_SOURCE_BLE);
+    CHECK(g_fake_abort_calls == 2, "BLE abort without registered hook is a no-op");
+}
+
+/* HTTP/BLE mutual exclusion preserved through the shared worker guards. */
+static void test_http_ble_mutex(void)
+{
+    reset_env();
+    ota_cmd_t *cmd = (ota_cmd_t *)calloc(1, sizeof *cmd);
+    CHECK(cmd != NULL, "allocate OtaCmd fixture");
+    fill_cmd(cmd, 1024);
+    g_local_active = true;
+    CHECK(ota_start(cmd) == ESP_ERR_INVALID_STATE,
+          "HTTP OTA rejected while BLE OTA active");
+    CHECK(!s_upgrading, "failed HTTP start clears the HTTP guard");
+    CHECK(g_local_active, "BLE active state preserved after HTTP rejection");
+    CHECK(ota_is_upgrading(), "ota_is_upgrading reflects active BLE OTA");
+    g_local_active = false;
+    CHECK(!ota_is_upgrading(), "no OTA active after BLE clears");
+}
+
+/* Shared worker stack high-water logging for BLE end and HTTP failure paths. */
+static void test_worker_stack_watermark_logging(void)
+{
+    reset_env();
+    ota_ble_worker_ops_t ops = { .poll = fake_ble_poll, .abort = fake_ble_abort };
+    ota_worker_set_ble_ops(&ops, 250);
+    CHECK(ota_worker_ensure_started() == ESP_OK, "worker for stack log");
+    g_fake_poll_result = true;
+    ota_worker_step();
+    CHECK(g_stack_log_count == 0, "no end log while BLE poll remains active");
+    g_fake_poll_result = false;
+    ota_worker_step();
+    CHECK(g_stack_log_count == 1 &&
+          strstr(g_last_stack_log, "ota_task stack high_water=") != NULL &&
+          strstr(g_last_stack_log, "bytes remaining") != NULL &&
+          strstr(g_last_stack_log, "phase=ble_done") != NULL,
+          "BLE session end logs ota_task high-water with remaining bytes");
+    ota_worker_set_ble_ops(NULL, 0);
+
+    /* Deterministic HTTP pre-download failure must still log after the worker
+     * returns from command processing. */
+    reset_env();
+    CHECK(ota_worker_ensure_started() == ESP_OK, "worker for HTTP log");
+    ota_cmd_t *cmd = (ota_cmd_t *)calloc(1, sizeof *cmd);
+    CHECK(cmd != NULL, "allocate failing HTTP command");
+    snprintf(cmd->ota_id, sizeof cmd->ota_id, "ota-fail");
+    snprintf(cmd->firmware_url, sizeof cmd->firmware_url, "http://example.test/fw.bin");
+    cmd->size_bytes = 1024; /* empty checksum -> deterministic pre-download reject */
+    ota_cmd_mailbox_put(&s_pending_cmd, cmd);
+    ota_worker_step();
+    CHECK(g_stack_log_count == 1 &&
+          strstr(g_last_stack_log, "phase=http_done") != NULL,
+          "HTTP failure path logs ota_task high-water after processing");
+}
+
 int main(void)
 {
     test_staging_api();
@@ -718,6 +883,10 @@ int main(void)
     test_http_download_staging();
     test_https_download_staging();
     test_try_download_verify_staging();
+    test_shared_worker_lifecycle();
+    test_source_aware_abort();
+    test_http_ble_mutex();
+    test_worker_stack_watermark_logging();
     if (g_failures != 0) {
         printf("ota_staging_tests: %d failure(s)\n", g_failures);
         return 1;

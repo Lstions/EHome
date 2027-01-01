@@ -1,15 +1,15 @@
 /**
  * @file ble_ota.h
- * @brief BLE 本地固件升级会话：8 KB 环形队列 + 独立 Flash 写入任务
- *        （方案 §6.6）
+ * @brief BLE 本地固件升级会话：共享 4 KB OTA staging 环 + 复用 OTA 单 worker
+ *        （方案 §6.6 / R4.2）
  *
  * 线程/入口约定：
  *   - begin/finish/abort/status/active 可由 BLE 命令 worker 调用；
  *   - push 由 NimBLE host 任务的 BULK 写回调调用，只做校验 + 拷贝入队，
  *     不等待 Flash 操作；
  *   - abort 可在任意任务调用（含 NimBLE host 断开/新连接事件）：只更新
- *     状态并置中止请求，Flash 句柄清理由写入任务/下次 begin/finish 在
- *     IO 锁内完成，不阻塞 host；
+ *     状态并置中止请求，Flash 句柄清理由共享 OTA worker/下次 begin/finish 在
+ *     IO 锁内完成，不阻塞 host；且只作用于 BLE 会话，不影响 HTTP OTA；
  *   - 无数据超时：begin/每次成功 push 刷新时间戳，超过
  *     CONFIG_EHOME_BLE_OTA_IDLE_TIMEOUT_MS（默认 15 s）由写入任务判失败。
  *
@@ -79,7 +79,8 @@ typedef struct {
 } ble_ota_status_t;
 
 /**
- * @brief 初始化本地 OTA 会话层：分配内部 RAM 环形队列并创建写入任务。
+ * @brief 初始化本地 OTA 会话层：只初始化锁/状态并向共享 OTA worker 注册
+ *        BLE 轮询/中止钩子；不分配队列、不创建独立任务（首次 begin 懒启动）。
  * @return ESP_OK；ESP_ERR_INVALID_STATE（重复 init）；ESP_ERR_NO_MEM；
  *         ESP_ERR_INVALID_ARG（队列 < 窗口等配置非法）。
  */
