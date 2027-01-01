@@ -1,10 +1,11 @@
-# ble_mgr — BLE 本地管理传输层（方案 v0.2 §6.2/§6.3）
+# ble_service — BLE 本地管理（R4.3 合并 ble_mgr/ble_proto/ble_auth/device_provisioning）
 
-本组件是 BLE 栈中**唯一**直接依赖 NimBLE 的部分；协议/鉴权分别在
-`components/ble_proto` 与 `components/ble_auth`（均可宿主编译、有 host tests）。
-`ble_mgr` 只做 NimBLE 胶水，因此**不参与 host_tests**（依赖 NimBLE 头与
-esp_timer/esp_log）；其可判定逻辑（分片、鉴权门控、命令分发、响应分片工具）
-已被 `host_tests/ble_proto_tests.c` 与 `host_tests/ble_auth_tests.c` 覆盖。
+本组件是 BLE 栈中**唯一**直接依赖 NimBLE 的部分：`ble_service.c`（原 `ble_mgr.c`，
+保留 `ble_mgr_*` API 兼容）做 NimBLE 胶水，`ble_worker.c` 做命令队列/任务；
+协议/鉴权/配网纯逻辑文件（`ble_proto.c`、`ble_auth*.c`、`device_provisioning.c`）
+与纯逻辑 TX 固定池（`tx_pool.c`）保留在组件内，可宿主编译并有 host tests
+（`host_tests/ble_proto_tests.c`、`ble_auth_tests.c`、`ble_auth_key_store_tests.c`、
+`device_provisioning_tests.c`）。
 
 ## GATT 服务（固定 UUID）
 
@@ -29,15 +30,20 @@ esp_timer/esp_log）；其可判定逻辑（分片、鉴权门控、命令分发
 
 ## 线程模型（连接可靠性优化）
 
-- `ble_mgr.c`：GATT 写回调只 `memcpy` + 非阻塞入队 `ble_worker`，立即返回，让
+- `ble_service.c`（原 `ble_mgr.c`）：GATT 写回调只 `memcpy` + 非阻塞入队 `ble_worker`，立即返回，让
   ATT Write Response 先发出；不调用 `ble_proto_*`。
 - `ble_worker.c`：独立任务（栈 8192、队列 4，均可 Kconfig 配置；栈已为配网 PSA/NVS 路径提高），单 FIFO 顺序处理
   `FRAGMENT` / `CONNECT` / `DISCONNECT` / `RESET`；所有 `ble_proto_*` 运行时调用只在
   此任务。事件与响应帧携带连接代号（generation），丢弃旧连接的分片/响应。
-- 响应 TX：worker 的 emit 把完整响应帧拷入 TX 队列（深度 4），用 `ble_npl_event`
-  投递到 NimBLE host 事件队列（`ble_hs_evq_get()`）；host 任务在写响应之后按 MTU
-  分片 `ble_gatts_notify_custom()`。`ENOMEM`/`EBUSY` 时保留未发分片，用
-  `ble_npl_callout` 20 ms 后重试（最多 50 次）；断连/代号变化/未订阅立即丢弃并记日志。
+- 响应 TX（R4.3 固定槽池，替代每响应 malloc/free）：init 时一次性 `heap_caps_malloc`
+  内部堆分配 `CONFIG_EHOME_BLE_TX_POOL_SLOTS` 个槽（默认 3，约 3.1 KB；不进入 .bss），
+  每槽 = generation(4B)+conn_handle(2B)+len(2B)+BLE_PROTO_MAX_TX(1024B)=1032 B；init
+  失败路径释放，成功 init 后常驻至复位（无独立 deinit 接口）。worker 的 emit 从池取空槽拷贝完整响应帧，TX 队列只存槽索引，用
+  `ble_npl_event` 投递到 NimBLE host 事件队列（`ble_hs_evq_get()`）；host 任务在写响应
+  之后按 MTU 分片 `ble_gatts_notify_custom()`。`ENOMEM`/`EBUSY` 时保留未发分片（槽不释放），
+  用 `ble_npl_callout` 20 ms 后重试（最多 50 次）；完成/失败/断连/复位/未订阅时归还槽位并
+  记日志；池满丢弃新响应（计数 full_drops + 日志，不阻塞）；eventq 不可用时在入队前丢弃，
+  不会滞留槽位。
 - 日志标签：`ble_mgr`（连接/广播/MTU/TX/丢弃原因）、`ble_worker`（命令开始/结束与耗时、
   队列满、陈旧事件丢弃）。
 
@@ -61,7 +67,7 @@ BLE/NimBLE Kconfig 的单一来源是上述片段，不在本 README 重复维�
 - `CONFIG_EHOME_BLE_MGR_WORKER_STACK_SIZE` = 8192
 - `CONFIG_EHOME_BLE_MGR_WORKER_QUEUE_DEPTH` = 4
 - `CONFIG_EHOME_BLE_MGR_WORKER_PRIORITY` = 5
-- `CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH` = 4
+- `CONFIG_EHOME_BLE_TX_POOL_SLOTS` = 3（范围 2–8；TX 队列深度与槽数一致）
 
 未开启 `CONFIG_EHOME_BLE_ENABLED` 时本组件是空组件，不编译/不链接；总开关打开但 NimBLE 外设/广播/GATT server 角色未启用时仍可编译，但 `ble_mgr_init()` 返回 `ESP_ERR_NOT_SUPPORTED`（stub 分支），不会静默假装可用。
 
@@ -74,7 +80,7 @@ BLE/NimBLE Kconfig 的单一来源是上述片段，不在本 README 重复维�
 4. 构造 `ble_mgr_config_t`，调用 `ble_mgr_init(&cfg)`（不启动 host 任务）；
 5. `ble_mgr_start()`（启动 NimBLE host 任务；sync 后自动开始广播）。
 
-`main/CMakeLists.txt` 在 `CONFIG_EHOME_BLE_ENABLED=y` 时接入 `ble_mgr`/`ble_ota`（以及 ops 用到的 `link_cfg`、`wifi_mgr` 等）依赖，当前仓库已完成接线；关闭时 `main.c` 的 BLE 段与对应组件都不编译。
+`main/CMakeLists.txt` 在 `CONFIG_EHOME_BLE_ENABLED=y` 时接入 `ble_service`/`ble_ota`（以及 ops 用到的 `link_cfg`、`wifi_mgr` 等）依赖，当前仓库已完成接线；关闭时 `main.c` 的 BLE 段与对应组件都不编译。
 
 ### 鉴权密钥 provider
 
@@ -120,6 +126,6 @@ ble_auth_key 时 BLE 会回 `no_key`，且 `device_unprovisioned` 回调为 true
 ## 构建/测试
 
 - Host：`cmake -S host_tests -B /tmp/eh-host && cmake --build /tmp/eh-host -j && ctest --test-dir /tmp/eh-host -R 'ble_'`
-  （`ble_auth_tests`、`ble_proto_tests`；`ble_mgr` 不在 host 构建内）。
+  （`ble_auth_tests`、`ble_proto_tests`（含 `tx_pool.c` 取还/满/并发/断开用例）、`ble_auth_key_store_tests`、`device_provisioning_tests`；NimBLE 胶水 `ble_service.c`/`ble_worker.c` 不在 host 构建内）。
 - IDF：本组件随固件构建；`ble_auth_esp.c` 使用 Mbed TLS 4.x 私有 SHA-256，需在
   include 前定义 `MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS`（已处理）。

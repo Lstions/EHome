@@ -1,6 +1,6 @@
 /* ble_auth_tests.c —— BLE 本地管理鉴权的**握手语义**（方案 v0.2 §6.2 / §9.3）
  *
- * 被测对象：components/ble_auth/ble_auth.c + ble_auth_simple.c
+ * 被测对象：components/ble_service/ble_auth.c + ble_auth_simple.c
  * （ble_auth_esp.c 只在设备侧编译 —— 它 include mbedtls；密码学原语的正确性
  *  由本文件里独立的 SHA-256/HMAC 实现 + RFC 4231 向量交叉验证）。
  *

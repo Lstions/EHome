@@ -67,12 +67,17 @@ menu "EHome BLE local management"
         help
             FreeRTOS priority of the BLE worker task.
 
-    config EHOME_BLE_MGR_TX_QUEUE_DEPTH
-        int "BLE response TX queue depth"
+    config EHOME_BLE_TX_POOL_SLOTS
+        int "BLE TX response fixed pool slots"
         range 2 8
-        default 4
+        default 3
         help
-            Number of complete response frames buffered between the worker and
-            the NimBLE host task before responses are dropped with a warning.
+            Number of fixed TX response slots allocated once from internal RAM
+            at BLE init (and freed on release). Each slot holds generation (4 B),
+            conn_handle (2 B), len (2 B) and BLE_PROTO_MAX_TX (1024 B) = 1032 B;
+            default 3 is about 3.1 KB steady-state heap. Replaces the old
+            per-response malloc/free. The TX queue stores slot indices only; when
+            all slots are busy, new responses are dropped (logged and counted)
+            without blocking the worker.
 
 endmenu

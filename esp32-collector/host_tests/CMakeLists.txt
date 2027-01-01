@@ -1813,14 +1813,14 @@ add_test(NAME device_op_wiring_tests COMMAND device_op_wiring_tests)
 # 的独立 SHA-256/HMAC 实现交叉验证握手字节。
 add_executable(ble_auth_tests
     ble_auth_tests.c
-    ../components/ble_auth/ble_auth.c
-    ../components/ble_auth/ble_auth_simple.c
-    ../components/ble_auth/ble_auth_session.c
-    ../components/ble_auth/ble_auth_key.c
+    ../components/ble_service/ble_auth.c
+    ../components/ble_service/ble_auth_simple.c
+    ../components/ble_service/ble_auth_session.c
+    ../components/ble_service/ble_auth_key.c
 )
 target_include_directories(ble_auth_tests PRIVATE
     stubs
-    ../components/ble_auth
+    ../components/ble_service/include
 )
 target_compile_options(ble_auth_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ble_auth_tests COMMAND ble_auth_tests)
@@ -1843,22 +1843,25 @@ add_test(NAME link_cfg_tests COMMAND link_cfg_tests)
 # ---- BLE 本地管理命令协议（方案 v0.2 §6.3 / §9.3）----
 # 被测：ble_proto.c（分片重组 + 鉴权门控 + 命令分发），真实 ble_auth.c /
 # ble_auth_simple.c 做握手，真实 frame_codec.c 做 TLV 编解码。
-# ble_mgr 依赖 NimBLE（仅 IDF），不在 host_tests 内编译。
+# ble_service 的 NimBLE/IDF 胶水（ble_service.c/ble_worker.c）不在 host_tests 内编译；
+# 纯逻辑 tx_pool.c 与协议/鉴权一起在宿主测试中验证。
 add_executable(ble_proto_tests
     ble_proto_tests.c
-    ../components/ble_proto/ble_proto.c
-    ../components/ble_auth/ble_auth.c
-    ../components/ble_auth/ble_auth_simple.c
-    ../components/ble_auth/ble_auth_session.c
+    ../components/ble_service/ble_proto.c
+    ../components/ble_service/ble_auth.c
+    ../components/ble_service/ble_auth_simple.c
+    ../components/ble_service/ble_auth_session.c
+    ../components/ble_service/tx_pool.c
     ../components/frame/frame_codec.c
 )
 target_include_directories(ble_proto_tests PRIVATE
     stubs
-    ../components/ble_proto
-    ../components/ble_auth
+    ../components/ble_service/include
     ../components/frame
 )
+target_compile_definitions(ble_proto_tests PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(ble_proto_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ble_proto_tests PRIVATE pthread)
 add_test(NAME ble_proto_tests COMMAND ble_proto_tests)
 
 # ---- 设备链路 PSK 加密 NVS 存储 + 40B blob codec ----
@@ -1877,11 +1880,11 @@ add_test(NAME link_psk_tests COMMAND link_psk_tests)
 # ---- BLE 鉴权密钥加密 NVS 存储 + 24B blob codec ----
 add_executable(ble_auth_key_store_tests
     ble_auth_key_store_tests.c
-    ../components/ble_auth/ble_auth_key_store.c
+    ../components/ble_service/ble_auth_key_store.c
 )
 target_include_directories(ble_auth_key_store_tests PRIVATE
     stubs
-    ../components/ble_auth
+    ../components/ble_service/include
 )
 target_compile_options(ble_auth_key_store_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME ble_auth_key_store_tests COMMAND ble_auth_key_store_tests)
@@ -1889,13 +1892,13 @@ add_test(NAME ble_auth_key_store_tests COMMAND ble_auth_key_store_tests)
 # ---- 蓝牙配网内层 TLV 解析 / 校验 / 顺序落盘 ----
 add_executable(device_provisioning_tests
     device_provisioning_tests.c
-    ../components/device_provisioning/device_provisioning.c
+    ../components/ble_service/device_provisioning.c
     ../components/link_cfg/link_cfg_codec.c
     ../components/frame/frame_codec.c
 )
 target_include_directories(device_provisioning_tests PRIVATE
     stubs
-    ../components/device_provisioning/include
+    ../components/ble_service/include
     ../components/link_cfg/include
     ../components/frame
 )

@@ -55,7 +55,7 @@ EXEMPT = {
         "门控之外的 #else 分支是**纯空实现**（只有 (void)label 与 return false），"
         "没有任何判定逻辑可供宿主测试；且它是**诊断镜像专用**（默认 OFF），"
         "不进交付配置 ⇒ 不存在『用空实现冒充已验证』的风险面。",
-    "components/ble_mgr/ble_mgr.c":
+    "components/ble_service/ble_service.c":
         "BLE 传输层（方案 v0.2 §6.2/§6.3）：直接 #include NimBLE 头"
         "（host/ble_hs.h、host/ble_gap.h、host/ble_gatt.h、nimble/nimble_port*.h、"
         "services/gap|gatt/...）与 esp_timer/esp_log，宿主机没有 NimBLE。"
@@ -63,21 +63,21 @@ EXEMPT = {
         "所有可判定的逻辑都在可宿主测试的层：协议/分片重组/鉴权门控在 "
         "ble_proto.c（host_tests/ble_proto_tests.c），响应分片工具 "
         "ble_proto_frag_iter_* 也在同一宿主用例里锁定，鉴权在 ble_auth_simple.c"
-        "（host_tests/ble_auth_tests.c）。",
-    "components/ble_mgr/ble_worker.c":
+        "（host_tests/ble_auth_tests.c），TX 固定槽池在 tx_pool.c（同用例覆盖取还/满/并发/断开）。",
+    "components/ble_service/ble_worker.c":
         "BLE 命令 worker（连接可靠性优化 2026-12-17）：直接 #include FreeRTOS "
         "task/semaphore/queue 与 esp_log/esp_timer，依赖 IDF/NimBLE 运行时；"
         "它的协议处理逻辑全部下沉到可宿主测试的 ble_proto.c（host_tests/ble_proto_tests.c）"
         "与 ble_auth_simple.c（host_tests/ble_auth_tests.c），本文件只做队列/任务/"
         "generation 调度。",
-    "components/ble_auth/ble_auth_prov_esp.c":
+    "components/ble_service/ble_auth_prov_esp.c":
         "未配置态配网密码学原语（PSA API：ECDH P-256 / AES-256-GCM）：直接 #include "
         "psa/crypto.h（Mbed TLS 4.x tf-psa-crypto）与 esp_err.h，宿主无 PSA 运行库；"
         "本文件只做 PSA 调用胶水。所有可判定的派生/协议逻辑都在可宿主测试的层："
         "HKDF/HMAC/AAD 在 ble_auth_session.c（host_tests/ble_auth_tests.c 用 Python "
         "锚点向量交叉验证），0x16/0x17 门控在 ble_proto.c（ble_proto_tests.c），"
         "内层 TLV/校验/落盘顺序在 device_provisioning.c（device_provisioning_tests.c）。",
-    "components/ble_auth/ble_auth_esp.c":
+    "components/ble_service/ble_auth_esp.c":
         "设备侧密码学 provider：直接 #include esp_random.h 与 "
         "mbedtls/private/sha256.h（Mbed TLS 4.x 私有 SHA-256），宿主机无 IDF/mbedtls；"
         "它只提供 HMAC-SHA256 与硬件随机数原语。握手逻辑在 ble_auth_simple.c"

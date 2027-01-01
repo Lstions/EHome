@@ -1,6 +1,6 @@
 /* ble_proto_tests.c —— BLE 本地管理命令协议（方案 v0.2 §6.3 / §9.3）
  *
- * 被测对象：components/ble_proto/ble_proto.c（+ ble_auth.c / ble_auth_simple.c
+ * 被测对象：components/ble_service/ble_proto.c（+ ble_auth.c / ble_auth_simple.c
  * 做真实握手，+ frame_codec.c 做真实 TLV 编解码）。
  *
  * 覆盖：
@@ -13,6 +13,8 @@
  *      SET_LINK_CFG/REBOOT/FACTORY_RESET 的字段号、状态码、错误码、
  *      参数校验与 ops 调用；
  *   5. 响应分片工具 ble_proto_frag_iter_*：FIRST/LAST/offset/seq/total 不变式。
+ *   6. TX 固定槽池（R4.3 tx_pool.c）：取还/池满丢弃计数/非法与重复释放/
+ *      断开 flush/重试期间持有/并发 acquire-release（pthread）。
  *
  * 所有"期望值"都从线上字节反解（frame_decoder），不信任实现内部结构。
  */
@@ -21,12 +23,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "ble_proto.h"
 #include "ble_auth.h"
 #include "ble_test_crypto.h"
 #include "esp_err.h"
 #include "frame_codec.h"
+#include "tx_pool.h"
 
 static int s_failures = 0;
 #define CHECK(cond, ...)                                                     \
@@ -2506,6 +2510,230 @@ static void test_frag_iter(void)
 /* main                                                                  */
 /* ==================================================================== */
 
+/* ==================================================================== */
+/* TX 固定槽池（R4.3 tx_pool.c）                                          */
+/* ==================================================================== */
+
+static union {
+    uint64_t align;
+    uint8_t bytes[4096];
+} s_tx_pool_storage;
+
+static void test_pool_lock_fn(void *ctx)
+{
+    (void)pthread_mutex_lock((pthread_mutex_t *)ctx);
+}
+
+static void test_pool_unlock_fn(void *ctx)
+{
+    (void)pthread_mutex_unlock((pthread_mutex_t *)ctx);
+}
+
+static void test_tx_pool_basic(void)
+{
+    const size_t need = ble_tx_pool_bytes(3);
+    CHECK(need > 0 && need <= sizeof(s_tx_pool_storage.bytes),
+          "ble_tx_pool_bytes(3)=%u", (unsigned)need);
+    ble_tx_pool_t *pool = ble_tx_pool_init(s_tx_pool_storage.bytes,
+                                           sizeof(s_tx_pool_storage.bytes), 3, NULL);
+    CHECK(pool != NULL, "tx pool init failed");
+    if (pool == NULL) {
+        return;
+    }
+    CHECK(ble_tx_pool_free_count(pool) == 3, "initial free count");
+    uint8_t idx[3] = {0};
+    ble_tx_slot_t *slot[3] = {NULL, NULL, NULL};
+    for (int i = 0; i < 3; i++) {
+        slot[i] = ble_tx_pool_acquire(pool, &idx[i]);
+        CHECK(slot[i] != NULL, "acquire slot %d", i);
+        if (slot[i] == NULL) {
+            return;
+        }
+        CHECK(idx[i] < 3, "idx %u out of range", (unsigned)idx[i]);
+        slot[i]->generation = (uint32_t)(0x100u + (uint32_t)i);
+        slot[i]->conn_handle = (uint16_t)(i + 1);
+        slot[i]->len = 2;
+        slot[i]->data[0] = 0x80;
+        slot[i]->data[1] = (uint8_t)i;
+    }
+    CHECK(ble_tx_pool_free_count(pool) == 0, "pool should be full");
+    uint8_t extra = BLE_TX_POOL_INVALID_IDX;
+    CHECK(ble_tx_pool_acquire(pool, &extra) == NULL, "full pool must return NULL");
+    ble_tx_pool_stats_t st;
+    ble_tx_pool_get_stats(pool, &st);
+    CHECK(st.acquired == 3 && st.full_drops == 1 && st.max_used == 3,
+          "stats acquired=%u full=%u max=%u", (unsigned)st.acquired,
+          (unsigned)st.full_drops, (unsigned)st.max_used);
+    CHECK(!ble_tx_pool_release(pool, 9), "invalid idx release must fail");
+    CHECK(ble_tx_pool_release(pool, idx[0]), "release idx0 failed");
+    CHECK(!ble_tx_pool_release(pool, idx[0]), "double release must fail");
+    ble_tx_pool_get_stats(pool, &st);
+    CHECK(st.released == 1 && st.double_releases == 1 && st.invalid_ops == 1,
+          "stats released=%u double=%u invalid=%u", (unsigned)st.released,
+          (unsigned)st.double_releases, (unsigned)st.invalid_ops);
+    uint8_t ridx = BLE_TX_POOL_INVALID_IDX;
+    ble_tx_slot_t *reused = ble_tx_pool_acquire(pool, &ridx);
+    CHECK(reused != NULL && ridx == idx[0], "lowest free slot should be reused");
+    CHECK(reused != NULL && reused->generation == 0 && reused->len == 0 &&
+          reused->conn_handle == 0, "reused slot header must be cleared");
+    CHECK(ble_tx_pool_slot(pool, 0) != NULL && ble_tx_pool_slot(pool, 3) == NULL,
+          "slot helper bounds");
+    CHECK(ble_tx_pool_release(pool, ridx), "release reused slot failed");
+    CHECK(ble_tx_pool_release(pool, idx[1]), "release idx1 failed");
+    CHECK(ble_tx_pool_release(pool, idx[2]), "release idx2 failed");
+    CHECK(ble_tx_pool_free_count(pool) == 3, "pool should be free again");
+    CHECK(ble_tx_pool_init(NULL, 4096, 3, NULL) == NULL, "NULL mem must fail");
+    CHECK(ble_tx_pool_init(s_tx_pool_storage.bytes, 4096, 0, NULL) == NULL,
+          "0 slots must fail");
+    CHECK(ble_tx_pool_init(s_tx_pool_storage.bytes, 4096, 9, NULL) == NULL,
+          ">8 slots must fail");
+    CHECK(ble_tx_pool_init(s_tx_pool_storage.bytes, 16, 3, NULL) == NULL,
+          "small buffer must fail");
+    ble_tx_pool_lock_t bad_lock = {test_pool_lock_fn, NULL, NULL};
+    CHECK(ble_tx_pool_init(s_tx_pool_storage.bytes, 4096, 3, &bad_lock) == NULL,
+          "half lock callbacks must fail");
+    CHECK(ble_tx_pool_bytes(0) == 0 && ble_tx_pool_bytes(9) == 0,
+          "ble_tx_pool_bytes range");
+    ble_tx_pool_stats_t zero;
+    ble_tx_pool_get_stats(NULL, &zero);
+    CHECK(zero.acquired == 0 && zero.released == 0, "NULL stats must be zero");
+    CHECK(!ble_tx_pool_release(NULL, 0), "NULL pool release must fail");
+}
+
+static void test_tx_pool_disconnect_retry(void)
+{
+    ble_tx_pool_t *pool = ble_tx_pool_init(s_tx_pool_storage.bytes,
+                                           sizeof(s_tx_pool_storage.bytes), 3, NULL);
+    CHECK(pool != NULL, "tx pool re-init failed");
+    if (pool == NULL) {
+        return;
+    }
+    uint8_t idx[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        CHECK(ble_tx_pool_acquire(pool, &idx[i]) != NULL, "acquire for drain %d", i);
+    }
+    /* Held active slot during notify retries: no release, no extra acquire must succeed. */
+    ble_tx_pool_stats_t before;
+    ble_tx_pool_get_stats(pool, &before);
+    for (int retry = 0; retry < 5; retry++) {
+        uint8_t tmp = BLE_TX_POOL_INVALID_IDX;
+        CHECK(ble_tx_pool_acquire(pool, &tmp) == NULL, "retry %d pool still full", retry);
+    }
+    ble_tx_pool_stats_t after;
+    ble_tx_pool_get_stats(pool, &after);
+    CHECK(after.acquired == before.acquired && after.released == before.released,
+          "retry loop must not change ownership");
+    CHECK(after.full_drops == before.full_drops + 5, "full drops counted per retry");
+    /* Disconnect flush: drop queued frames (idx1/idx2) then active slot idx0. */
+    CHECK(ble_tx_pool_release(pool, idx[2]), "flush queued idx2");
+    CHECK(ble_tx_pool_release(pool, idx[1]), "flush queued idx1");
+    CHECK(ble_tx_pool_release(pool, idx[0]), "flush active idx0");
+    CHECK(ble_tx_pool_free_count(pool) == 3, "all slots free after disconnect flush");
+    CHECK(!ble_tx_pool_release(pool, idx[0]), "duplicate flush must be rejected");
+    /* Reacquire after flush: all indices distinct, then release all. */
+    uint32_t seen = 0;
+    uint8_t nidx[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        CHECK(ble_tx_pool_acquire(pool, &nidx[i]) != NULL, "reacquire %d", i);
+        CHECK(nidx[i] < 3 && (seen & (1u << nidx[i])) == 0, "distinct idx after flush");
+        seen |= 1u << nidx[i];
+    }
+    for (int i = 0; i < 3; i++) {
+        CHECK(ble_tx_pool_release(pool, nidx[i]), "release reacquired %d", i);
+    }
+    CHECK(ble_tx_pool_free_count(pool) == 3, "free after flush/reacquire");
+}
+
+typedef struct {
+    ble_tx_pool_t *pool;
+    int tid;
+    int loops;
+    int acquired;
+    int errors;
+} tx_pool_thread_arg_t;
+
+static void *tx_pool_thread_main(void *arg)
+{
+    tx_pool_thread_arg_t *a = (tx_pool_thread_arg_t *)arg;
+    for (int i = 0; i < a->loops; i++) {
+        uint8_t idx = BLE_TX_POOL_INVALID_IDX;
+        ble_tx_slot_t *slot = ble_tx_pool_acquire(a->pool, &idx);
+        if (slot == NULL) {
+            continue;
+        }
+        const uint32_t mark = 0x1000u + (uint32_t)a->tid;
+        slot->generation = mark;
+        slot->len = 1;
+        slot->data[0] = (uint8_t)(mark & 0x7fu);
+        for (volatile int spin = 0; spin < 200; spin++) {
+        }
+        if (slot->generation != mark || slot->len != 1 ||
+            slot->data[0] != (uint8_t)(mark & 0x7fu)) {
+            a->errors++;
+        }
+        if (!ble_tx_pool_release(a->pool, idx)) {
+            a->errors++;
+        }
+        a->acquired++;
+    }
+    return NULL;
+}
+
+static void test_tx_pool_concurrency(void)
+{
+    pthread_mutex_t mu;
+    CHECK(pthread_mutex_init(&mu, NULL) == 0, "pthread_mutex_init");
+    ble_tx_pool_lock_t lock = {test_pool_lock_fn, test_pool_unlock_fn, &mu};
+    ble_tx_pool_t *pool = ble_tx_pool_init(s_tx_pool_storage.bytes,
+                                           sizeof(s_tx_pool_storage.bytes), 3, &lock);
+    CHECK(pool != NULL, "tx pool init with lock failed");
+    if (pool == NULL) {
+        (void)pthread_mutex_destroy(&mu);
+        return;
+    }
+    enum { THREADS = 4, LOOPS = 400 };
+    pthread_t th[THREADS];
+    tx_pool_thread_arg_t args[THREADS];
+    int created = 0;
+    for (int i = 0; i < THREADS; i++) {
+        args[i].pool = pool;
+        args[i].tid = i;
+        args[i].loops = LOOPS;
+        args[i].acquired = 0;
+        args[i].errors = 0;
+        if (pthread_create(&th[i], NULL, tx_pool_thread_main, &args[i]) == 0) {
+            created++;
+        } else {
+            CHECK(false, "pthread_create %d failed", i);
+            args[i].loops = 0;
+        }
+    }
+    for (int i = 0; i < THREADS; i++) {
+        if (i < created) {
+            (void)pthread_join(th[i], NULL);
+        }
+    }
+    int total_acquired = 0;
+    int total_errors = 0;
+    for (int i = 0; i < THREADS; i++) {
+        total_acquired += args[i].acquired;
+        total_errors += args[i].errors;
+    }
+    ble_tx_pool_stats_t st;
+    ble_tx_pool_get_stats(pool, &st);
+    CHECK(total_errors == 0, "concurrent slot ownership errors=%d", total_errors);
+    CHECK(total_acquired > 0, "no successful concurrent acquires");
+    CHECK(st.acquired == (uint32_t)total_acquired &&
+          st.released == (uint32_t)total_acquired,
+          "stats acquired=%u released=%u thread_acquired=%d",
+          (unsigned)st.acquired, (unsigned)st.released, total_acquired);
+    CHECK(st.double_releases == 0 && st.invalid_ops == 0,
+          "unexpected double/invalid releases");
+    CHECK(st.max_used <= 3, "max_used=%u > slots", (unsigned)st.max_used);
+    CHECK(ble_tx_pool_free_count(pool) == 3, "pool leaked slots after concurrency");
+    (void)pthread_mutex_destroy(&mu);
+}
+
 int main(void)
 {
     printf("ble_proto_tests: start\n");
@@ -2540,6 +2768,9 @@ int main(void)
     test_ota_commands();
     test_small_mtu_reassembly();
     test_frag_iter();
+    test_tx_pool_basic();
+    test_tx_pool_disconnect_retry();
+    test_tx_pool_concurrency();
 
     if (s_failures == 0) {
         printf("ble_proto_tests: all checks passed\n");

@@ -1,7 +1,7 @@
 /*
  * ble_auth_key_store_tests.c — ble_auth_key 加密 NVS 存储（24 B blob）与编解码
  *
- * 被测：components/ble_auth/ble_auth_key_store.c（NVS 桩仿 link_cfg_tests）。
+ * 被测：components/ble_service/ble_auth_key_store.c（NVS 桩仿 link_cfg_tests）。
  */
 #include <stdbool.h>
 #include <stdint.h>

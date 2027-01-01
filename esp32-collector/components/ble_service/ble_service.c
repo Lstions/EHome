@@ -1,6 +1,7 @@
 /**
- * @file ble_mgr.c
- * @brief NimBLE 外设实现：广播 + EHome 本地管理 GATT 服务 + 异步 TX（host 事件队列）
+ * @file ble_service.c
+ * @brief Merged BLE service (R4.3): NimBLE peripheral/GATT/advertising + worker +
+ *        protocol/auth/provisioning pure logic + fixed TX response pool.
  *
  * 线程模型（方案 docs/计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md §6.7）：
  *  - GATT 写回调（host 任务）只把分片拷进 ble_worker 队列并立即返回，让 ATT
@@ -28,6 +29,8 @@
 
 #include "ble_mgr.h"
 #include "ble_worker.h"
+#include "ble_service.h"
+#include "tx_pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +38,7 @@
 
 #include "sdkconfig.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -50,9 +54,18 @@
 #ifndef CONFIG_EHOME_BLE_MGR_DEVICE_NAME_PREFIX
 #define CONFIG_EHOME_BLE_MGR_DEVICE_NAME_PREFIX "EHome-"
 #endif
-#ifndef CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH
-#define CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH 4
+#ifndef CONFIG_EHOME_BLE_TX_POOL_SLOTS
+#define CONFIG_EHOME_BLE_TX_POOL_SLOTS 3
 #endif
+
+/* Fixed TX response pool: slots configured by Kconfig (default 3, range 2..8).
+ * Pool memory is allocated once from internal heap at init (not .bss) and freed
+ * on release; the TX queue stores slot indices only. */
+#define BLE_SERVICE_TX_POOL_SLOTS ((uint8_t)CONFIG_EHOME_BLE_TX_POOL_SLOTS)
+_Static_assert(CONFIG_EHOME_BLE_TX_POOL_SLOTS >= 2 && CONFIG_EHOME_BLE_TX_POOL_SLOTS <= 8,
+               "CONFIG_EHOME_BLE_TX_POOL_SLOTS must be in range 2..8");
+_Static_assert(BLE_TX_POOL_DATA_MAX == BLE_PROTO_MAX_TX,
+               "tx pool slot data capacity must equal BLE_PROTO_MAX_TX");
 
 /* Notify ENOMEM/EBUSY 重试：间隔与上限（超过后丢弃剩余分片并记录）。 */
 #define BLE_MGR_TX_RETRY_DELAY_MS 20u
@@ -76,9 +89,12 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
+#include "nimble/nimble_npl.h"
 #include "host/ble_hs.h"
 #include "host/ble_hs_mbuf.h"
 #include "host/ble_uuid.h"
@@ -155,24 +171,55 @@ static void ble_mgr_notify_link(bool connected)
 }
 
 /* ==================================================================== */
-/* 响应 TX：worker 入队 → host 事件队列 → host 任务按 MTU 分片 Notify     */
+/* 响应 TX：worker 取固定槽入队 → host 事件队列 → host 按 MTU 分片 Notify */
 /* ==================================================================== */
 
-typedef struct {
-    uint32_t generation;
-    uint16_t conn_handle;
-    uint16_t len;
-    uint8_t data[];
-} ble_mgr_tx_frame_t;
+/* Pool lock: worker (acquire) and NimBLE host (release) run on different tasks;
+ * the pure tx_pool module calls these callbacks around slot bitmap updates. */
+static portMUX_TYPE s_tx_pool_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static QueueHandle_t s_tx_q;                  /* 元素：ble_mgr_tx_frame_t * */
+static void ble_mgr_tx_pool_lock(void *ctx)
+{
+    (void)ctx;
+    portENTER_CRITICAL(&s_tx_pool_mux);
+}
+
+static void ble_mgr_tx_pool_unlock(void *ctx)
+{
+    (void)ctx;
+    portEXIT_CRITICAL(&s_tx_pool_mux);
+}
+
+static QueueHandle_t s_tx_q;                  /* 元素：uint8_t 固定池槽索引 */
 static struct ble_npl_event s_tx_event;       /* host 事件队列里的 TX 唤醒事件 */
 static struct ble_npl_callout s_tx_retry_co;  /* ENOMEM/EBUSY 重试 callout */
 static bool s_tx_event_inited;
 static bool s_tx_retry_inited;
-static ble_mgr_tx_frame_t *s_tx_active;       /* 正在发送的响应帧 */
+static uint8_t *s_tx_pool_mem;                /* 一次性内部堆分配（非 .bss） */
+static ble_tx_pool_t *s_tx_pool;
+static uint8_t s_tx_active_idx = BLE_TX_POOL_INVALID_IDX;
+static ble_tx_slot_t *s_tx_active;            /* 正在发送的响应槽 */
 static ble_proto_frag_iter_t s_tx_iter;       /* 当前响应帧的分片迭代器 */
 static uint16_t s_tx_retry_count;
+
+/* Queue/host-handshake state for the TX fixed pool:
+ * - s_tx_q_lock serializes s_tx_q enqueue/dequeue/rollback + per-slot state, so
+ *   the worker can safely roll back an index when host event delivery fails
+ *   without racing the NimBLE host task's dequeue (which marks DEQUEUED).
+ * - s_tx_slot_token distinguishes a reused slot after disconnect/drop_all from
+ *   the frame that originally queued idx (prevents rolling back a newer frame).
+ * - ble_npl_eventq_put() is void in IDF 6.1.1 (nimble_npl.h), and the FreeRTOS
+ *   port silently drops the event when its eventq is full; s_tx_wake_seq lets
+ *   emit detect whether the host callback actually ran for this wake. */
+#define BLE_TX_SLOT_STATE_FREE 0u
+#define BLE_TX_SLOT_STATE_QUEUED 1u
+#define BLE_TX_SLOT_STATE_DEQUEUED 2u
+static SemaphoreHandle_t s_tx_q_lock;
+static uint8_t s_tx_slot_state[BLE_TX_POOL_MAX_SLOTS];
+static uint32_t s_tx_slot_token[BLE_TX_POOL_MAX_SLOTS];
+static uint32_t s_tx_token_seq;
+static volatile uint32_t s_tx_wake_seq;
+static uint32_t s_tx_eventq_fail_count;
 
 static int ble_mgr_gap_event(struct ble_gap_event *event, void *arg);
 static void ble_mgr_tx_process(void);
@@ -186,18 +233,65 @@ static uint16_t ble_mgr_att_payload(void)
     return att_payload;
 }
 
-static bool ble_mgr_tx_frame_valid(const ble_mgr_tx_frame_t *f)
+static bool ble_mgr_tx_frame_valid(const ble_tx_slot_t *f)
 {
     return f != NULL && s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
            s_conn_generation != 0 && f->generation == s_conn_generation &&
            f->conn_handle == s_conn_handle;
 }
 
+static void ble_mgr_tx_q_take(void)
+{
+    if (s_tx_q_lock != NULL) {
+        (void)xSemaphoreTake(s_tx_q_lock, portMAX_DELAY);
+    }
+}
+
+static void ble_mgr_tx_q_give(void)
+{
+    if (s_tx_q_lock != NULL) {
+        (void)xSemaphoreGive(s_tx_q_lock);
+    }
+}
+
+static void ble_mgr_tx_slot_state_clear(uint8_t idx)
+{
+    if (idx >= BLE_TX_POOL_MAX_SLOTS) {
+        return;
+    }
+    ble_mgr_tx_q_take();
+    s_tx_slot_state[idx] = BLE_TX_SLOT_STATE_FREE;
+    s_tx_slot_token[idx] = 0u;
+    ble_mgr_tx_q_give();
+}
+
+static bool ble_mgr_tx_dequeue(uint8_t *out_idx)
+{
+    bool got = false;
+    ble_mgr_tx_q_take();
+    if (s_tx_q != NULL && out_idx != NULL &&
+        xQueueReceive(s_tx_q, out_idx, 0) == pdTRUE) {
+        if (*out_idx < BLE_TX_POOL_MAX_SLOTS) {
+            s_tx_slot_state[*out_idx] = BLE_TX_SLOT_STATE_DEQUEUED;
+        }
+        got = true;
+    }
+    ble_mgr_tx_q_give();
+    return got;
+}
+
 static void ble_mgr_tx_free_active(void)
 {
     if (s_tx_active != NULL) {
-        free(s_tx_active);
+        ble_mgr_tx_slot_state_clear(s_tx_active_idx);
+        if (s_tx_pool != NULL && s_tx_active_idx != BLE_TX_POOL_INVALID_IDX) {
+            if (!ble_tx_pool_release(s_tx_pool, s_tx_active_idx)) {
+                ESP_LOGW(BLE_MGR_TAG, "tx slot release rejected (idx=%u)",
+                         (unsigned)s_tx_active_idx);
+            }
+        }
         s_tx_active = NULL;
+        s_tx_active_idx = BLE_TX_POOL_INVALID_IDX;
     }
     s_tx_retry_count = 0;
 }
@@ -210,8 +304,8 @@ static void ble_mgr_tx_drop_active(const char *why)
                  s_tx_active->len > 0 ? s_tx_active->data[0] : 0,
                  (unsigned)s_tx_active->len, (unsigned)s_tx_active->generation,
                  (unsigned)s_tx_active->conn_handle, why);
-        free(s_tx_active);
-        s_tx_active = NULL;
+        ble_mgr_tx_free_active();
+        return;
     }
     s_tx_retry_count = 0;
 }
@@ -223,12 +317,28 @@ static void ble_mgr_tx_drop_all(const char *why)
     }
     ble_mgr_tx_drop_active(why);
     if (s_tx_q != NULL) {
-        ble_mgr_tx_frame_t *f = NULL;
+        uint8_t drained[BLE_TX_POOL_MAX_SLOTS];
         unsigned dropped = 0;
-        while (xQueueReceive(s_tx_q, &f, 0) == pdTRUE) {
-            if (f != NULL) {
-                dropped++;
-                free(f);
+        ble_mgr_tx_q_take();
+        while (dropped < BLE_TX_POOL_MAX_SLOTS && s_tx_q != NULL) {
+            uint8_t idx = BLE_TX_POOL_INVALID_IDX;
+            if (xQueueReceive(s_tx_q, &idx, 0) != pdTRUE) {
+                break;
+            }
+            if (idx == BLE_TX_POOL_INVALID_IDX || idx >= BLE_TX_POOL_MAX_SLOTS) {
+                ESP_LOGW(BLE_MGR_TAG, "drop queued response: invalid tx slot idx=%u",
+                         (unsigned)idx);
+                continue;
+            }
+            s_tx_slot_state[idx] = BLE_TX_SLOT_STATE_FREE;
+            s_tx_slot_token[idx] = 0u;
+            drained[dropped++] = idx;
+        }
+        ble_mgr_tx_q_give();
+        for (unsigned i = 0; i < dropped; i++) {
+            if (s_tx_pool != NULL && !ble_tx_pool_release(s_tx_pool, drained[i])) {
+                ESP_LOGW(BLE_MGR_TAG, "drop queued response: bad tx slot idx=%u",
+                         (unsigned)drained[i]);
             }
         }
         if (dropped > 0) {
@@ -247,9 +357,17 @@ static void ble_mgr_tx_process(void)
 {
     for (;;) {
         if (s_tx_active == NULL) {
-            ble_mgr_tx_frame_t *f = NULL;
-            if (s_tx_q == NULL || xQueueReceive(s_tx_q, &f, 0) != pdTRUE || f == NULL) {
+            uint8_t idx = BLE_TX_POOL_INVALID_IDX;
+            if (s_tx_q == NULL || !ble_mgr_tx_dequeue(&idx) ||
+                idx == BLE_TX_POOL_INVALID_IDX) {
                 break;
+            }
+            ble_tx_slot_t *f = (s_tx_pool != NULL) ? ble_tx_pool_slot(s_tx_pool, idx) : NULL;
+            if (f == NULL) {
+                ESP_LOGW(BLE_MGR_TAG, "drop queued response: invalid tx slot idx=%u",
+                         (unsigned)idx);
+                ble_mgr_tx_slot_state_clear(idx);
+                continue;
             }
             if (!ble_mgr_tx_frame_valid(f)) {
                 ESP_LOGW(BLE_MGR_TAG,
@@ -258,7 +376,8 @@ static void ble_mgr_tx_process(void)
                          f->len > 0 ? f->data[0] : 0, (unsigned)f->len,
                          (unsigned)f->generation, (unsigned)f->conn_handle,
                          (unsigned)s_conn_generation, (unsigned)s_conn_handle);
-                free(f);
+                ble_mgr_tx_slot_state_clear(idx);
+                (void)ble_tx_pool_release(s_tx_pool, idx);
                 continue;
             }
             if (!s_notify_subscribed || s_notify_val_handle == 0) {
@@ -266,10 +385,12 @@ static void ble_mgr_tx_process(void)
                          "drop response op=0x%02x len=%u gen=%u: notify not subscribed",
                          f->len > 0 ? f->data[0] : 0, (unsigned)f->len,
                          (unsigned)f->generation);
-                free(f);
+                ble_mgr_tx_slot_state_clear(idx);
+                (void)ble_tx_pool_release(s_tx_pool, idx);
                 continue;
             }
             s_tx_active = f;
+            s_tx_active_idx = idx;
             ble_proto_frag_iter_init(&s_tx_iter, f->data, f->len,
                                      ble_mgr_att_payload());
             s_tx_retry_count = 0;
@@ -368,6 +489,7 @@ static void ble_mgr_tx_process(void)
 static void ble_mgr_tx_event_cb(struct ble_npl_event *ev)
 {
     (void)ev;
+    s_tx_wake_seq++;  /* lets emit tell a delivered wake from a dropped event */
     ble_mgr_tx_process();
 }
 
@@ -375,6 +497,32 @@ static void ble_mgr_tx_retry_cb(struct ble_npl_event *ev)
 {
     (void)ev;
     ble_mgr_tx_process();
+}
+
+/**
+ * @brief Wake the NimBLE host task to drain s_tx_q; return false if the event
+ *        was definitely dropped.
+ *
+ * IDF 6.1.1 declares ble_npl_eventq_put() as void; the FreeRTOS port logs and
+ * drops the event when its queue is full. Detect that via ble_npl_event_is_queued()
+ * plus the host callback sequence number; give the host one tick if the event may
+ * have been consumed right before the check.
+ */
+static bool ble_mgr_tx_post_host_event(struct ble_npl_eventq *evq)
+{
+    if (ble_npl_event_is_queued(&s_tx_event)) {
+        return true;  /* an earlier wake is pending and will drain the queue */
+    }
+    const uint32_t wake_before = s_tx_wake_seq;
+    ble_npl_eventq_put(evq, &s_tx_event);
+    if (ble_npl_event_is_queued(&s_tx_event) || s_tx_wake_seq != wake_before) {
+        return true;
+    }
+    vTaskDelay(1);
+    if (ble_npl_event_is_queued(&s_tx_event) || s_tx_wake_seq != wake_before) {
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -389,6 +537,12 @@ static void ble_mgr_emit(void *ctx, const uint8_t *frame, size_t len)
     if (frame == NULL || len == 0 || len > 0xFFFFu) {
         return;
     }
+    if (len > BLE_TX_POOL_DATA_MAX) {
+        ESP_LOGW(BLE_MGR_TAG,
+                 "drop response op=0x%02x len=%u: exceeds tx slot capacity %u",
+                 frame[0], (unsigned)len, (unsigned)BLE_TX_POOL_DATA_MAX);
+        return;
+    }
     uint32_t gen = ble_worker_active_generation();
     uint16_t handle = ble_worker_active_conn_handle();
     if (gen == 0 || handle == BLE_HS_CONN_HANDLE_NONE) {
@@ -397,26 +551,9 @@ static void ble_mgr_emit(void *ctx, const uint8_t *frame, size_t len)
                  frame[0], (unsigned)len);
         return;
     }
-    if (s_tx_q == NULL || !s_tx_event_inited) {
+    if (s_tx_q == NULL || !s_tx_event_inited || s_tx_pool == NULL) {
         ESP_LOGE(BLE_MGR_TAG, "drop response op=0x%02x: tx path not initialized",
                  frame[0]);
-        return;
-    }
-    ble_mgr_tx_frame_t *f = (ble_mgr_tx_frame_t *)malloc(sizeof(*f) + len);
-    if (f == NULL) {
-        ESP_LOGW(BLE_MGR_TAG, "drop response op=0x%02x len=%u: tx alloc failed",
-                 frame[0], (unsigned)len);
-        return;
-    }
-    f->generation = gen;
-    f->conn_handle = handle;
-    f->len = (uint16_t)len;
-    memcpy(f->data, frame, len);
-    if (xQueueSend(s_tx_q, &f, 0) != pdTRUE) {
-        ESP_LOGW(BLE_MGR_TAG,
-                 "tx queue full: drop response op=0x%02x len=%u gen=%u (worker)",
-                 frame[0], (unsigned)len, (unsigned)gen);
-        free(f);
         return;
     }
     struct ble_npl_eventq *evq = ble_hs_evq_get();
@@ -425,7 +562,104 @@ static void ble_mgr_emit(void *ctx, const uint8_t *frame, size_t len)
                  "drop response op=0x%02x: host eventq unavailable", frame[0]);
         return;
     }
-    ble_npl_eventq_put(evq, &s_tx_event);
+    uint8_t idx = BLE_TX_POOL_INVALID_IDX;
+    ble_tx_slot_t *f = ble_tx_pool_acquire(s_tx_pool, &idx);
+    if (f == NULL) {
+        ble_tx_pool_stats_t st;
+        ble_tx_pool_get_stats(s_tx_pool, &st);
+        ESP_LOGW(BLE_MGR_TAG,
+                 "drop response op=0x%02x len=%u: tx pool full (slots=%u full_drops=%u)",
+                 frame[0], (unsigned)len, (unsigned)BLE_SERVICE_TX_POOL_SLOTS,
+                 (unsigned)st.full_drops);
+        return;
+    }
+    f->generation = gen;
+    f->conn_handle = handle;
+    f->len = (uint16_t)len;
+    memcpy(f->data, frame, len);
+    ble_mgr_tx_q_take();
+    if (s_tx_q == NULL) {
+        ble_mgr_tx_q_give();
+        ESP_LOGE(BLE_MGR_TAG, "drop response op=0x%02x: tx queue unavailable", frame[0]);
+        (void)ble_tx_pool_release(s_tx_pool, idx);
+        return;
+    }
+    s_tx_token_seq++;
+    if (s_tx_token_seq == 0u) {
+        s_tx_token_seq = 1u;
+    }
+    const uint32_t token = s_tx_token_seq;
+    s_tx_slot_token[idx] = token;
+    s_tx_slot_state[idx] = BLE_TX_SLOT_STATE_QUEUED;
+    if (xQueueSend(s_tx_q, &idx, 0) != pdTRUE) {
+        s_tx_slot_state[idx] = BLE_TX_SLOT_STATE_FREE;
+        s_tx_slot_token[idx] = 0u;
+        ble_mgr_tx_q_give();
+        ESP_LOGW(BLE_MGR_TAG,
+                 "tx queue full: drop response op=0x%02x len=%u gen=%u (worker)",
+                 frame[0], (unsigned)len, (unsigned)gen);
+        (void)ble_tx_pool_release(s_tx_pool, idx);
+        return;
+    }
+    ble_mgr_tx_q_give();
+    if (!ble_mgr_tx_post_host_event(evq)) {
+        /* Eventq put failed: roll back the queued slot unless the host has
+         * already dequeued this exact frame (state/token protected by s_tx_q_lock;
+         * a disconnect/drop_all + slot reuse changes state/token, so we never
+         * touch or release a newer frame). */
+        bool rolled_back = false;
+        ble_mgr_tx_q_take();
+        if (s_tx_slot_state[idx] == BLE_TX_SLOT_STATE_QUEUED &&
+            s_tx_slot_token[idx] == token) {
+            uint8_t keep[BLE_TX_POOL_MAX_SLOTS];
+            size_t keep_n = 0;
+            bool removed = false;
+            while (s_tx_q != NULL) {
+                uint8_t got = BLE_TX_POOL_INVALID_IDX;
+                if (xQueueReceive(s_tx_q, &got, 0) != pdTRUE) {
+                    break;
+                }
+                if (!removed && got == idx) {
+                    removed = true;
+                    continue;
+                }
+                if (keep_n < (sizeof keep / sizeof keep[0])) {
+                    keep[keep_n++] = got;
+                } else {
+                    ESP_LOGE(BLE_MGR_TAG, "tx rollback queue overflow (idx=%u)", (unsigned)got);
+                }
+            }
+            for (size_t i = 0; i < keep_n; i++) {
+                if (xQueueSend(s_tx_q, &keep[i], 0) != pdTRUE) {
+                    ESP_LOGE(BLE_MGR_TAG, "tx rollback re-enqueue failed (idx=%u)",
+                             (unsigned)keep[i]);
+                }
+            }
+            if (!removed) {
+                ESP_LOGW(BLE_MGR_TAG, "tx rollback: slot idx=%u not found in queue",
+                         (unsigned)idx);
+            }
+            s_tx_slot_state[idx] = BLE_TX_SLOT_STATE_FREE;
+            s_tx_slot_token[idx] = 0u;
+            rolled_back = true;
+        }
+        ble_mgr_tx_q_give();
+        s_tx_eventq_fail_count++;
+        if (rolled_back) {
+            ESP_LOGW(BLE_MGR_TAG,
+                     "drop response op=0x%02x len=%u gen=%u: host eventq put failed; "
+                     "slot %u returned (fail=%u)",
+                     frame[0], (unsigned)len, (unsigned)gen, (unsigned)idx,
+                     (unsigned)s_tx_eventq_fail_count);
+            (void)ble_tx_pool_release(s_tx_pool, idx);
+        } else {
+            ESP_LOGW(BLE_MGR_TAG,
+                     "host eventq put failed but slot %u already dequeued; "
+                     "leaving delivery to host (fail=%u)",
+                     (unsigned)idx, (unsigned)s_tx_eventq_fail_count);
+        }
+        return;
+    }
 }
 
 /* ==================================================================== */
@@ -872,6 +1106,21 @@ static void ble_mgr_release_tx(void)
         vQueueDelete(s_tx_q);
         s_tx_q = NULL;
     }
+    if (s_tx_q_lock != NULL) {
+        vSemaphoreDelete(s_tx_q_lock);
+        s_tx_q_lock = NULL;
+    }
+    memset(s_tx_slot_state, 0, sizeof s_tx_slot_state);
+    memset(s_tx_slot_token, 0, sizeof s_tx_slot_token);
+    s_tx_token_seq = 0u;
+    s_tx_wake_seq = 0u;
+    if (s_tx_pool_mem != NULL) {
+        free(s_tx_pool_mem);
+        s_tx_pool_mem = NULL;
+    }
+    s_tx_pool = NULL;
+    s_tx_active = NULL;
+    s_tx_active_idx = BLE_TX_POOL_INVALID_IDX;
 }
 
 /* ==================================================================== */
@@ -1004,14 +1253,52 @@ esp_err_t ble_mgr_init(const ble_mgr_config_t *cfg)
 
     /* TX 队列 + host 事件/重试 callout：必须在 nimble_port_init 之后初始化
      * （NimBLE 的 NPL event/callout 池与默认事件队列由 esp_nimble_init 创建）。 */
-    s_tx_q = xQueueCreate(CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH,
-                          sizeof(ble_mgr_tx_frame_t *));
-    if (s_tx_q == NULL) {
-        ESP_LOGE(BLE_MGR_TAG, "tx queue create failed (depth=%u)",
-                 (unsigned)CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH);
+    /* 固定 TX 池：init 时一次性从内部堆分配（不进入 .bss），release 时释放；
+     * TX 队列只保存槽索引。 */
+    const uint8_t tx_pool_slots = BLE_SERVICE_TX_POOL_SLOTS;
+    const size_t tx_pool_bytes = ble_tx_pool_bytes(tx_pool_slots);
+    s_tx_pool_mem = (uint8_t *)heap_caps_malloc(tx_pool_bytes,
+                                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (s_tx_pool_mem == NULL) {
+        ESP_LOGE(BLE_MGR_TAG, "tx pool alloc failed (%u bytes, slots=%u)",
+                 (unsigned)tx_pool_bytes, (unsigned)tx_pool_slots);
         ble_mgr_release_proto();
         return ESP_ERR_NO_MEM;
     }
+    const ble_tx_pool_lock_t tx_pool_lock = {
+        .lock = ble_mgr_tx_pool_lock,
+        .unlock = ble_mgr_tx_pool_unlock,
+        .ctx = NULL,
+    };
+    s_tx_pool = ble_tx_pool_init(s_tx_pool_mem, tx_pool_bytes, tx_pool_slots,
+                                 &tx_pool_lock);
+    if (s_tx_pool == NULL) {
+        ESP_LOGE(BLE_MGR_TAG, "tx pool init failed (slots=%u)",
+                 (unsigned)tx_pool_slots);
+        ble_mgr_release_tx();
+        ble_mgr_release_proto();
+        return ESP_ERR_NO_MEM;
+    }
+    s_tx_q = xQueueCreate(tx_pool_slots, sizeof(uint8_t));
+    if (s_tx_q == NULL) {
+        ESP_LOGE(BLE_MGR_TAG, "tx queue create failed (depth=%u)",
+                 (unsigned)tx_pool_slots);
+        ble_mgr_release_tx();
+        ble_mgr_release_proto();
+        return ESP_ERR_NO_MEM;
+    }
+    s_tx_q_lock = xSemaphoreCreateMutex();
+    if (s_tx_q_lock == NULL) {
+        ESP_LOGE(BLE_MGR_TAG, "tx queue lock create failed");
+        ble_mgr_release_tx();
+        ble_mgr_release_proto();
+        return ESP_ERR_NO_MEM;
+    }
+    memset(s_tx_slot_state, 0, sizeof s_tx_slot_state);
+    memset(s_tx_slot_token, 0, sizeof s_tx_slot_token);
+    s_tx_token_seq = 0u;
+    s_tx_wake_seq = 0u;
+    s_tx_eventq_fail_count = 0u;
     ble_npl_event_init(&s_tx_event, ble_mgr_tx_event_cb, NULL);
     s_tx_event_inited = true;
     if (ble_npl_callout_init(&s_tx_retry_co, ble_hs_evq_get(),
@@ -1034,12 +1321,13 @@ esp_err_t ble_mgr_init(const ble_mgr_config_t *cfg)
 
     s_inited = true;
     ESP_LOGI(BLE_MGR_TAG,
-             "initialized: name=%s preferred_mtu=%u adv=%u-%u ms worker_queue=%u tx_queue=%u",
+             "initialized: name=%s preferred_mtu=%u adv=%u-%u ms worker_queue=%u tx_pool_slots=%u tx_queue=%u",
              s_gap_name, (unsigned)preferred_mtu,
              (unsigned)CONFIG_EHOME_BLE_MGR_ADV_INTERVAL_MIN_MS,
              (unsigned)CONFIG_EHOME_BLE_MGR_ADV_INTERVAL_MAX_MS,
              (unsigned)CONFIG_EHOME_BLE_MGR_WORKER_QUEUE_DEPTH,
-             (unsigned)CONFIG_EHOME_BLE_MGR_TX_QUEUE_DEPTH);
+             (unsigned)BLE_SERVICE_TX_POOL_SLOTS,
+             (unsigned)BLE_SERVICE_TX_POOL_SLOTS);
     return ESP_OK;
 }
 
@@ -1093,3 +1381,28 @@ bool ble_mgr_is_advertising(void)
 }
 
 #endif
+
+/* ==================================================================== */
+/* R4.3 ble_service API aliases (thin wrappers over the compatible ble_mgr */
+/* API; main.c keeps calling ble_mgr_* and needs no change)               */
+/* ==================================================================== */
+
+esp_err_t ble_service_init(const ble_service_config_t *cfg)
+{
+    return ble_mgr_init(cfg);
+}
+
+esp_err_t ble_service_start(void)
+{
+    return ble_mgr_start();
+}
+
+bool ble_service_is_connected(void)
+{
+    return ble_mgr_is_connected();
+}
+
+bool ble_service_is_advertising(void)
+{
+    return ble_mgr_is_advertising();
+}

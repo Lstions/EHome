@@ -1,7 +1,7 @@
 /*
  * device_provisioning_tests.c — 蓝牙配网内层 TLV 解析 / 校验 / 顺序落盘
  *
- * 被测：components/device_provisioning/device_provisioning.c（+ 真实 link_cfg_codec /
+ * 被测：components/ble_service/device_provisioning.c（+ 真实 link_cfg_codec /
  * frame_codec）。验证字段边界、缺/重复/未知字段拒绝、ble_auth_key 必填规则、
  * 落盘顺序 wifi→link_cfg→link_psk→ble_auth、失败不重启且可重试。
  */
