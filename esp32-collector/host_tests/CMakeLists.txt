@@ -439,6 +439,46 @@ target_compile_definitions(bus_worker_batch_tests PRIVATE CONFIG_IDF_TARGET_ESP3
 target_compile_options(bus_worker_batch_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable)
 add_test(NAME bus_worker_batch_tests COMMAND bus_worker_batch_tests)
 
+# ---- task-4（2027-01-01）：bus_core 共享命令池纯逻辑测试 ----
+add_executable(bus_core_pool_tests bus_core_pool_tests.c)
+target_include_directories(bus_core_pool_tests PRIVATE
+    stubs
+    ../components/bus_worker/include
+    ../components/bus_dma/include
+    ../components/report_stats/include
+    ../components/config_mgr
+)
+target_compile_options(bus_core_pool_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function)
+add_test(NAME bus_core_pool_tests COMMAND bus_core_pool_tests)
+
+# ---- task-4（2027-01-01）：单 bus_engine + 命令池集成测试 ----
+# 直接编入 bus_worker.c（同 bus_worker_batch_tests 的注入方式），同步驱动
+# engine_run_once() 覆盖控制优先/非阻塞栅栏/超时/批处理/挂起/SPI 回退分区。
+add_executable(bus_core_engine_tests ../components/report_stats/report_stats.c
+    bus_core_engine_tests.c
+    ../components/frame/frame_codec.c
+    ../components/msg_handler/data_batch_codec.c
+    stubs/hello_caps_stub.c
+    stubs/channel_cmd_v2_plan_stub.c
+)
+target_include_directories(bus_core_engine_tests PRIVATE
+    stubs
+    stubs/rom
+    ../components/bus_worker/include
+    ../components/report_stats/include
+    ../components/bus_dma/include
+    ../components/bus_manager/include
+    ../components/scheduler
+    ../components/config_mgr
+    ../components/dma_pool/include
+    ../components/hw_profile/include
+    ../components/frame
+    ../components/msg_handler
+)
+target_compile_definitions(bus_core_engine_tests PRIVATE CONFIG_IDF_TARGET_ESP32C6=1 EHOME_TEST_CLOCK_STEP=1)
+target_compile_options(bus_core_engine_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable)
+add_test(NAME bus_core_engine_tests COMMAND bus_core_engine_tests)
+
 add_executable(perf_metrics_encode_tests perf_metrics_encode_tests.c
     ../components/frame/frame_codec.c
 )

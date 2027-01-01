@@ -251,7 +251,6 @@ size_t heap_caps_get_largest_free_block(unsigned caps) { (void)caps; return 3276
 /* A USB channel exercises the non-UART arm of expire_uart_state() too. */
 static bus_dma_ctx_t g_bus_ctx[SCHED_MAX_CHANNELS];
 static uint32_t      g_bus_ch[SCHED_MAX_CHANNELS];
-static QueueHandle_t g_pending_q[SCHED_MAX_CHANNELS];
 static QueueHandle_t g_event_q[SCHED_MAX_CHANNELS];
 static bus_runtime_t g_rt;
 
@@ -287,15 +286,14 @@ static void setup_channel(void)
     memset(g_bus_ctx, 0, sizeof(g_bus_ctx));
     memset(g_bus_ch, 0, sizeof(g_bus_ch));
     memset(&g_rt, 0, sizeof(g_rt));
+    bus_core_reset_all_state();
     g_bus_ctx[0].initialized = true;
     g_bus_ctx[0].bus_type = BUS_TYPE_USB;
     g_event_q[0] = (QueueHandle_t)&g_event_q[0];
     g_bus_ctx[0].uart_event_queue = g_event_q[0];
     g_bus_ch[0] = CH_ID;
-    g_pending_q[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
     g_rt.bus_ctx = g_bus_ctx;
     g_rt.bus_ch = g_bus_ch;
-    g_rt.pending_queues = g_pending_q;
     g_rt.find_ctx = NULL;
 
     memset(s_streams, 0, sizeof(s_streams));
@@ -309,9 +307,7 @@ static void setup_channel(void)
 
 static void teardown_channel(void)
 {
-    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-        if (g_pending_q[i]) { vQueueDelete(g_pending_q[i]); g_pending_q[i] = NULL; }
-    }
+    bus_core_reset_all_state();
     report_path_deinit();
 }
 
@@ -340,8 +336,8 @@ static void drive_one_rx_timeout(void)
     pcmd.read_size = 7;
     pcmd.rx_timeout_ms = 100;
     pcmd.tx_timestamp = g_test_time_us;
-    if (xQueueSend(g_pending_q[0], &pcmd, 0) != pdTRUE) {
-        fprintf(stderr, "fixture: pending queue send failed\n");
+    if (!bus_pending_push(0, &pcmd)) {
+        fprintf(stderr, "fixture: pending slot busy\n");
         g_failures++;
         return;
     }

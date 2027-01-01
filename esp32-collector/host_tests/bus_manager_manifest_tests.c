@@ -145,6 +145,8 @@ uint32_t bus_worker_get_rx_timeout_count(int channel) { (void)channel; return 0;
 uint32_t bus_worker_get_report_drop_count(void) { return 0; }
 uint32_t bus_worker_get_report_queue_high_water(void) { return 0; }
 uint32_t bus_worker_get_min_stack_watermark(void) { return 0; }
+esp_err_t bus_core_submit_control(uint32_t channel_id, const bus_cmd_t *cmd) { (void)channel_id; (void)cmd; return ESP_OK; }
+void bus_core_reset_pending(int slot) { (void)slot; }
 void msg_handler_send_write_rsp(uint32_t rid, bool s, uint32_t e, const char *m)
 {
     (void)rid; (void)s; (void)e; (void)m;
@@ -175,7 +177,6 @@ static int failures = 0;
 static uint32_t s_test_bus_ch[SCHED_MAX_CHANNELS];
 static bus_dma_ctx_t s_test_bus_ctx[SCHED_MAX_CHANNELS];
 static char s_test_bus_hw_id[SCHED_MAX_CHANNELS * 16];
-static QueueHandle_t s_test_pending_queues[SCHED_MAX_CHANNELS];
 
 static void init_test_runtime(bus_runtime_t *rt)
 {
@@ -183,7 +184,6 @@ static void init_test_runtime(bus_runtime_t *rt)
     rt->bus_ctx = s_test_bus_ctx;
     rt->bus_ch = s_test_bus_ch;
     rt->bus_hw_id = s_test_bus_hw_id;
-    rt->pending_queues = s_test_pending_queues;
     rt->dma_pool = NULL;
     rt->lease_hints_valid = false;
     memset(s_test_bus_ctx, 0, sizeof(s_test_bus_ctx));

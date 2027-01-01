@@ -22,6 +22,8 @@
 #include "freertos/queue.h"
 #include "driver/uart.h"
 #include "config_mgr.h"
+#include "cmd_queue.h"
+#include "esp_err.h"
 
 /* ESP-IDF omits UART_NUM_2 on targets that expose only HP UART0/1 (for
  * example C6's third UART is LP-only).  Keep the dynamic route value
@@ -122,6 +124,25 @@ typedef struct {
     scheduler_uart_route_fn uart_route;
     void *route_ctx;
 } scheduler_queues_t;
+
+/* === bus_core command-pool submission (2027-01-01, task-4) ===
+ *
+ * The scheduler no longer needs per-bus FreeRTOS queues: bus_core owns one
+ * shared command pool and the single bus_engine task.  bus_worker_start()
+ * injects the pool callbacks below; when they are installed the scheduler
+ * submits every sample through bus_core_submit_sample() and takes its
+ * backpressure numbers from the pool's free sample slots instead of
+ * uxQueueSpacesAvailable().
+ *
+ * The legacy queue fields in scheduler_queues_t stay populated by
+ * app_callbacks for source compatibility; queues_valid() accepts an all-NULL
+ * queue set once the pool callbacks are installed.
+ */
+typedef esp_err_t (*scheduler_sample_submit_fn)(uint32_t channel_id,
+                                                const bus_cmd_t *cmd);
+typedef uint32_t (*scheduler_sample_free_fn)(void);
+void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
+                                 scheduler_sample_free_fn free_slots);
 
 /* === Public API === */
 /* Idempotent: creates the static event group and the resident parked task on

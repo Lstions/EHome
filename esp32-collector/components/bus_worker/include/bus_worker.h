@@ -20,6 +20,7 @@
 #include "bus_dma.h"
 #include "cmd_queue.h"
 #include "scheduler.h"
+#include "bus_pool.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,25 +60,6 @@ struct bus_runtime_s {
 
  /* DMA resource pool */
  struct dma_pool_t *dma_pool; /* s->dma_pool */
-
- /* Per-channel pending queues */
- QueueHandle_t *pending_queues; /* s->pending_queues */
-
- /* Per-controller sample queues (scheduler-owned). */
- QueueHandle_t uart0_cmd_queue;
- QueueHandle_t uart1_cmd_queue;
- QueueHandle_t uart2_cmd_queue;
- QueueHandle_t spi_cmd_queue;
- QueueHandle_t i2c_cmd_queue;
-
- /* Per-controller control queues (WriteCommand/ChannelCmdV2-owned).  They
-  * are deliberately separate from sample queues so telemetry backpressure
-  * cannot consume control capacity. */
- QueueHandle_t uart0_control_queue;
- QueueHandle_t uart1_control_queue;
- QueueHandle_t uart2_control_queue;
- QueueHandle_t spi_control_queue;
- QueueHandle_t i2c_control_queue;
 
  /* P2-8: Context lookup callback — breaks circular dependency with bus_manager.
   * Set by app_state_init_bus_runtime() to point to bus_manager_find_ctx(). */
@@ -136,7 +118,6 @@ typedef bool (*data_batch_cb_t)(uint32_t channel_id,
  * Pending command descriptor (moved from app_state.h for decoupling)
  * ================================================================== */
 
-#define PENDING_QUEUE_DEPTH 10 /* per-channel pending queue depth */
 #define PENDING_CMD_DATA_MAX 8 /* Store first 8 bytes of command for Modbus exception matching */
 
 typedef struct {
@@ -192,6 +173,54 @@ void bus_worker_set_data_batch_cb(data_batch_cb_t cb);
  *  未注入 => 聚合静默退回逐样本 0x03，且【不应】对外宣称 0x20 能力。
  *  供启动门禁断言使用 —— 别让"没接上"变成一个看不见的状态。 */
 bool bus_worker_data_batch_encoder_present(void);
+
+/* ==================================================================
+ * bus_core: shared command pool + single event-driven bus_engine
+ *
+ * Replaces the five per-bus command tasks and the ten per-bus FreeRTOS
+ * queues.  Commands are submitted into one fixed pool (bus_pool.h) and a
+ * single bus_engine task drives every channel's TX/RX state machine without
+ * blocking on any one channel's response.  rx_task (4 KiB) and report_tx
+ * (6 KiB) are retained unchanged in role.
+ *
+ * Legacy bus_worker_* entry points below are thin adapters over bus_core_*
+ * so existing call sites keep their semantics.
+ * ================================================================== */
+
+typedef struct {
+    /* 1 = single bus_engine task (default).  2 is reserved for a future
+     * second engine worker; only 1 is currently accepted. */
+    uint8_t engine_task_count;
+    /* Fallback (design §15.5): when SPI/I2C bus_dma_transact() cannot be
+     * executed inline inside bus_engine without missing UART timing, set
+     * this to run SPI/I2C channels in a dedicated "bus_sync" task while
+     * bus_engine handles UART/USB only.  Task count stays 4 (rx_task,
+     * bus_engine, bus_sync, report_tx) < the legacy 7. */
+    bool spi_i2c_sync_task;
+} bus_core_config_t;
+
+void bus_core_set_config(const bus_core_config_t *cfg);
+
+esp_err_t bus_core_submit_sample(uint32_t channel_id, const bus_cmd_t *cmd);
+esp_err_t bus_core_submit_control(uint32_t channel_id, const bus_cmd_t *cmd);
+esp_err_t bus_core_apply_manifest(bus_runtime_t *rt, const config_manifest_t *manifest);
+void bus_core_start(bus_runtime_t *rt);
+bool bus_core_suspend(void);
+void bus_core_resume(void);
+void bus_core_stop(void);
+
+/* Pool observability (also used by scheduler backpressure accounting). */
+uint32_t bus_core_get_sample_free_slots(void);
+uint32_t bus_core_get_queued_sample(void);
+uint32_t bus_core_get_queued_control(void);
+uint32_t bus_core_get_rx_timeout_count(uint32_t channel_id);
+uint32_t bus_core_get_report_drop_count(void);
+uint32_t bus_core_get_report_queue_high_water(void);
+bool bus_core_data_batch_encoder_present(void);
+
+/* Drop the per-channel in-flight pending descriptor for a slot.  Called by
+ * bus_manager when a channel lease is released. */
+void bus_core_reset_pending(int slot);
 
 /** Start rx_task + per-bus cmd_tasks (called once at boot) */
 void bus_worker_start(bus_runtime_t *rt);

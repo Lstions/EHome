@@ -1014,10 +1014,8 @@ esp_err_t bus_manager_cleanup_all(bus_runtime_t *rt)
             rt->bus_ch[i] = 0;
             hw_id_slot[0] = '\0';
         }
-        /* Drain any stale pending entries from the queue */
-        if (rt->pending_queues[i]) {
-            xQueueReset(rt->pending_queues[i]);
-        }
+        /* Drop any stale in-flight pending descriptor for this slot. */
+        bus_core_reset_pending(i);
     }
     return cleanup_err;
 }
@@ -1295,10 +1293,8 @@ esp_err_t bus_manager_unreg_channel(bus_runtime_t *rt, uint32_t channel_id)
             }
             rt->bus_ch[i] = 0;
             hw_id_slot[0] = '\0';
-            /* Drain stale pending entries */
-            if (rt->pending_queues[i]) {
-                xQueueReset(rt->pending_queues[i]);
-            }
+            /* Drop any stale in-flight pending descriptor for this slot. */
+            bus_core_reset_pending(i);
             hw_profile_runtime_remove(channel_id);
             /* The released controller may now be idle; free it if the active
              * manifest no longer references it.  Errors are non-fatal here:
@@ -1370,37 +1366,13 @@ void bus_manager_on_write_cmd(bus_runtime_t *rt, uint32_t rid, uint32_t ch,
     }
     if (l > 0 && d) memcpy(cmd.tx_data, d, cmd.tx_len);
 
-    /* Dispatch control commands to the controller's reserved control queue.
-     * Scheduler samples use the separate sample queue, so telemetry pressure
-     * cannot reject an on-demand WriteCommand. */
-    QueueHandle_t target_q;
-    switch (cmd.bus_type) {
-    case BUS_TYPE_UART:
-        if (cmd.uart_port == UART_NUM_0) target_q = rt->uart0_control_queue;
-        else if (cmd.uart_port == UART_NUM_1) target_q = rt->uart1_control_queue;
-        else if (cmd.uart_port == UART_NUM_2) target_q = rt->uart2_control_queue;
-        else {
-            if (s_write_rsp_cb) s_write_rsp_cb(rid, false, ESP_ERR_INVALID_ARG, "unsupported uart port");
-            return;
-        }
-        break;
-    /* USB is served by the uart_cmd_loop worker, which resolves the channel's
-     * context by channel_id (not by queue), so it reuses the UART0 worker pair
-     * instead of adding a sixth task.  A USB command never sets uart_port, so it
-     * cannot be confused with a real UART0 command at the queue level. */
-    case BUS_TYPE_USB:  target_q = rt->uart0_control_queue; break;
-    case BUS_TYPE_SPI:  target_q = rt->spi_control_queue;  break;
-    case BUS_TYPE_I2C:  target_q = rt->i2c_control_queue;  break;
-    default:
-        if (s_write_rsp_cb) s_write_rsp_cb(rid, false, ESP_ERR_INVALID_ARG, "unsupported bus type");
-        return;
-    }
-    if (!target_q) {
-        if (s_write_rsp_cb) s_write_rsp_cb(rid, false, ESP_ERR_INVALID_STATE, "bus queue unavailable");
-        return;
-    }
-    if (!xQueueSend(target_q, &cmd, 0))
+    /* Dispatch through bus_core's shared command pool.  Controls have four
+     * reserved slots that scheduled samples can never consume, so telemetry
+     * pressure cannot reject an on-demand WriteCommand.  A full pool keeps
+     * the old "queue full" WriteRsp semantics. */
+    if (bus_core_submit_control(ch, &cmd) != ESP_OK) {
         if (s_write_rsp_cb) s_write_rsp_cb(rid, false, 0xFFFF, "queue full");
+    }
 }
 
 /* ⭐ 方案 D（2026-10-10）：plan 不再作为参数传入、也不再 memcpy 进队列元素。
@@ -1447,23 +1419,19 @@ bool bus_manager_on_channel_cmd_v2(bus_runtime_t *rt, uint32_t ch,
     memcpy(cmd.tx_data, data, len);
     /* ⭐ 方案 D：不再 memcpy plan —— 它留在 msg_handler 的槽位里，
      * bus_worker 通过 channel_cmd_v2_borrow_plan() 按 control_slot 借用。 */
-    QueueHandle_t target_q = NULL;
-    switch (cmd.bus_type) {
-    case BUS_TYPE_UART:
-        target_q = cmd.uart_port == UART_NUM_0 ? rt->uart0_control_queue :
-                   cmd.uart_port == UART_NUM_1 ? rt->uart1_control_queue :
-                   cmd.uart_port == UART_NUM_2 ? rt->uart2_control_queue : NULL;
-        break;
-    /* USB shares the UART0 worker pair; the worker resolves the context by
-     * channel_id, and USB commands never set uart_port. */
-    case BUS_TYPE_USB: target_q = rt->uart0_control_queue; break;
-    case BUS_TYPE_SPI: target_q = rt->spi_control_queue; break;
-    case BUS_TYPE_I2C: target_q = rt->i2c_control_queue; break;
-    default: return false;
-    }
     ESP_LOGI(TAG, "V2 queue ch=%lu bus=%u uart=%d tx=%u read=%lu timeout=%lu slot=%u",
              (unsigned long)ch, (unsigned)cmd.bus_type, (int)cmd.uart_port,
              (unsigned)cmd.tx_len, (unsigned long)cmd.read_size,
              (unsigned long)cmd.rx_timeout_ms, (unsigned)control_slot);
-    return target_q && xQueueSend(target_q, &cmd, 0) == pdTRUE;
+    return bus_core_submit_control(ch, &cmd) == ESP_OK;
+}
+
+/* bus_core API shim (design §15.5): the manifest apply actually lives in
+ * bus_manager (it owns the bus_dma_ctx_t/DMA lease plan) and bus_worker
+ * cannot depend on bus_manager without a component cycle.  Exposing the
+ * bus_core_* name here keeps the documented bus_core surface available to
+ * integration code while app_callbacks keeps its transaction-ordered calls. */
+esp_err_t bus_core_apply_manifest(bus_runtime_t *rt, const config_manifest_t *manifest)
+{
+    return bus_manager_apply_manifest(rt, manifest);
 }

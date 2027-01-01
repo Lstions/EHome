@@ -34,6 +34,10 @@
 
 #define TAG "SCHEDULER"
 #define SCHED_CONTROL_QUEUE_RESERVE 2U
+/* Must match BUS_CMD_POOL_SAMPLE_SLOTS in bus_worker/include/bus_pool.h.
+ * Kept as a local literal because scheduler must not REQUIRES bus_worker
+ * (bus_worker already REQUIRES scheduler). */
+#define SCHED_SAMPLE_POOL_CAPACITY 16U
 
 /* ── per-channel state (struct definition now in scheduler.h) ────
  *
@@ -66,6 +70,15 @@ static volatile bool   s_stopped_confirmed = true;
 static scheduler_queues_t s_queues;
 static volatile uint32_t s_min_queue_spaces;
 static scheduler_queue_metrics_t s_queue_metrics;
+static scheduler_sample_submit_fn s_sample_submit;
+static scheduler_sample_free_fn s_sample_free;
+
+void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
+                                 scheduler_sample_free_fn free_slots)
+{
+    s_sample_submit = submit;
+    s_sample_free = free_slots;
+}
 
 #define SCHED_TASK_STOPPED_BIT BIT0
 #define SCHED_STOP_TIMEOUT_MS  1000
@@ -173,6 +186,17 @@ static UBaseType_t queue_metric_capacity(int index)
 
 static void observe_queue_metrics(void)
 {
+    if (s_sample_submit) {
+        uint32_t free_slots = s_sample_free ? s_sample_free() : 0;
+        if (free_slots > SCHED_SAMPLE_POOL_CAPACITY) free_slots = SCHED_SAMPLE_POOL_CAPACITY;
+        for (int i = 0; i < SCHED_QUEUE_METRIC_COUNT; i++) {
+            s_queue_metrics.current_spaces[i] = free_slots;
+            uint32_t used = SCHED_SAMPLE_POOL_CAPACITY - free_slots;
+            if (used > s_queue_metrics.high_water_used[i])
+                s_queue_metrics.high_water_used[i] = used;
+        }
+        return;
+    }
     QueueHandle_t queues[SCHED_QUEUE_METRIC_COUNT] = {
         s_queues.uart0_cmd_queue, s_queues.uart1_cmd_queue,
         s_queues.uart2_cmd_queue, s_queues.spi_cmd_queue,
@@ -307,6 +331,7 @@ void scheduler_init(void)
 
 static bool queues_valid(const scheduler_queues_t *queues)
 {
+    if (s_sample_submit) return true;
     return queues && (queues->uart0_cmd_queue || queues->uart1_cmd_queue ||
                       queues->uart2_cmd_queue ||
                       queues->spi_cmd_queue || queues->i2c_cmd_queue);
@@ -733,6 +758,43 @@ void scheduler_get_queue_metrics(scheduler_queue_metrics_t *out)
 
 /* ── scheduler helper functions ──────────────────────────────────── */
 
+/* Submit one sample command.  Two backends:
+ *   - bus_core pool (firmware): shared 16-slot sample area, control reserve
+ *     is owned by bus_core so the scheduler only keeps its historical
+ *     2-slot headroom for on-demand controls;
+ *   - legacy per-bus queues (host tests / fallback): unchanged semantics.
+ * Returns false on local backpressure; the caller keeps the existing
+ * "queue full is not a device fault" accounting. */
+static bool scheduler_enqueue_sample(const bus_cmd_t *cmd, int metric_index)
+{
+    if (s_sample_submit) {
+        uint32_t free_slots = s_sample_free ? s_sample_free() : 0;
+        if (free_slots <= SCHED_CONTROL_QUEUE_RESERVE) {
+            if (metric_index >= 0) s_queue_metrics.sample_skipped[metric_index]++;
+            return false;
+        }
+        if (s_sample_submit(cmd->channel_id, cmd) != ESP_OK) {
+            if (metric_index >= 0) s_queue_metrics.sample_rejected[metric_index]++;
+            return false;
+        }
+        return true;
+    }
+    QueueHandle_t target_q = dispatch_queue(&s_queues, cmd);
+    if (!scheduler_queue_is_present(target_q) ||
+        uxQueueSpacesAvailable(target_q) <= SCHED_CONTROL_QUEUE_RESERVE ||
+        xQueueSend(target_q, cmd, 0) != pdTRUE) {
+        if (metric_index >= 0) {
+            if (!scheduler_queue_is_present(target_q) ||
+                uxQueueSpacesAvailable(target_q) <= SCHED_CONTROL_QUEUE_RESERVE)
+                s_queue_metrics.sample_skipped[metric_index]++;
+            else
+                s_queue_metrics.sample_rejected[metric_index]++;
+        }
+        return false;
+    }
+    return true;
+}
+
 /**
  * @brief Schedule commands for a channel using v2 edge_device mode.
  * 
@@ -793,20 +855,10 @@ static void schedule_v2_channel(sched_channel_t *ch, TickType_t now,
              * cmd_queue.h), so this cast is layout-safe; the helpers only read
              * prefix members. */
             const bus_cmd_t *as_full = (const bus_cmd_t *)&bcmd;
-            QueueHandle_t target_q = dispatch_queue(&s_queues, as_full);
             int metric_index = queue_metric_index(as_full);
             /* Keep a small per-bus reserve for on-demand control commands.
              * A congested SPI queue must not suppress UART0/UART1 sampling. */
-            if (!scheduler_queue_is_present(target_q) ||
-                uxQueueSpacesAvailable(target_q) <= SCHED_CONTROL_QUEUE_RESERVE ||
-                xQueueSend(target_q, &bcmd, 0) != pdTRUE) {
-                if (metric_index >= 0) {
-                    if (!scheduler_queue_is_present(target_q) ||
-                        uxQueueSpacesAvailable(target_q) <= SCHED_CONTROL_QUEUE_RESERVE)
-                        s_queue_metrics.sample_skipped[metric_index]++;
-                    else
-                        s_queue_metrics.sample_rejected[metric_index]++;
-                }
+            if (!scheduler_enqueue_sample(as_full, metric_index)) {
                 (*queue_full_count)++;
                 /* D-07 修复（2026-10-06）：本机队列满【不是】设备故障。
                  * 旧代码在这里 scmd->error_count++，而该字段是服务端读的
@@ -910,18 +962,8 @@ static void schedule_v1_channel(sched_channel_t *ch, TickType_t now,
     cmd.uart_port = route_uart_port(&ch->config);
     /* See the V2 producer above for why this prefix cast is safe. */
     const bus_cmd_t *as_full = (const bus_cmd_t *)&cmd;
-    QueueHandle_t target_q = dispatch_queue(&s_queues, as_full);
     int metric_index = queue_metric_index(as_full);
-    if (!scheduler_queue_is_present(target_q) ||
-        uxQueueSpacesAvailable(target_q) <= SCHED_CONTROL_QUEUE_RESERVE ||
-        xQueueSend(target_q, &cmd, 0) != pdTRUE) {
-        if (metric_index >= 0) {
-            if (!scheduler_queue_is_present(target_q) ||
-                uxQueueSpacesAvailable(target_q) <= SCHED_CONTROL_QUEUE_RESERVE)
-                s_queue_metrics.sample_skipped[metric_index]++;
-            else
-                s_queue_metrics.sample_rejected[metric_index]++;
-        }
+    if (!scheduler_enqueue_sample(as_full, metric_index)) {
         (*queue_full_count)++;
     } else {
         (*total_samples)++;
@@ -973,11 +1015,17 @@ static void scheduler_task(void *p)
 
             /* Check queue depth for backpressure — use the busiest queue */
             UBaseType_t min_spaces = CMD_QUEUE_DEPTH;
-            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart0_cmd_queue));
-            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart1_cmd_queue));
-            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart2_cmd_queue));
-            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.spi_cmd_queue));
-            min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.i2c_cmd_queue));
+            if (s_sample_submit) {
+                uint32_t free_slots = s_sample_free ? s_sample_free() : 0;
+                if (free_slots > SCHED_SAMPLE_POOL_CAPACITY) free_slots = SCHED_SAMPLE_POOL_CAPACITY;
+                min_spaces = (UBaseType_t)free_slots;
+            } else {
+                min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart0_cmd_queue));
+                min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart1_cmd_queue));
+                min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.uart2_cmd_queue));
+                min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.spi_cmd_queue));
+                min_spaces = min_queue_spaces(min_spaces, queue_spaces_or_depth(s_queues.i2c_cmd_queue));
+            }
             observe_queue_metrics();
             if (min_spaces < s_min_queue_spaces) s_min_queue_spaces = min_spaces;
             /* Pressure is evaluated at the destination queue at enqueue time;

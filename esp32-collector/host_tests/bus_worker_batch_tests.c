@@ -234,6 +234,11 @@ static int g_failures = 0;
     } \
 } while (0)
 
+void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
+                                 scheduler_sample_free_fn free_slots) {
+    (void)submit; (void)free_slots;
+}
+
 static void reset_capture(void)
 {
     g_tx_count = 0;
@@ -862,11 +867,10 @@ static void test_response_fence_predicate_truth_table(void)
 }
 
 /* ---- Test 12 的栅栏钩子：阻塞型 take 时仅把上一条 pending 描述符出队（不调用 notify_pending_done） ---- */
-static QueueHandle_t g_fence_pending_q;
 static void fence_hook_drain_pending(void)
 {
     pending_cmd_t done;
-    if (g_fence_pending_q) (void)xQueueReceive(g_fence_pending_q, &done, 0);
+    (void)bus_pending_take(0, &done);
 }
 
 /* =====================================================================
@@ -884,26 +888,21 @@ static void test_fence_waits_for_pending_sample_response(void)
 {
     reset_capture();
 
-    QueueHandle_t pending = xQueueCreate(2, sizeof(pending_cmd_t));
-    CHECK(pending != NULL, "pending queue allocation failed");
-    QueueHandle_t queues[SCHED_MAX_CHANNELS] = {0};
-    queues[0] = pending;
+    bus_core_reset_all_state();
     uint32_t bus_ch[SCHED_MAX_CHANNELS] = {0};
     bus_ch[0] = 1;
 
     bus_runtime_t rt;
     memset(&rt, 0, sizeof(rt));
-    rt.pending_queues = queues;
     rt.bus_ch = bus_ch;
 
     /* 上一条：1Hz 采样命令的响应还在途中（CMD_SAMPLE 的 pending 描述符）。 */
     pending_cmd_t in_flight;
     memset(&in_flight, 0, sizeof(in_flight));
     in_flight.read_size = 0;
-    CHECK(xQueueSend(pending, &in_flight, 0) == pdTRUE, "pending queue seed failed");
+    CHECK(bus_pending_push(0, &in_flight), "pending seed failed");
 
     s_pending_done[0] = (SemaphoreHandle_t)1;   /* 二值信号量替身 */
-    g_fence_pending_q = pending;
     g_sem_take_hook = fence_hook_drain_pending;
 
     bus_cmd_t batch;
@@ -914,10 +913,10 @@ static void test_fence_waits_for_pending_sample_response(void)
           "the fence must release once the sample response is consumed");
     CHECK(g_blocking_takes == 1,
           "the batch command must block exactly once on the in-flight response");
-    CHECK(uxQueueMessagesWaiting(pending) == 0, "the pending response must be consumed");
+    CHECK(!bus_pending_has(0), "the pending response must be consumed");
 
     /* 反例（旧行为）：同一个 pending 队列上的非 V2 纯写不会被栅栏拦住。 */
-    (void)xQueueSend(pending, &in_flight, 0);
+    (void)bus_pending_push(0, &in_flight);
     bus_cmd_t legacy;
     memset(&legacy, 0, sizeof(legacy));
     legacy.bus_type = BUS_TYPE_UART;
@@ -935,11 +934,10 @@ static void test_fence_waits_for_pending_sample_response(void)
     CHECK(g_blocking_takes == 0, "an aborted fence must not block");
     __atomic_store_n(&s_suspend_requested, false, __ATOMIC_RELEASE);
 
-    CHECK(uxQueueMessagesWaiting(pending) == 1, "the aborted fence must not consume the response");
-    vQueueDelete(pending);
+    CHECK(bus_pending_has(0), "the aborted fence must not consume the response");
     s_pending_done[0] = NULL;
-    g_fence_pending_q = NULL;
     g_sem_take_hook = NULL;
+    bus_core_reset_all_state();
 }
 
 int main(void)

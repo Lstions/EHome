@@ -26,6 +26,18 @@ size_t heap_caps_get_largest_free_block(unsigned caps);
 size_t heap_caps_get_minimum_free_size(unsigned caps);
 /* ble_ota.c 用内部 RAM 分配 8 KB 环形队列；实现由各测试文件提供。 */
 void *heap_caps_malloc(size_t size, unsigned caps);
+/* task-4：bus_core 命令池/每通道状态改为启动时 calloc 一次、stop 时释放。
+ * host 侧直接映射到 libc，所有编入 bus_worker.c 的测试无需各自提供实现。 */
+#include <stdlib.h>
+static inline __attribute__((unused)) void *heap_caps_calloc(size_t n, size_t size, unsigned caps)
+{
+    (void)caps;
+    return calloc(n, size);
+}
+static inline __attribute__((unused)) void heap_caps_free(void *ptr)
+{
+    free(ptr);
+}
 /* board_profile.c 的运行时 PSRAM 探测（实现由 board_profile_tests.c 提供）。 */
 size_t heap_caps_get_total_size(unsigned caps);
 

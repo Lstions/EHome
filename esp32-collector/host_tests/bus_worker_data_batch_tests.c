@@ -117,6 +117,11 @@ int xSemaphoreGive(SemaphoreHandle_t sem) { (void)sem; return 1; }
 /* ---- Include bus_worker.c directly to access static functions ---- */
 #include "../components/bus_worker/bus_worker.c"
 
+void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
+                                 scheduler_sample_free_fn free_slots) {
+    (void)submit; (void)free_slots;
+}
+
 /* =====================================================================
  * 能力位注入：hello_get_server_caps() 是 bus_worker.c 的外部依赖，这里给出
  * 测试可控的定义（真实实现在 handler_hello.c，本 target 不编译它）。

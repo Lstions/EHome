@@ -167,6 +167,7 @@ static void reset_scheduler_state(void)
     /* These are file-static and we include scheduler.c directly. */
     memset(&s_queues, 0, sizeof(s_queues));
     memset(&s_queue_metrics, 0, sizeof(s_queue_metrics));
+    scheduler_set_sample_submit(NULL, NULL);
 }
 
 /* ── Test cases ──────────────────────────────────────────────────── */
@@ -1062,6 +1063,104 @@ static void test_parked_then_running_resets_wake(void)
     vQueueDelete(q);
 }
 
+/* ── task-4: bus_core pool submission mode ─────────────────────────── */
+static unsigned g_pool_submit_calls;
+static esp_err_t g_pool_submit_err = ESP_OK;
+static uint32_t g_pool_free_slots = 16;
+static uint32_t g_pool_last_channel;
+
+static esp_err_t pool_fake_submit(uint32_t channel_id, const bus_cmd_t *cmd)
+{
+    (void)cmd;
+    g_pool_submit_calls++;
+    g_pool_last_channel = channel_id;
+    return g_pool_submit_err;
+}
+
+static uint32_t pool_fake_free(void)
+{
+    return g_pool_free_slots;
+}
+
+static void test_pool_submit_mode_success_and_backpressure(void)
+{
+    reset_scheduler_state();
+    scheduler_set_sample_submit(pool_fake_submit, pool_fake_free);
+    g_pool_submit_calls = 0;
+    g_pool_submit_err = ESP_OK;
+    g_pool_free_slots = 16;
+
+    /* All-NULL legacy queue set is valid once the pool callbacks are installed
+     * (this is exactly what main/app_callbacks.c provides). */
+    scheduler_queues_t empty_qs = {0};
+    CHECK(queues_valid(&empty_qs), "pool mode must accept an all-NULL queue set");
+
+    make_v2_channel(100, 11, 5000);
+    sched_command_t *cmd = reported_command(100, EDGE_ID, 11, 0);
+    CHECK(cmd != NULL, "fixture: v2 command must exist");
+    cmd->error_count = 2;
+    cmd->queue_full_count = 0;
+    s_channels[0].edge_devices[0].commands[0].interval_ms = 0;
+    s_channels[0].edge_devices[0].commands[0].last_run_ms = 0;
+
+    uint32_t total = 0, full = 0;
+    schedule_v2_channel(&s_channels[0], 1000, false, &total, &full);
+    CHECK(total == 1 && full == 0, "a pool submission must count as a sample");
+    CHECK(g_pool_submit_calls == 1 && g_pool_last_channel == 100,
+          "sample must be submitted through the injected pool callback");
+    CHECK(cmd->error_count == 2,
+          "a successful pool enqueue must NOT clear the reported error_count");
+
+    /* Sample-area free slots at/below the control reserve: local skip. */
+    g_pool_free_slots = 2;
+    s_channels[0].edge_devices[0].commands[0].last_run_ms = 0;
+    schedule_v2_channel(&s_channels[0], 2000, false, &total, &full);
+    CHECK(full == 1 && total == 1, "free<=reserve must skip without submitting");
+    CHECK(g_pool_submit_calls == 1, "no submit call when the reserve threshold is hit");
+    CHECK(s_queue_metrics.sample_skipped[SCHED_Q_UART0] == 1,
+          "skip must be recorded in sample_skipped");
+    CHECK(cmd->queue_full_count == 1, "queue_full_count keeps its backpressure meaning");
+    CHECK(cmd->error_count == 2, "local backpressure must not bump device health");
+
+    /* Pool rejects with ESP_ERR_NO_MEM: counted as sample_rejected. */
+    g_pool_free_slots = 10;
+    g_pool_submit_err = ESP_ERR_NO_MEM;
+    s_channels[0].edge_devices[0].commands[0].last_run_ms = 0;
+    schedule_v2_channel(&s_channels[0], 3000, false, &total, &full);
+    CHECK(g_pool_submit_calls == 2, "the pool submit must have been attempted");
+    CHECK(s_queue_metrics.sample_rejected[SCHED_Q_UART0] == 1,
+          "ESP_ERR_NO_MEM must be recorded in sample_rejected");
+    CHECK(full == 2 && total == 1, "rejected sample must count as queue_full");
+    CHECK(cmd->error_count == 2, "a rejected enqueue is not a device fault");
+
+    /* Metrics come from the shared sample pool free count. */
+    s_queue_metrics.high_water_used[SCHED_Q_UART0] = 0;
+    observe_queue_metrics();
+    CHECK(s_queue_metrics.current_spaces[SCHED_Q_UART0] == 10,
+          "pool mode metrics must report the shared free sample slots");
+    CHECK(s_queue_metrics.high_water_used[SCHED_Q_UART0] == 6,
+          "pool mode high-water must be capacity - free");
+    g_pool_free_slots = 5;
+    observe_queue_metrics();
+    CHECK(s_queue_metrics.high_water_used[SCHED_Q_UART0] == 11,
+          "pool mode high-water must grow with usage");
+}
+
+static void test_pool_mode_prepare_activate_with_null_queues(void)
+{
+    reset_scheduler_state();
+    scheduler_set_sample_submit(pool_fake_submit, pool_fake_free);
+    scheduler_queues_t empty_qs = {0};
+    config_manifest_t manifest;
+    make_manifest_with_channel(&manifest, 7);
+    CHECK(scheduler_prepare(&empty_qs, &manifest) == SCHED_OK,
+          "prepare must succeed with NULL legacy queues in pool mode");
+    CHECK(s_prepared && scheduler_get_channel_count() == 1,
+          "channel must be prepared");
+    CHECK(scheduler_stop() == SCHED_OK, "cleanup stop");
+    scheduler_set_sample_submit(NULL, NULL);
+}
+
 /* ── Main ─────────────────────────────────────────────────────────── */
 
 int main(void)
@@ -1098,6 +1197,8 @@ int main(void)
     test_pause_resume_contract_and_paused_transaction();
     test_rollback_repares_old_manifest_after_prepared_stop();
     test_parked_then_running_resets_wake();
+    test_pool_submit_mode_success_and_backpressure();
+    test_pool_mode_prepare_activate_with_null_queues();
 
     if (failures != 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);

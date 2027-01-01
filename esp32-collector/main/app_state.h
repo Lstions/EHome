@@ -52,10 +52,14 @@ typedef struct {
     /* ---- Transports ---- */
     transport_t *tcp_transport;
 
-    /* ---- Per-controller command queues ----
-     * Sample queues are scheduler-owned; control queues are reserved for
-     * WriteCommand/ChannelCmdV2.  Workers consume both with the same
-     * UART0/UART1/SPI/I2C implementation. */
+    /* ---- Legacy per-controller queue slots (compatibility only) ----
+     * task-4 (2027-01-01): the ten per-bus sample/control FreeRTOS queues
+     * were replaced by bus_core's shared fixed command pool (bus_pool.h).
+     * No queue is created here any more and these fields stay NULL; they are
+     * kept only so main/app_callbacks.c (outside the task-4 write scope)
+     * continues to populate scheduler_queues_t.  scheduler.c ignores those
+     * queue handles once bus_worker_start() installs the bus_core pool
+     * callbacks (scheduler_set_sample_submit). */
     QueueHandle_t uart0_cmd_queue;
     QueueHandle_t uart1_cmd_queue;
     QueueHandle_t uart2_cmd_queue;
@@ -66,12 +70,6 @@ typedef struct {
     QueueHandle_t uart2_control_queue;
     QueueHandle_t spi_control_queue;
     QueueHandle_t i2c_control_queue;
-
-    /* ---- Pending command state (per channel, FreeRTOS Queue) ---- */
-    /* Each UART channel has a queue of pending_cmd_t entries so that
-     * cmd_task (TX) and rx_task (RX) never race on a single shared slot.
-     * Queue depth=PENDING_QUEUE_DEPTH (10), see app_state.c. */
-    QueueHandle_t pending_queues[SCHED_MAX_CHANNELS];
 
     /* ---- DMA resource pool (DIP: injected, not global) ---- */
     struct dma_pool_t *dma_pool;

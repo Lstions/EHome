@@ -1,15 +1,31 @@
 /**
  * @file bus_worker.c
- * @brief Per-bus command tasks + shared rx_task.
+ * @brief bus_core: shared command pool + single event-driven bus_engine +
+ *        shared rx_task + report_tx.
  *
- * Architecture:
- * - Four independent cmd_tasks (UART0, UART1, SPI, I2C) at priority 6
- * - Shared rx_task at priority 7 (higher) waiting on UART driver event queues
- * - Each cmd_task has its own queue, eliminating bus-type contention
+ * Architecture (task-4, 2027-01-01, design §15.5):
+ * - One bus_engine task (priority 6, 6144 B stack) drives every channel's
+ *   TX/RX state machine.  It never blocks waiting for one channel's response:
+ *   a channel with an outstanding UART/USB response is simply skipped while
+ *   other channels keep making progress.  ChannelCmdV2 multi-step plans run
+ *   as a per-channel state machine advanced on each engine pass.
+ * - Shared rx_task (priority 7, 4096 B) owns UART/USB driver events, stream
+ *   accumulation, idle completion and RX timeout expiration.  It wakes the
+ *   engine through a task notification whenever a pending response completes.
+ * - report_tx (priority 5, 6144 B) owns the async report/response queues.
+ * - Commands no longer use per-bus FreeRTOS queues: producers submit into the
+ *   fixed shared pool (bus_pool.h: 16 sample slots + 4 control reserve).
+ *   Each channel has one in-flight pending descriptor (the old depth-10
+ *   pending queue was never deeper than 1 thanks to the response fence).
+ * - SPI/I2C bus_dma_transact() is executed inline in bus_engine by default.
+ *   If real 5x100 Hz timing proves that inline synchronous transactions starve
+ *   UART channels, bus_core_config_t.spi_i2c_sync_task enables the documented
+ *   fallback: a dedicated "bus_sync" task handles SPI/I2C while bus_engine
+ *   handles UART/USB only (4 bus tasks total, still well under the legacy 7).
  *
- * UART: TX is fire-and-forget (cmd_task). RX is event-driven (rx_task).
- * SPI/I2C: atomic transact(write+read) inside cmd_task, then enqueue the
- * response/report for the publisher task.
+ * UART: TX is fire-and-forget (bus_engine). RX is event-driven (rx_task).
+ * SPI/I2C: atomic transact(write+read) in bus_engine (or the optional sync
+ * task), then enqueue the response/report for the publisher task.
  *
  * P3 rx_task: ESP32 remains a transparent UART byte pipe, but uses one
  * automatic boundary policy: explicit read_size, fixed report blocks for
@@ -23,6 +39,7 @@
  */
 
 #include "bus_worker.h"
+#include "bus_pool.h"
 #include "report_stats.h"   /* D-14：上报统计量已搬到中立组件，打破依赖环 */
 /* ⭐ 2026-10-10：命令 fence 的事件等待用二值信号量（替代 5ms 轮询）。
  * 见 UART_RESPONSE_WAIT_MS 与 s_pending_done 的说明。 */
@@ -57,6 +74,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_task_wdt.h"  // Task watchdog
+#include "esp_heap_caps.h"
 #include "rom/ets_sys.h"   // ets_delay_us — busy-wait without disabling interrupts
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -71,21 +89,19 @@
 #define TAG_SPI "CMD_SPI"
 #define TAG_I2C "CMD_I2C"
 #define TAG_RX  "RX_TASK"
+#define TAG_ENGINE "BUS_ENGINE"
 
 #define CMD_PRIO      6
 #define RX_PRIO       7
-#define UART_STACK    4096
-/* 3072 was measured against spi_transact()'s ORIGINAL frame, which held no
- * scratch.  The full-duplex write-then-read fix in bus_dma.c added a
- * (tx_len + rx_size)-byte frame pair (SPI_FD_FRAME_MAX each) to that frame, so
- * the deepest SPI path is now roughly spi_i2c_cmd_loop (1072) +
- * bus_dma_transact (32) + spi_transact (864) + the IDF driver chain.
- *
- * -fstack-usage on the S3 build reports spi_transact = 864 bytes static; at
- * 3072 the remaining margin was under 30%, which is the same shape as the
- * 2026-10-04 stack overflows (log_tx, status_task) that this repo already paid
- * for.  4096 matches UART_STACK/RX_STACK and restores a ~45% margin. */
-#define SPI_I2C_STACK 4096
+/* Single event-driven bus engine (replaces the 5 x 4096 B per-bus cmd tasks).
+ * 6144 B covers the deepest synchronous SPI/I2C transact path (old 4096 B
+ * cmd_spi/cmd_i2c stack, which itself needed the 864 B spi_transact frame)
+ * plus the dispatch/batch state machine frames. */
+#define ENGINE_STACK  6144
+/* Fallback synchronous-transaction task (design §15.5): only created when
+ * bus_core_config_t.spi_i2c_sync_task is set.  Matches the old SPI/I2C task
+ * stack that was sized for spi_transact. */
+#define SYNC_STACK    4096
 #define RX_STACK      4096
 #define UART_EVENT_QUEUE_DEPTH 32
 #define UART_EVENT_SET_CAPACITY (SCHED_MAX_CHANNELS * UART_EVENT_QUEUE_DEPTH)
@@ -112,7 +128,6 @@
  * UART_RESPONSE_WAIT_MS 保留为**超时兜底**（不再是轮询周期）：
  * 任何漏唤醒最多多等这么多毫秒，不会死等。 */
 #define UART_RESPONSE_WAIT_MS 5 /* 事件等待的超时兜底，不再是轮询周期 */
-#define CMD_QUEUE_WAIT_MS 25 /* bounded wait so lifecycle suspend is observable */
 #define WORKER_SUSPEND_TIMEOUT_MS 2000
 
 /* P3: bus workers never publish MQTT from an RX/cmd task.  A descriptor owns
@@ -307,6 +322,8 @@ static void queue_control_final(uint8_t slot, bool success, uint32_t error_code,
                                 const uint8_t *raw, size_t raw_len);
 static void queue_write_rsp(uint32_t request_id, bool success, uint32_t error_code,
                             const char *error_msg);
+static void complete_control(const bus_cmd_t *cmd, bool success, uint32_t code,
+                             const uint8_t *raw, size_t raw_len);
 static void report_enqueue(uint32_t channel_id, uint64_t timestamp_us,
                            uint32_t sequence, const uint8_t *data, size_t len,
                            uint32_t error_code, uint32_t request_id,
@@ -324,12 +341,9 @@ static bool s_data_batch_missing = false;
 static channel_cmd_v2_final_cb_t s_channel_cmd_v2_final_cb = NULL;
 
 #define SUSPEND_RX_BIT   BIT0
-#define SUSPEND_U0_BIT   BIT1
-#define SUSPEND_U1_BIT   BIT2
-#define SUSPEND_SPI_BIT  BIT3
-#define SUSPEND_I2C_BIT  BIT4
-#define SUSPEND_U2_BIT   BIT5
-#define SUSPEND_ALL_BITS (SUSPEND_RX_BIT | SUSPEND_U0_BIT | SUSPEND_U1_BIT | SUSPEND_SPI_BIT | SUSPEND_I2C_BIT | SUSPEND_U2_BIT)
+#define SUSPEND_ENGINE_BIT BIT1
+#define SUSPEND_SYNC_BIT   BIT2
+#define SUSPEND_ALL_BITS (SUSPEND_RX_BIT | SUSPEND_ENGINE_BIT | SUSPEND_SYNC_BIT)
 static EventGroupHandle_t s_suspend_events;
 static bool s_suspend_requested;
 static bus_runtime_t *s_runtime;
@@ -347,28 +361,344 @@ static void wait_if_suspended(EventBits_t bit) {
 }
 
 /* Task handles */
-static TaskHandle_t s_cmd_u0_h  = NULL;
-static TaskHandle_t s_cmd_u1_h  = NULL;
-static TaskHandle_t s_cmd_u2_h  = NULL;
-static TaskHandle_t s_cmd_spi_h = NULL;
-static TaskHandle_t s_cmd_i2c_h = NULL;
+static TaskHandle_t s_engine_task_h = NULL;
+static TaskHandle_t s_sync_task_h = NULL;
 static TaskHandle_t s_rx_task_h = NULL;
-static QueueSetHandle_t s_cmd_u0_set = NULL;
-static QueueSetHandle_t s_cmd_u1_set = NULL;
-static QueueSetHandle_t s_cmd_u2_set = NULL;
-static QueueSetHandle_t s_cmd_spi_set = NULL;
-static QueueSetHandle_t s_cmd_i2c_set = NULL;
-/* P3-3 (2026-10-10): members of the five command queue sets, recorded at
- * creation time so destroy_cmd_queue_sets() can detach them (and therefore
- * clear their pxQueueSetContainer) before the set object is freed.  Two
- * members per set, five sets. */
-#define CMD_SET_MAX_MEMBERS 10
-static QueueHandle_t s_cmd_set_members[CMD_SET_MAX_MEMBERS];
-static QueueSetHandle_t s_cmd_set_member_sets[CMD_SET_MAX_MEMBERS];
-static size_t s_cmd_set_member_count;
 static QueueSetHandle_t s_uart_event_set = NULL;
 static QueueHandle_t s_uart_event_members[SCHED_MAX_CHANNELS];
 static size_t s_uart_event_member_count;
+
+/* ------------------------------------------------------------------ *
+ *  bus_core shared command pool + per-channel runtime state
+ * ------------------------------------------------------------------ */
+
+static bus_core_config_t s_core_cfg = {
+    .engine_task_count = 1,
+    .spi_i2c_sync_task = false,
+};
+
+/* One lock serialises the pool, the per-channel pending slot and the
+ * engine's pool picks.  All critical sections are short (array scan +
+ * 180 B command copy), so a portMUX spinlock is safe and avoids a mutex
+ * dependency during early boot. */
+static portMUX_TYPE s_bus_state_mux = portMUX_INITIALIZER_UNLOCKED;
+
+typedef struct {
+    bool valid;
+    pending_cmd_t pending;
+} bus_pending_slot_t;
+
+typedef struct {
+    uint8_t  control_burst;      /* bus_queue_policy fairness counter */
+    int64_t  next_tx_us;         /* turnaround/cooldown gate for this channel */
+    bool     batch_active;       /* ChannelCmdV2 multi-step plan in progress */
+    bus_cmd_t batch_cmd;         /* copy of the running control command */
+    uint8_t  batch_steps;
+    uint8_t  batch_index;
+    size_t   batch_cursor;       /* plan byte cursor for the next step */
+    size_t   batch_encoded;      /* bytes already written to batch_raw */
+    uint8_t  batch_raw[CONTROL_FINAL_RAW_MAX];
+    uint32_t batch_read_size;    /* current step declared read_size */
+    uint32_t batch_timeout_ms;   /* current step rx timeout */
+    uint8_t  batch_kind;         /* current step kind byte */
+    int64_t  batch_ready_us;     /* step completion checks start here */
+    int64_t  batch_deadline_us;  /* hard step timeout deadline */
+    bool     batch_waiting;      /* step TX done, waiting for its response */
+    uint32_t batch_error_code;
+} bus_channel_state_t;
+
+/* The pool + per-channel runtime state (~6.5 KB target) is allocated once on
+ * first bus_core_init/start (or first host-test reset) and freed in
+ * bus_core_stop/deinit.  Keeping it off .bss matters for the DIRAM static
+ * budget gate; the heap cost is still ~14.5 KB below the old 21 KB of
+ * per-bus FreeRTOS queues.  All accesses must tolerate a failed allocation
+ * (NULL pointers are checked) and allocate at most once. */
+static bus_cmd_pool_t *s_cmd_pool;
+static bus_pending_slot_t *s_pending;
+static bus_channel_state_t *s_chan;
+static bool s_core_state_ready;
+
+static bool bus_core_state_ensure(void)
+{
+    if (s_core_state_ready) return true;
+    if (!s_cmd_pool) {
+        s_cmd_pool = (bus_cmd_pool_t *)heap_caps_calloc(
+            1, sizeof(*s_cmd_pool), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!s_pending) {
+        s_pending = (bus_pending_slot_t *)heap_caps_calloc(
+            SCHED_MAX_CHANNELS, sizeof(*s_pending),
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!s_chan) {
+        s_chan = (bus_channel_state_t *)heap_caps_calloc(
+            SCHED_MAX_CHANNELS, sizeof(*s_chan),
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!s_cmd_pool || !s_pending || !s_chan) {
+        ESP_LOGE(TAG_ENGINE, "bus_core state allocation failed");
+        heap_caps_free(s_cmd_pool); s_cmd_pool = NULL;
+        heap_caps_free(s_pending); s_pending = NULL;
+        heap_caps_free(s_chan); s_chan = NULL;
+        return false;
+    }
+    s_core_state_ready = true;
+    return true;
+}
+
+static void bus_core_state_free(void)
+{
+    heap_caps_free(s_cmd_pool); s_cmd_pool = NULL;
+    heap_caps_free(s_pending); s_pending = NULL;
+    heap_caps_free(s_chan); s_chan = NULL;
+    s_core_state_ready = false;
+}
+
+static volatile bool s_plan_active[SCHED_MAX_CHANNELS];
+
+/* ChannelCmdV2 batch RX hand-off.  rx_task owns the bytes (same event owner
+ * as ordinary traffic); the engine's batch state machine polls/consumes it. */
+typedef struct {
+ uint8_t data[CONTROL_FINAL_RAW_MAX];
+ volatile size_t len;
+ volatile int64_t last_rx_us;
+ volatile bool error;
+ TaskHandle_t waiter;   /* legacy fence waiter; NULL under the engine */
+} batch_rx_state_t;
+static batch_rx_state_t s_batch_rx[SCHED_MAX_CHANNELS];
+
+static void bus_engine_wake(void)
+{
+    TaskHandle_t engine = s_engine_task_h;
+    if (engine) (void)xTaskNotifyGive(engine);
+    TaskHandle_t sync = s_sync_task_h;
+    if (sync) (void)xTaskNotifyGive(sync);
+}
+
+void bus_core_set_config(const bus_core_config_t *cfg)
+{
+    if (!cfg) return;
+    s_core_cfg = *cfg;
+    if (s_core_cfg.engine_task_count == 0) s_core_cfg.engine_task_count = 1;
+}
+
+esp_err_t bus_core_submit_sample(uint32_t channel_id, const bus_cmd_t *cmd)
+{
+    if (!cmd || channel_id == 0 || cmd->channel_id != channel_id)
+        return ESP_ERR_INVALID_ARG;
+    if (!bus_core_state_ensure()) return ESP_ERR_NO_MEM;
+    esp_err_t err;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    err = bus_pool_submit(s_cmd_pool, cmd, BUS_CMD_PRIO_SAMPLE);
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    if (err == ESP_OK) bus_engine_wake();
+    return err;
+}
+
+esp_err_t bus_core_submit_control(uint32_t channel_id, const bus_cmd_t *cmd)
+{
+    if (!cmd || channel_id == 0 || cmd->channel_id != channel_id)
+        return ESP_ERR_INVALID_ARG;
+    if (!bus_core_state_ensure()) return ESP_ERR_NO_MEM;
+    esp_err_t err;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    err = bus_pool_submit(s_cmd_pool, cmd, BUS_CMD_PRIO_CONTROL);
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    if (err == ESP_OK) bus_engine_wake();
+    return err;
+}
+
+uint32_t bus_core_get_sample_free_slots(void)
+{
+    if (!bus_core_state_ensure()) return 0;
+    uint32_t free_slots;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    free_slots = bus_pool_sample_free(s_cmd_pool);
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return free_slots;
+}
+
+uint32_t bus_core_get_queued_sample(void)
+{
+    if (!bus_core_state_ensure()) return 0;
+    uint32_t n;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    n = bus_pool_queued_sample(s_cmd_pool);
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return n;
+}
+
+uint32_t bus_core_get_queued_control(void)
+{
+    if (!bus_core_state_ensure()) return 0;
+    uint32_t n;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    n = bus_pool_queued_control(s_cmd_pool);
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return n;
+}
+
+static bool pool_pick_for_channel(uint32_t channel_id, bool allow_fenced,
+                                  uint8_t *control_burst, bus_cmd_t *out)
+{
+    if (!bus_core_state_ensure()) return false;
+    bool ok;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    ok = bus_pool_pick(s_cmd_pool, channel_id, allow_fenced, control_burst, out);
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return ok;
+}
+
+static bool pool_channel_has_queued(uint32_t channel_id)
+{
+    if (!s_cmd_pool) return false;
+    bool found = false;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    for (uint32_t i = 0; i < BUS_CMD_POOL_SLOTS; i++) {
+        if (s_cmd_pool->slots[i].used && s_cmd_pool->slots[i].cmd.channel_id == channel_id) {
+            found = true;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return found;
+}
+
+/* Remove one queued command whose channel_id no longer maps to an initialized
+ * bus context.  The legacy per-bus worker resolved the context AFTER taking a
+ * command off the queue and completed it with code 4 ("no ctx"); with the
+ * shared pool the engine has no per-channel slot to visit for such a command,
+ * so it is drained here instead of lingering forever. */
+static bool pool_take_orphan(bus_runtime_t *rt, bus_cmd_t *out)
+{
+    if (!rt || !rt->bus_ch || !rt->bus_ctx || !out || !s_cmd_pool) return false;
+    bool found = false;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    for (uint32_t s = 0; s < BUS_CMD_POOL_SLOTS && !found; s++) {
+        bus_cmd_pool_slot_t *slot = &s_cmd_pool->slots[s];
+        if (!slot->used) continue;
+        bool known = false;
+        for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+            if (rt->bus_ch[i] == slot->cmd.channel_id && rt->bus_ctx[i].initialized) {
+                known = true;
+                break;
+            }
+        }
+        if (known) continue;
+        *out = slot->cmd;
+        if (slot->priority == BUS_CMD_PRIO_CONTROL) s_cmd_pool->queued_control--;
+        else s_cmd_pool->queued_sample--;
+        slot->used = false;
+        found = true;
+    }
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return found;
+}
+
+static void engine_purge_orphan_commands(bus_runtime_t *rt)
+{
+    bus_cmd_t orphan;
+    while (pool_take_orphan(rt, &orphan)) {
+        if (orphan.channel_cmd_v2) complete_control(&orphan, false, 4, NULL, 0);
+        else if (orphan.type == CMD_WRITE)
+            queue_write_rsp(orphan.request_id, false, 4, "no ctx");
+        scheduler_notify_channel_error(orphan.channel_id);
+    }
+}
+
+/* ---- Per-channel in-flight pending descriptor (replaces the pending queue) ----
+ *
+ * The old per-channel pending queue had depth 10, but the response fence
+ * guaranteed at most one request was ever outstanding per channel.  A single
+ * slot with the same accessors keeps the exact completion semantics while
+ * dropping 5 x 10 x sizeof(pending_cmd_t) of queue storage. */
+static bool bus_pending_push(int idx, const pending_cmd_t *pcmd)
+{
+    if (idx < 0 || idx >= SCHED_MAX_CHANNELS || !pcmd || !s_pending) return false;
+    bool ok = false;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    if (!s_pending[idx].valid) {
+        s_pending[idx].pending = *pcmd;
+        s_pending[idx].valid = true;
+        ok = true;
+    }
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return ok;
+}
+
+static bool bus_pending_has(int idx)
+{
+    if (idx < 0 || idx >= SCHED_MAX_CHANNELS || !s_pending) return false;
+    bool valid;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    valid = s_pending[idx].valid;
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return valid;
+}
+
+static bool bus_pending_peek(int idx, pending_cmd_t *out)
+{
+    if (idx < 0 || idx >= SCHED_MAX_CHANNELS || !out || !s_pending) return false;
+    bool valid;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    valid = s_pending[idx].valid;
+    if (valid) *out = s_pending[idx].pending;
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return valid;
+}
+
+static bool bus_pending_take(int idx, pending_cmd_t *out)
+{
+    if (idx < 0 || idx >= SCHED_MAX_CHANNELS || !s_pending) return false;
+    bool valid;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    valid = s_pending[idx].valid;
+    if (valid) {
+        if (out) *out = s_pending[idx].pending;
+        s_pending[idx].valid = false;
+    }
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    return valid;
+}
+
+static void bus_pending_clear(int idx)
+{
+    if (idx < 0 || idx >= SCHED_MAX_CHANNELS || !s_pending) return;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    s_pending[idx].valid = false;
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+}
+
+static void bus_core_reset_all_state(void)
+{
+    if (!bus_core_state_ensure()) return;
+    taskENTER_CRITICAL(&s_bus_state_mux);
+    bus_pool_init(s_cmd_pool);
+    memset(s_pending, 0, (SCHED_MAX_CHANNELS * sizeof(*s_pending)));
+    taskEXIT_CRITICAL(&s_bus_state_mux);
+    memset(s_chan, 0, (SCHED_MAX_CHANNELS * sizeof(*s_chan)));
+    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+        s_plan_active[i] = false;
+        s_batch_rx[i].waiter = NULL;
+    }
+}
+
+/* Drop the in-flight pending descriptor for one channel slot (bus_manager
+ * calls this when a lease is released).  Engine must be suspended. */
+void bus_core_reset_pending(int slot)
+{
+    if (slot < 0 || slot >= SCHED_MAX_CHANNELS) return;
+    bus_pending_clear(slot);
+    if (!s_chan) {
+        s_plan_active[slot] = false;
+        return;
+    }
+    s_chan[slot].next_tx_us = 0;
+    s_chan[slot].control_burst = 0;
+    s_chan[slot].batch_active = false;
+    s_chan[slot].batch_waiting = false;
+    s_plan_active[slot] = false;
+}
 
 /* Serialises "drain the driver event queue, then attach it to the set".
  * Without it an RX ISR could enqueue between the drain and xQueueAddToSet,
@@ -392,206 +722,6 @@ static void destroy_uart_event_set(void)
  s_uart_event_set = NULL;
  memset(s_uart_event_members, 0, sizeof(s_uart_event_members));
  s_uart_event_member_count = 0;
-}
-
-/* Detach one member queue from its set before the set is freed.
- *
- * FreeRTOS does NOT clear a member's pxQueueSetContainer in vQueueDelete, so
- * freeing the set while a member still points at it leaves a dangling pointer.
- * A later xQueueAddToSet on that member then fails with pdFAIL because
- * pxQueueSetContainer != NULL, the set handles stay NULL, and
- * receive_prioritized_command() falls through to its "no set" fast path —
- * exactly the shape of the 2026-10-04 incident.  xQueueRemoveFromSet refuses
- * a non-empty queue, so reset first (the order destroy_uart_event_set()
- * already uses).  All workers have acknowledged suspend before this runs, so
- * no producer can refill it; the bounded retry plus the visible failure below
- * cover a late producer without spinning forever. */
-static void detach_cmd_queue_member(QueueHandle_t q, QueueSetHandle_t set)
-{
- if (!q || !set) return;
- for (int attempt = 0; attempt < 100; attempt++) {
-  (void)xQueueReset(q);
-  if (xQueueRemoveFromSet(q, set) == pdPASS) return;
- }
- ESP_LOGE(TAG_RX, "command queue detach failed: producer still active");
-}
-
-static void destroy_cmd_queue_sets(void)
-{
- /* Detach every member while the sets are still alive.  The members are
-  * recorded when the sets are created, so this works from bus_worker_stop()
-  * too, which has no bus_runtime_t at hand. */
- for (size_t i = 0; i < s_cmd_set_member_count; i++) {
-  detach_cmd_queue_member(s_cmd_set_members[i], s_cmd_set_member_sets[i]);
- }
- s_cmd_set_member_count = 0;
- memset(s_cmd_set_members, 0, sizeof(s_cmd_set_members));
- memset(s_cmd_set_member_sets, 0, sizeof(s_cmd_set_member_sets));
- if (s_cmd_u0_set) { vQueueDelete(s_cmd_u0_set); s_cmd_u0_set = NULL; }
- if (s_cmd_u1_set) { vQueueDelete(s_cmd_u1_set); s_cmd_u1_set = NULL; }
- if (s_cmd_u2_set) { vQueueDelete(s_cmd_u2_set); s_cmd_u2_set = NULL; }
- if (s_cmd_spi_set) { vQueueDelete(s_cmd_spi_set); s_cmd_spi_set = NULL; }
- if (s_cmd_i2c_set) { vQueueDelete(s_cmd_i2c_set); s_cmd_i2c_set = NULL; }
-}
-
-static QueueSetHandle_t create_cmd_queue_set(QueueHandle_t sample,
-                                              QueueHandle_t control,
-                                              const char *tag)
-{
- if (!sample || !control) {
-  ESP_LOGE(TAG_RX, "%s command queue pair unavailable", tag);
-  return NULL;
- }
- QueueSetHandle_t set = xQueueCreateSet(24);
- BaseType_t sample_added = set ? xQueueAddToSet(sample, set) : pdFAIL;
- BaseType_t control_added = (sample_added == pdPASS)
-   ? xQueueAddToSet(control, set) : pdFAIL;
- if (!set || sample_added != pdPASS || control_added != pdPASS) {
-  ESP_LOGE(TAG_RX, "%s command queue set creation failed", tag);
-  if (set) {
-   if (control_added == pdPASS) (void)xQueueRemoveFromSet(control, set);
-   if (sample_added == pdPASS) (void)xQueueRemoveFromSet(sample, set);
-   vQueueDelete(set);
-  }
-  return NULL;
- }
- /* Record the members so destroy_cmd_queue_sets() can detach them without
-  * needing the bus_runtime_t. */
- if (s_cmd_set_member_count + 2 <= CMD_SET_MAX_MEMBERS) {
-  s_cmd_set_members[s_cmd_set_member_count] = sample;
-  s_cmd_set_member_sets[s_cmd_set_member_count] = set;
-  s_cmd_set_member_count++;
-  s_cmd_set_members[s_cmd_set_member_count] = control;
-  s_cmd_set_member_sets[s_cmd_set_member_count] = set;
-  s_cmd_set_member_count++;
- } else {
-  ESP_LOGE(TAG_RX, "%s member table full; detach would be incomplete", tag);
- }
- return set;
-}
-
-static void rebuild_cmd_queue_sets(bus_runtime_t *rt)
-{
- destroy_cmd_queue_sets();
- if (!rt) return;
- s_cmd_u0_set = create_cmd_queue_set(rt->uart0_cmd_queue,
-                                     rt->uart0_control_queue, "UART0");
- s_cmd_u1_set = create_cmd_queue_set(rt->uart1_cmd_queue,
-                                     rt->uart1_control_queue, "UART1");
- s_cmd_u2_set = create_cmd_queue_set(rt->uart2_cmd_queue,
-                                     rt->uart2_control_queue, "UART2");
- s_cmd_spi_set = create_cmd_queue_set(rt->spi_cmd_queue,
-                                      rt->spi_control_queue, "SPI");
- s_cmd_i2c_set = create_cmd_queue_set(rt->i2c_cmd_queue,
-                                      rt->i2c_control_queue, "I2C");
-}
-
-/* Consume control commands with priority, but after a bounded burst give a
- * ready sample one turn.  This preserves control latency without allowing a
- * continuous control producer to starve scheduled sampling forever. */
-/* P2 (2026-10-10): a sample queue holds sample_cmd_t (the slim prefix), so
- * xQueueReceive writes only the first sizeof(sample_cmd_t) bytes of this
- * bus_cmd_t buffer.  Everything past that keeps whatever the previous
- * iteration left there.  The plan members live past the prefix and are only
- * reachable through the channel_cmd_v2 guard, so no stale read is possible —
- * but zero them anyway: it costs 520 B per SAMPLE command and turns any
- * future mistake into an obvious "plan_len == 0" instead of a ghost batch.
- * Control commands go through the reset too: they are always fully written,
- * so it is a no-op for them. */
-/* ⭐ 方案 D（2026-10-10）：本函数**已无实际作用**，保留为显式的防御位。
- *
- * 它当初存在的原因是：sample 队列的元素是 sample_cmd_t（瘦），而消费者用
- * bus_cmd_t（大）接收，于是 bus_cmd_t 的前缀之后会残留上一次迭代的字节 ——
- * 那段正是 plan 成员（520 B）。
- *
- * 现状：bus_cmd_t 与 sample_cmd_t **尺寸相同**（都是 180 B target / 192 B
- * host，见 cmd_queue.h 的 _Static_assert），前缀之后没有任何字节，
- * 因此 memset 的长度恒为 0。保留函数与注释是为了让下一个人知道
- * 「这里曾经有个尾部残留问题」以及它为什么消失了，而不是当成死代码删掉后
- * 又有人在 bus_cmd_t 上加字段时忘记恢复它。
- *
- * ⚠ 若将来 bus_cmd_t 再次比 sample_cmd_t 大，本函数会自动恢复作用
- *   （memset 长度不再为 0）——前提是调用点没有被删掉。 */
-static void scrub_plan_tail(bus_cmd_t *cmd)
-{
-    if (cmd->channel_cmd_v2) return;   /* control command: fully written by producer */
-    _Static_assert(sizeof(bus_cmd_t) >= sizeof(sample_cmd_t),
-                   "bus_cmd_t must not be smaller than sample_cmd_t");
-    memset((uint8_t *)cmd + sizeof(sample_cmd_t), 0,
-           sizeof(bus_cmd_t) - sizeof(sample_cmd_t));
-}
-
-static bool receive_prioritized_command_raw(QueueSetHandle_t set,
-                                             QueueHandle_t sample,
-                                             QueueHandle_t control,
-                                             bus_cmd_t *cmd,
-                                             uint8_t *control_burst)
-{
-if (!cmd || !control_burst) return false;
-
-/* 2026-10-04 现场事故（S3 30EDA0A9A808，约 50 次/小时复位）：
- *   assert failed: prvNotifyQueueSetContainer queue.c:3362
- *   (pxQueueSetContainer->uxMessagesWaiting < pxQueueSetContainer->uxLength)
- * 复位回溯落在 schedule_v2_channel -> xQueueSend -> prvNotifyQueueSetContainer。
- *
- * 根因：下面这段"先直接读成员队列"的快速路径，在队列已经加入 queue set
- * 时依然会执行。FreeRTOS 用一个内部队列记录"已入队、但尚未被
- * xQueueSelectFromSet 取走的句柄数"：
- *   - 向成员队列 send       -> prvNotifyQueueSetContainer 让 set 计数 +1
- *   - xQueueSelectFromSet   取走一个句柄 -> set 计数 -1
- *   - xQueueReceive(成员队列) 完全不动 set 计数
- * 于是每走一次快速路径直接取走一条命令，set 里就永久多留一个句柄；
- * 计数只增不减，涨到 uxLength(24) 后，下一帧 send 直接命中断言 -> abort 重启。
- *
- * 修法：只要存在 set，就只走 set 路径。set 路径每次"弹 1 个句柄 + 读 1 条
- * 命令"，两边严格配平；公平策略仍由 bus_queue_choose 在弹出后重新评估，
- * 控制命令突发优先的语义不变。 */
-if (!set) {
- bool control_ready = control && uxQueueMessagesWaiting(control) > 0;
- bool sample_ready = sample && uxQueueMessagesWaiting(sample) > 0;
- bus_queue_decision_t decision = bus_queue_choose(control_ready, sample_ready,
-                                                  control_burst);
- if (decision == BUS_QUEUE_DECISION_CONTROL &&
-  xQueueReceive(control, cmd, 0) == pdTRUE) return true;
- if (decision == BUS_QUEUE_DECISION_SAMPLE &&
-  xQueueReceive(sample, cmd, 0) == pdTRUE) return true;
- if (control && xQueueReceive(control, cmd, pdMS_TO_TICKS(CMD_QUEUE_WAIT_MS)) == pdTRUE) {
-  if (*control_burst < BUS_CONTROL_BURST_MAX) (*control_burst)++;
-  return true;
- }
- return sample && xQueueReceive(sample, cmd, pdMS_TO_TICKS(CMD_QUEUE_WAIT_MS)) == pdTRUE;
-}
-
-QueueSetMemberHandle_t member = xQueueSelectFromSet(set, pdMS_TO_TICKS(CMD_QUEUE_WAIT_MS));
-if (!member) return false;
-(void)member;
-/* 弹出后重新评估：另一个生产者可能已经改变了谁该赢。
- * 上面恰好弹出了 1 个句柄，所以这里必须恰好消费 1 条命令，
- * 否则 set 计数会向反方向漂移（句柄被消耗、而队列里没有命令可读）。 */
-bool control_ready = control && uxQueueMessagesWaiting(control) > 0;
-bool sample_ready = sample && uxQueueMessagesWaiting(sample) > 0;
-bus_queue_decision_t decision = bus_queue_choose(control_ready, sample_ready,
-                                                 control_burst);
-if (decision == BUS_QUEUE_DECISION_CONTROL &&
- xQueueReceive(control, cmd, 0) == pdTRUE) return true;
-if (decision == BUS_QUEUE_DECISION_SAMPLE &&
- xQueueReceive(sample, cmd, 0) == pdTRUE) return true;
-return false;
-}
-
-/* P2 (2026-10-10): wrap the raw receive so every caller gets the plan-tail
- * scrub.  The wrapper deliberately leaves the queue-set accounting logic
- * untouched — that code is hardened against the 2026-10-04 field incident and
- * must not be restructured for a buffer-hygiene concern. */
-static bool receive_prioritized_command(QueueSetHandle_t set,
-                                        QueueHandle_t sample,
-                                        QueueHandle_t control,
-                                        bus_cmd_t *cmd,
-                                        uint8_t *control_burst)
-{
-    bool got = receive_prioritized_command_raw(set, sample, control, cmd, control_burst);
-    if (got) scrub_plan_tail(cmd);
-    return got;
 }
 
 static void report_free_block(bool critical, uint8_t index)
@@ -1085,7 +1215,6 @@ static void report_path_deinit(void)
 
 /* 8.1: Runtime counters */
 static uint32_t s_rx_timeout_count[SCHED_MAX_CHANNELS];
-static volatile bool s_plan_active[SCHED_MAX_CHANNELS];
 
 /* ⭐ 2026-10-10：命令 fence 的事件等待对象（每总线槽一个）。
  *
@@ -1107,28 +1236,15 @@ static void notify_pending_done(int ch_idx)
  if (ch_idx < 0 || ch_idx >= SCHED_MAX_CHANNELS) return;
  SemaphoreHandle_t sem = s_pending_done[ch_idx];
  if (sem) (void)xSemaphoreGive(sem);
+ bus_engine_wake();
 }
-
-/* ChannelCmdV2 batches still need one synchronous final result, but their RX
- * bytes must come from the same UART event owner as ordinary traffic.  The RX
- * task fills this bounded hand-off while the command worker waits on a task
- * notification; it no longer polls the UART driver ring behind rx_task's
- * back. */
-typedef struct {
- uint8_t data[CONTROL_FINAL_RAW_MAX];
- volatile size_t len;
- volatile int64_t last_rx_us;
- volatile bool error;
- TaskHandle_t waiter;
-} batch_rx_state_t;
-
-static batch_rx_state_t s_batch_rx[SCHED_MAX_CHANNELS];
 
 static void notify_batch_waiter(batch_rx_state_t *state)
 {
  if (!state) return;
  TaskHandle_t waiter = state->waiter;
  if (waiter) xTaskNotifyGive(waiter);
+ bus_engine_wake();
 }
 
 static bool has_pending_cmd(bus_runtime_t *rt, int ch_idx);
@@ -1261,16 +1377,6 @@ static uint32_t compute_turnaround_us(const bus_dma_ctx_t *ctx)
  return us;
 }
 
-static void apply_turnaround_delay(uint32_t us)
-{
- if (!us) return;
- if (us > 10000) {
-  vTaskDelay(pdMS_TO_TICKS((us + 999) / 1000));
- } else if (us > 1000) {
-  ets_delay_us(us);
- }
-}
-
 /* ------------------------------------------------------------------ */
 /*  Enqueue pending cmd for rx_task correlation                       */
 /* ------------------------------------------------------------------ */
@@ -1293,9 +1399,10 @@ static bool enqueue_pending(bus_runtime_t *rt, int ch_idx, const bus_cmd_t *cmd)
  if (pcmd.cmd_data_len > 0) {
   memcpy(pcmd.cmd_data, cmd->tx_data, pcmd.cmd_data_len);
  }
- if (!xQueueSend(rt->pending_queues[ch_idx], &pcmd, 0)) {
-        ESP_LOGW(TAG_U0, "pending queue full ch%d, dropping", ch_idx);
-        return false;
+ (void)rt;
+ if (!bus_pending_push(ch_idx, &pcmd)) {
+         ESP_LOGW(TAG_ENGINE, "pending slot busy ch%d, dropping", ch_idx);
+         return false;
  }
  return true;
 }
@@ -1349,140 +1456,242 @@ static bool decode_batch_step(const uint8_t *data, size_t len, batch_step_t *ste
         step->rx_timeout_ms <= 30000 && step->post_tx_delay_ms <= 30000;
 }
 
-static bool uart_collect_response(int ch_idx, uint8_t *out, size_t cap,
-                                  uint32_t expected, uint32_t timeout_ms, size_t *out_len)
+/* ================================================================== */
+/*  ChannelCmdV2 multi-step batch state machine (non-blocking)        */
+/*                                                                    */
+/*  The engine never blocks for a batch step: each step is TX'd, then  */
+/*  polled against s_batch_rx[ch] (filled by rx_task) on later engine  */
+/*  passes.  execute_uart_batch() below keeps the old synchronous      */
+/*  driver signature for host tests by pumping the same state machine. */
+/* ================================================================== */
+
+#define UART_BATCH_IDLE_GAP_US 10000
+
+enum { BATCH_STEP_START_FAIL = 0, BATCH_STEP_STARTED = 1 };
+enum {
+    BATCH_POLL_RUNNING = 0,
+    BATCH_POLL_STEP_DONE = 1,
+    BATCH_POLL_ALL_DONE = 2,
+    BATCH_POLL_FAIL = 3,
+};
+
+static void batch_clear_state(int ch_idx)
 {
- if (ch_idx < 0 || ch_idx >= SCHED_MAX_CHANNELS || !out || !out_len ||
-     cap > CONTROL_FINAL_RAW_MAX) return false;
- batch_rx_state_t *state = &s_batch_rx[ch_idx];
- int64_t start = esp_timer_get_time();
- for (;;) {
-  if (__atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE)) return false;
-  size_t len = state->len;
-  if (state->error || len > cap) return false;
-  /* 快速路径（2026-10-06，task-5）：已知期望长度（read_size>0）时，收到
-   * 至少 expected 字节即可判定本步响应完整，立即返回，不再等 10ms 静默。
-   *
-   * 语义依据（不是猜测）：
-   *   - 批处理步骤的 read_size 来自后端 ControlAction 的 SingleStep.ReadSize，
-   *     由厂商协议的真实帧长编译而来（如 JBD read_basic_info 的 Modbus 0x03
-   *     响应恰好 60 B，见 jiabaida_control.go:485 / 二进制帧协议.md §WriteCmd
-   *     field 4 的"期望长度"定义）。
-   *   - 判据是 >=（不是 ==）：收满才返回，绝不截断。多余字节（同一 RX 里
-   *     紧跟在后的下一事务/额外上行）**不并入本步响应**：本步结束时
-   *     s_batch_rx[ch].len 会被重置（execute_uart_batch 每步 TX 前重置），
-   *     而 execute_uart_batch 进入时已用 bus_dma_read 循环 drain 过驱动环，
-   *     因此它们既不会进本步载荷，也不会被当作下一步的响应。
-   *   - expected == 0（变长协议，如 GB3024 一行 ASCII）没有可用长度，
-   *     保持 10ms 静默兜底，行为不变。
-   *
-   * 旧顺序是"先满足 10ms 静默、再检查 expected"，对 115200 的 60 B 帧要
-   * 多付 10ms 尾等待，理论上限只有约 63 Hz。 */
-  if (expected > 0 && len >= expected) {
-   /* 只交付声明的长度，多余字节不并入本步响应：它们属于下一个事务
-    * （或从机的额外上行），本步结束后的 len 重置会丢弃它们，因此既不会
-    * 污染下一步，也不会被当成本步的载荷上报给服务端 verifier。 */
-   memcpy(out, state->data, (size_t)expected);
-   *out_len = (size_t)expected;
-   return true;
-  }
-  if (len > 0 && state->last_rx_us > 0 &&
-      esp_timer_get_time() - state->last_rx_us >= 10000) {
-   memcpy(out, state->data, len);
-   *out_len = len;
-   return expected == 0 || len >= expected;
-  }
-  int64_t elapsed_ms = (esp_timer_get_time() - start) / 1000;
-  if (elapsed_ms > (int64_t)timeout_ms) return false;
-  TickType_t wait_ticks = pdMS_TO_TICKS((uint32_t)(timeout_ms - elapsed_ms));
-  if (wait_ticks == 0) wait_ticks = 1;
-  (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
-  esp_task_wdt_reset();
- }
+    s_plan_active[ch_idx] = false;
+    s_chan[ch_idx].batch_active = false;
+    s_chan[ch_idx].batch_waiting = false;
+    s_batch_rx[ch_idx].waiter = NULL;
 }
 
-/* ⭐ 方案 D（2026-10-10）：plan 不再从队列元素读取。
- *
- * 队列元素（bus_cmd_t）已不再内联 512 B 的 plan buffer —— 它违反本项目的
- * 「一条命令 ≤ 256 B」约束，且占掉 3 个 control 队列共 16.8 KiB 堆。plan 只
- * 存在于 msg_handler 的 control 槽位里，这里按 cmd->control_slot **借用**。
- *
- * 借用由 channel_cmd_v2_borrow_plan() 完成，它内部校验槽位状态仍是
- * QUEUED/COMPLETING；不满足就报错返回 false —— 把「槽位在读完前不被复用」
- * 这条不变量变成显式运行时强制，而不是靠执行顺序偶然成立。
- *
- * ⚠ 借用期约定：plan 指针只在**本次调用内**有效（同任务、不长时间阻塞）。
- *   本函数恰好满足：读 plan 与随后的完成回调在同一任务内串行。 */
-static bool execute_uart_batch(int ch_idx, bus_dma_ctx_t *ctx,
+/* Claim a batch: borrow the plan from the msg_handler slot, drain stale
+ * driver bytes and initialise the per-channel state machine.  Mirrors the
+ * legacy execute_uart_batch() prologue (top-level guards leave the caller's
+ * error_code untouched). */
+static bool batch_begin(int ch_idx, bus_dma_ctx_t *ctx, const bus_cmd_t *cmd)
+{
+    if (ch_idx < 0 || ch_idx >= SCHED_MAX_CHANNELS || !ctx || !cmd) return false;
+    const uint8_t *plan = NULL;
+    size_t plan_len = 0;
+    uint8_t plan_steps = 0;
+    if (!channel_cmd_v2_borrow_plan(cmd->control_slot, &plan, &plan_len, &plan_steps))
+        return false;
+    if (plan_steps < 2 || plan_steps > CMD_BATCH_MAX_STEPS || plan_len == 0) return false;
+
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    uint8_t drain[128];
+    while (bus_dma_read(ctx, drain, sizeof(drain)) > 0) { }
+    memset(&s_batch_rx[ch_idx], 0, sizeof(s_batch_rx[ch_idx]));
+    memset(cs->batch_raw, 0, sizeof(cs->batch_raw));
+    cs->batch_active = true;
+    cs->batch_cmd = *cmd;
+    cs->batch_steps = plan_steps;
+    cs->batch_index = 0;
+    cs->batch_cursor = 0;
+    cs->batch_encoded = 1;
+    cs->batch_raw[0] = plan_steps;
+    cs->batch_read_size = 0;
+    cs->batch_timeout_ms = 0;
+    cs->batch_kind = 0;
+    cs->batch_ready_us = 0;
+    cs->batch_deadline_us = 0;
+    cs->batch_waiting = false;
+    cs->batch_error_code = 0;
+    s_plan_active[ch_idx] = true;
+    return true;
+}
+
+/* Decode + transmit the next step.  Sets batch_error_code on failure using
+ * the legacy segmented codes: 0x1100+step (plan/decode), 0x1200+step (TX),
+ * 0x1300+step (final raw buffer overflow). */
+static int batch_start_step(int ch_idx, bus_dma_ctx_t *ctx, int64_t now)
+{
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    uint8_t i = cs->batch_index;
+    const uint8_t *plan = NULL;
+    size_t plan_len = 0;
+    uint8_t plan_steps = 0;
+    if (!channel_cmd_v2_borrow_plan(cs->batch_cmd.control_slot, &plan, &plan_len,
+                                    &plan_steps) ||
+        plan_steps != cs->batch_steps || plan_len == 0) {
+        cs->batch_error_code = 0x1100U + i;
+        return BATCH_STEP_START_FAIL;
+    }
+    if (cs->batch_cursor + 2 > plan_len) {
+        cs->batch_error_code = 0x1100U + i;
+        return BATCH_STEP_START_FAIL;
+    }
+    uint16_t step_len = (uint16_t)plan[cs->batch_cursor] |
+                        ((uint16_t)plan[cs->batch_cursor + 1] << 8);
+    cs->batch_cursor += 2;
+    if (step_len == 0 || cs->batch_cursor + step_len > plan_len) {
+        cs->batch_error_code = 0x1100U + i;
+        return BATCH_STEP_START_FAIL;
+    }
+    batch_step_t step;
+    if (!decode_batch_step(plan + cs->batch_cursor, step_len, &step)) {
+        cs->batch_error_code = 0x1100U + i;
+        return BATCH_STEP_START_FAIL;
+    }
+    cs->batch_cursor += step_len;
+
+    /* Reset the hand-off before TX so a fast peripheral response cannot race
+     * a post-write reset. */
+    s_batch_rx[ch_idx].len = 0;
+    s_batch_rx[ch_idx].last_rx_us = 0;
+    s_batch_rx[ch_idx].error = false;
+    if (bus_dma_write(ctx, step.tx, step.tx_len) != ESP_OK) {
+        cs->batch_error_code = 0x1200U + i;
+        return BATCH_STEP_START_FAIL;
+    }
+
+    /* Turnaround + post-TX delay become a not-before deadline instead of a
+     * blocking delay: other channels and the RX task keep running. */
+    uint32_t turn_us = compute_turnaround_us(ctx);
+    int64_t ready = now;
+    if (turn_us > 10000) ready += (int64_t)(((turn_us + 999) / 1000) * 1000);
+    else if (turn_us > 1000) ready += (int64_t)turn_us;
+    if (step.post_tx_delay_ms > 0) ready += (int64_t)step.post_tx_delay_ms * 1000;
+
+    if (cs->batch_encoded + 3 > CONTROL_FINAL_RAW_MAX) {
+        cs->batch_error_code = 0x1300U + i;
+        return BATCH_STEP_START_FAIL;
+    }
+    cs->batch_raw[cs->batch_encoded] = (uint8_t)step.kind;
+    cs->batch_raw[cs->batch_encoded + 1] = 0;
+    cs->batch_raw[cs->batch_encoded + 2] = 0;
+    cs->batch_kind = (uint8_t)step.kind;
+    cs->batch_read_size = step.read_size;
+    cs->batch_timeout_ms = step.rx_timeout_ms;
+    cs->batch_ready_us = ready;
+    cs->batch_deadline_us = ready + (int64_t)step.rx_timeout_ms * 1000;
+    cs->batch_waiting = true;
+    return BATCH_STEP_STARTED;
+}
+
+/* Non-blocking response predicate for the active step.
+ *   1. suspend/error/overflow => fail 0x1400+step;
+ *   2. expected > 0 && len >= expected => complete with exactly expected B;
+ *   3. line idle (>= 10 ms since last byte): expected==0 => complete with
+ *      len B; expected>0 && len < expected => fail 0x1400+step;
+ *   4. hard timeout => fail 0x1400+step. */
+static int batch_poll_step(int ch_idx, int64_t now)
+{
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    if (!cs->batch_waiting) return BATCH_POLL_RUNNING;
+    batch_rx_state_t *rx = &s_batch_rx[ch_idx];
+    uint8_t i = cs->batch_index;
+    if (__atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE) || rx->error) {
+        cs->batch_error_code = 0x1400U + i;
+        return BATCH_POLL_FAIL;
+    }
+    if (now < cs->batch_ready_us) return BATCH_POLL_RUNNING;
+
+    size_t len = rx->len;
+    size_t cap = (cs->batch_encoded + 2 <= CONTROL_FINAL_RAW_MAX)
+        ? (CONTROL_FINAL_RAW_MAX - cs->batch_encoded - 2) : 0;
+    if (len > cap) {
+        cs->batch_error_code = 0x1400U + i;
+        return BATCH_POLL_FAIL;
+    }
+    uint32_t expected = cs->batch_read_size;
+    size_t out_len = 0;
+    bool complete = false;
+    if (expected > 0 && len >= expected) {
+        out_len = expected;   /* declared length is a lower bound */
+        complete = true;
+    } else if (len > 0 && rx->last_rx_us > 0 &&
+               now - rx->last_rx_us >= UART_BATCH_IDLE_GAP_US) {
+        if (expected == 0 || len >= expected) {
+            out_len = len;
+            complete = true;
+        } else {
+            cs->batch_error_code = 0x1400U + i;
+            return BATCH_POLL_FAIL;
+        }
+    }
+    if (!complete) {
+        if (now - cs->batch_ready_us >= ((int64_t)cs->batch_timeout_ms + 1) * 1000) {
+            cs->batch_error_code = 0x1400U + i;
+            return BATCH_POLL_FAIL;
+        }
+        return BATCH_POLL_RUNNING;
+    }
+    if (out_len > cap) {
+        cs->batch_error_code = 0x1400U + i;
+        return BATCH_POLL_FAIL;
+    }
+    cs->batch_raw[cs->batch_encoded] = cs->batch_kind;
+    cs->batch_raw[cs->batch_encoded + 1] = (uint8_t)(out_len & 0xffU);
+    cs->batch_raw[cs->batch_encoded + 2] = (uint8_t)(out_len >> 8);
+    if (out_len > 0) memcpy(cs->batch_raw + cs->batch_encoded + 3, rx->data, out_len);
+    cs->batch_encoded += 3 + out_len;
+    cs->batch_index++;
+    cs->batch_waiting = false;
+    s_batch_rx[ch_idx].len = 0;
+    s_batch_rx[ch_idx].last_rx_us = 0;
+    s_batch_rx[ch_idx].error = false;
+    if (cs->batch_index >= cs->batch_steps) return BATCH_POLL_ALL_DONE;
+    return BATCH_POLL_STEP_DONE;
+}
+
+/* Synchronous driver kept for host tests (and any future blocking caller):
+ * pumps the same per-channel state machine until completion. */
+static bool __attribute__((unused)) execute_uart_batch(int ch_idx, bus_dma_ctx_t *ctx,
                                const bus_cmd_t *cmd, uint8_t *raw, size_t *raw_len,
                                uint32_t *error_code)
 {
- if (ch_idx < 0 || ch_idx >= SCHED_MAX_CHANNELS || !ctx || !cmd || !raw ||
-     !raw_len || !error_code) return false;
-
- const uint8_t *plan = NULL;
- size_t plan_len = 0;
- uint8_t plan_steps = 0;
- if (!channel_cmd_v2_borrow_plan(cmd->control_slot, &plan, &plan_len, &plan_steps)) {
-     /* 槽位不可借用（已释放/已复用）或本来就没有 plan。 */
-     return false;
- }
- if (plan_steps < 2 || plan_steps > CMD_BATCH_MAX_STEPS || plan_len == 0) return false;
- /* Drain bytes left by a previous request before claiming the sequence. */
- uint8_t drain[128];
- while (bus_dma_read(ctx, drain, sizeof(drain)) > 0) { }
- (void)ulTaskNotifyTake(pdTRUE, 0);
- s_batch_rx[ch_idx].waiter = xTaskGetCurrentTaskHandle();
- s_batch_rx[ch_idx].len = 0;
- s_batch_rx[ch_idx].last_rx_us = 0;
- s_batch_rx[ch_idx].error = false;
- s_plan_active[ch_idx] = true;
- size_t cursor = 0, encoded = 1;
- raw[0] = plan_steps;
- for (uint8_t i = 0; i < plan_steps; i++) {
-  if (cursor + 2 > plan_len) { *error_code = 0x1100U + i; goto fail; }
-  uint16_t step_len = (uint16_t)plan[cursor] | ((uint16_t)plan[cursor + 1] << 8);
-  cursor += 2;
-  if (step_len == 0 || cursor + step_len > plan_len) { *error_code = 0x1100U + i; goto fail; }
-  batch_step_t step;
-  if (!decode_batch_step(plan + cursor, step_len, &step)) { *error_code = 0x1100U + i; goto fail; }
-  cursor += step_len;
-  /* Reset the event-driven hand-off before TX so a fast peripheral response
-   * cannot race a post-write reset. */
-  s_batch_rx[ch_idx].len = 0;
-  s_batch_rx[ch_idx].last_rx_us = 0;
-  s_batch_rx[ch_idx].error = false;
-  if (bus_dma_write(ctx, step.tx, step.tx_len) != ESP_OK) { *error_code = 0x1200U + i; goto fail; }
-  apply_turnaround_delay(compute_turnaround_us(ctx));
-  if (step.post_tx_delay_ms > 0) vTaskDelay(pdMS_TO_TICKS(step.post_tx_delay_ms));
-  if (encoded + 3 > 256) { *error_code = 0x1300U + i; goto fail; }
-  raw[encoded++] = (uint8_t)step.kind;
-  raw[encoded] = 0;
-  raw[encoded + 1] = 0;
-  size_t response_len = 0;
-  if (!uart_collect_response(ch_idx, raw + encoded + 2, 256 - encoded - 2,
-                             step.read_size, step.rx_timeout_ms, &response_len)) {
-   *error_code = 0x1400U + i;
-   goto fail;
-  }
-  raw[encoded] = (uint8_t)(response_len & 0xffU);
-  raw[encoded + 1] = (uint8_t)(response_len >> 8);
-  encoded += 2 + response_len;
- }
- *raw_len = encoded;
- s_batch_rx[ch_idx].waiter = NULL;
- s_plan_active[ch_idx] = false;
- return true;
-fail:
- s_batch_rx[ch_idx].waiter = NULL;
- s_plan_active[ch_idx] = false;
- *raw_len = 0;
- return false;
+    if (ch_idx < 0 || ch_idx >= SCHED_MAX_CHANNELS || !ctx || !cmd || !raw ||
+        !raw_len || !error_code) return false;
+    if (!bus_core_state_ensure()) return false;
+    batch_clear_state(ch_idx);
+    if (!batch_begin(ch_idx, ctx, cmd)) return false;
+    int64_t now = esp_timer_get_time();
+    for (;;) {
+        if (!s_chan[ch_idx].batch_waiting) {
+            if (batch_start_step(ch_idx, ctx, now) != BATCH_STEP_STARTED) {
+                *error_code = s_chan[ch_idx].batch_error_code;
+                batch_clear_state(ch_idx);
+                *raw_len = 0;
+                return false;
+            }
+        }
+        int poll = batch_poll_step(ch_idx, now);
+        if (poll == BATCH_POLL_RUNNING) { now = esp_timer_get_time(); continue; }
+        if (poll == BATCH_POLL_FAIL) {
+            *error_code = s_chan[ch_idx].batch_error_code;
+            batch_clear_state(ch_idx);
+            *raw_len = 0;
+            return false;
+        }
+        if (poll == BATCH_POLL_ALL_DONE) {
+            memcpy(raw, s_chan[ch_idx].batch_raw, s_chan[ch_idx].batch_encoded);
+            *raw_len = s_chan[ch_idx].batch_encoded;
+            batch_clear_state(ch_idx);
+            return true;
+        }
+        now = esp_timer_get_time();
+    }
 }
-
-/* ------------------------------------------------------------------ */
-/*  UART cmd loop                                                     */
-/* ------------------------------------------------------------------ */
 
 /* 响应栅栏判据：这条命令发出前，是否必须先等上一条 UART/USB 响应收完。
  *
@@ -1498,290 +1707,310 @@ fail:
  *   error_code = 1005 V2_ERR_FINAL_OVERFLOW ⇒ 服务端记 final_failed，但 0xE1
  *   写步骤其实已经执行 —— 现场表现就是「显示失败、实际已开关」。
  *
- * 只看队列元素上的标量字段：plan 属于 control 槽位，借用契约不允许跨阻塞
- * 等待持有，因此这里不做 channel_cmd_v2_borrow_plan() 探测。
+ * 仅看标量字段：plan 属于 control 槽位，借用契约不允许跨阻塞等待持有，
+ * 而新引擎用「通道有 pending 时暂不出队」替代了原来的阻塞等待，
+ * 因此这里不做 channel_cmd_v2_borrow_plan() 探测。
  *
- * 非 UART/USB 总线（SPI/I2C）由 cmd_task 自己 transact，天然一问一答，
+ * 非 UART/USB 总线（SPI/I2C）由引擎自己 transact，天然一问一答，
  * 不需要栅栏。 */
-static bool uart_cmd_needs_response_fence(const bus_cmd_t *cmd)
+static bool __attribute__((unused)) uart_cmd_needs_response_fence(const bus_cmd_t *cmd)
 {
- if (!cmd) return false;
- if (cmd->bus_type != BUS_TYPE_UART && cmd->bus_type != BUS_TYPE_USB) return false;
- /* V2 批处理命令即便首步 read_size == 0，也仍然按请求/响应语义发帧。 */
- return cmd->channel_cmd_v2 || cmd->type == CMD_SAMPLE || cmd->read_size > 0;
+    return bus_cmd_requires_response_fence(cmd);
 }
 
-static void uart_cmd_loop(bus_runtime_t *rt, QueueHandle_t sample_queue,
-                          QueueHandle_t control_queue, QueueSetHandle_t queue_set,
-                          const char *tag, EventBits_t suspend_bit)
+/* ================================================================== */
+/*  bus_engine — single event-driven engine for every channel         */
+/* ================================================================== */
+
+static bool engine_is_stream_bus(const bus_dma_ctx_t *ctx)
 {
- bus_cmd_t cmd;
- uint8_t control_burst = 0;
- ESP_LOGI(tag, "Started (prio=%d)", uxTaskPriorityGet(NULL));
- esp_task_wdt_add(NULL);
+    return ctx && (ctx->bus_type == BUS_TYPE_UART || ctx->bus_type == BUS_TYPE_USB);
+}
 
- uint32_t txn = 0, errs = 0, no_ctx = 0;
- TickType_t last_stats = xTaskGetTickCount();
+static int64_t engine_turnaround_delay_us(const bus_dma_ctx_t *ctx)
+{
+    uint32_t us = compute_turnaround_us(ctx);
+    /* Legacy apply_turnaround_delay(): <=1 ms was ignored, 1-10 ms was a
+     * busy-wait, >10 ms was a tick-rounded vTaskDelay.  The engine turns the
+     * same amount into a per-channel not-before deadline. */
+    if (us > 10000) return (int64_t)(((us + 999) / 1000) * 1000);
+    if (us > 1000) return (int64_t)us;
+    return 0;
+}
 
- while (1) {
-  esp_task_wdt_reset();
-  wait_if_suspended(suspend_bit);
+static void engine_finish_batch(int ch_idx, bool ok, uint32_t code)
+{
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    bus_cmd_t cmd = cs->batch_cmd;
+    size_t raw_len = ok ? cs->batch_encoded : 0;
+    const uint8_t *raw = ok ? cs->batch_raw : NULL;
+    if (!ok && __atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE)) code = 1007;
+    batch_clear_state(ch_idx);
+    complete_control(&cmd, ok, ok ? 0 : code, raw, raw_len);
+    if (ok) scheduler_notify_channel_success(cmd.channel_id);
+    else scheduler_notify_channel_error(cmd.channel_id);
+}
 
-  if (!receive_prioritized_command(queue_set, sample_queue, control_queue,
-                                   &cmd, &control_burst)) continue;
-
-  if (cmd.channel_cmd_v2) {
-   ESP_LOGI(tag, "V2 execute ch=%lu tx=%u read=%lu timeout=%lu slot=%u",
-    (unsigned long)cmd.channel_id, (unsigned)cmd.tx_len,
-    (unsigned long)cmd.read_size, (unsigned long)cmd.rx_timeout_ms,
-    (unsigned)cmd.control_slot);
-  }
-
-  bus_dma_ctx_t *ctx = rt->find_ctx(rt, cmd.channel_id);
-  if (!ctx) {
-   no_ctx++;
-   if (cmd.channel_cmd_v2) complete_control(&cmd, false, 4, NULL, 0);
-   else if (cmd.type == CMD_WRITE)
-    queue_write_rsp(cmd.request_id, false, 4, "no ctx");
-   scheduler_notify_channel_error(cmd.channel_id);
-   continue;
-  }
-  txn++;
-
-  int ch_idx = -1;
-  for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-   if (rt->bus_ch[i] == cmd.channel_id) { ch_idx = i; break; }
-  }
-  /* UART responses carry no request ID.  Never transmit another
-   * request/response command before rx_task has consumed the prior response. */
-  /* Request/response buses: UART and the native USB endpoint both need the
-   * "one outstanding response" rule, because neither carries a request id. */
-  if (uart_cmd_needs_response_fence(&cmd)) {
-   if (!wait_for_uart_response_slot(rt, ch_idx, tag, &cmd)) {
-    if (cmd.channel_cmd_v2) complete_control(&cmd, false, 1007, NULL, 0);
-    else if (cmd.type == CMD_WRITE) queue_write_rsp(cmd.request_id, false, 1007, "configuration changed before dispatch");
-    scheduler_notify_channel_error(cmd.channel_id);
-    continue;
-   }
-  }
-
-  /* ⭐ 方案 D（2026-10-10）：plan 不再在队列元素里，改用访问器探测。
-   * 这里只取元数据判断「这条命令是否有 plan」；execute_uart_batch 内部会
-   * 再次借用（并校验槽位状态）——两次借用都是只读，代价可忽略。 */
-  const uint8_t *probe_plan = NULL;
-  size_t probe_len = 0;
-  uint8_t probe_steps = 0;
-  bool has_plan = cmd.channel_cmd_v2 &&
-                  channel_cmd_v2_borrow_plan(cmd.control_slot, &probe_plan,
-                                             &probe_len, &probe_steps) &&
-                  probe_steps > 0;
-  if (has_plan) {
-   uint8_t raw[256];
-   size_t raw_len = 0;
-   uint32_t code = 0x1000;
-   bool ok = (cmd.bus_type == BUS_TYPE_UART || cmd.bus_type == BUS_TYPE_USB) &&
-             execute_uart_batch(ch_idx, ctx, &cmd, raw, &raw_len, &code);
-   if (!ok && __atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE)) code = 1007;
-   complete_control(&cmd, ok, ok ? 0 : code, ok ? raw : NULL, ok ? raw_len : 0);
-   if (ok) scheduler_notify_channel_success(cmd.channel_id);
-   else scheduler_notify_channel_error(cmd.channel_id);
-   continue;
-  }
-
-  if (cmd.type == CMD_WRITE) {
-   esp_err_t e = bus_dma_write(ctx, cmd.tx_data, cmd.tx_len);
-   if (e == ESP_OK) {
-    if (cmd.read_size > 0) {
-     /* Register correlation immediately after TX.  A fast Modbus slave can
-      * start replying before the configured post-TX delay expires; delaying
-      * this enqueue would turn that valid reply into uncorrelated telemetry. */
-     bool pending_enqueued = false;
-     for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-      if (rt->bus_ch[i] == cmd.channel_id) {
-       pending_enqueued = enqueue_pending(rt, i, &cmd);
-       if (!pending_enqueued) complete_control(&cmd, false, 0xFFFF, NULL, 0);
-       break;
-      }
-     }
-     uint32_t tu = compute_turnaround_us(ctx);
-     apply_turnaround_delay(tu);
-     if (cmd.channel_cmd_v2 && cmd.delay_ms > 0) {
-      vTaskDelay(pdMS_TO_TICKS(cmd.delay_ms));
-     }
-    } else if (cmd.channel_cmd_v2) {
-     complete_control(&cmd, true, 0, NULL, 0);
+static void engine_batch_advance(int ch_idx, bus_dma_ctx_t *ctx, int64_t now)
+{
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    for (;;) {
+        if (!cs->batch_active) return;
+        if (!cs->batch_waiting) {
+            if (__atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE)) {
+                engine_finish_batch(ch_idx, false, 1007);
+                return;
+            }
+            if (batch_start_step(ch_idx, ctx, now) != BATCH_STEP_STARTED) {
+                engine_finish_batch(ch_idx, false, cs->batch_error_code);
+                return;
+            }
+        }
+        int poll = batch_poll_step(ch_idx, now);
+        if (poll == BATCH_POLL_RUNNING) return;
+        if (poll == BATCH_POLL_FAIL) {
+            engine_finish_batch(ch_idx, false, cs->batch_error_code);
+            return;
+        }
+        if (poll == BATCH_POLL_ALL_DONE) {
+            engine_finish_batch(ch_idx, true, 0);
+            return;
+        }
+        now = esp_timer_get_time();
     }
-    if (!cmd.channel_cmd_v2) queue_write_rsp(cmd.request_id, true, 0, NULL);
-    scheduler_notify_channel_success(cmd.channel_id);
-   } else {
-    errs++;
-    if (cmd.channel_cmd_v2) complete_control(&cmd, false, (uint32_t)e, NULL, 0);
-    else queue_write_rsp(cmd.request_id, false, (uint32_t)e, "bus err");
-    scheduler_notify_channel_error(cmd.channel_id);
-   }
-  }
+}
 
-  if (cmd.type == CMD_SAMPLE) {
-   esp_err_t e = bus_dma_write(ctx, cmd.tx_data, cmd.tx_len);
-   if (e != ESP_OK) {
-    errs++;
-    scheduler_notify_channel_error(cmd.channel_id);
-   } else {
-    /* Do NOT report success here (2026-09-22 field fix).
-     *
-     * bus_dma_write() only proves the bytes reached the driver.  Reporting
-     * success at TX-accept time made scheduler_notify_channel_success()
-     * DECREMENT scheduler error_count even when the slave never answered --
-     * and handler_data.c skips the whole EdgeDeviceHealth sub-frame when
-     * error_count == 0.  Net effect: a channel that could not read its sensor
-     * at all (every RX timing out) was reported to the server as HEALTHY, and
-     * the resulting outage stayed invisible for 7 hours.
-     *
-     * Success/failure for a sampled channel is now owned solely by rx_task,
-     * which is the only place that can observe whether a response actually
-     * arrived: handle_uart_event() reports success on a complete response and
-     * expire_uart_state() reports the error on timeout.  One owner also keeps
-     * the health counters from being updated twice for a single transaction. */
+/* UART/USB single command: TX + pending registration.  Never blocks: the
+ * response is completed later by rx_task, and the channel's turnaround /
+ * post-TX delay is recorded as next_tx_us so other channels keep flowing. */
+static void engine_dispatch_uart_cmd(bus_runtime_t *rt, int ch_idx, bus_dma_ctx_t *ctx,
+                                     const bus_cmd_t *cmd, int64_t now)
+{
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    const uint8_t *probe_plan = NULL;
+    size_t probe_len = 0;
+    uint8_t probe_steps = 0;
+    bool has_plan = cmd->channel_cmd_v2 &&
+                    channel_cmd_v2_borrow_plan(cmd->control_slot, &probe_plan,
+                                               &probe_len, &probe_steps) &&
+                    probe_steps > 0;
+    if (has_plan) {
+        if (!batch_begin(ch_idx, ctx, cmd)) {
+            complete_control(cmd, false, 0x1000, NULL, 0);
+            scheduler_notify_channel_error(cmd->channel_id);
+            return;
+        }
+        engine_batch_advance(ch_idx, ctx, now);
+        return;
+    }
+
+    if (cmd->type == CMD_WRITE) {
+        esp_err_t e = bus_dma_write(ctx, cmd->tx_data, cmd->tx_len);
+        if (e == ESP_OK) {
+            if (cmd->read_size > 0) {
+                /* Register correlation immediately after TX.  A fast Modbus
+                 * slave can start replying before the configured post-TX
+                 * delay expires; delaying this enqueue would turn that valid
+                 * reply into uncorrelated telemetry. */
+                bool pending_enqueued = enqueue_pending(rt, ch_idx, cmd);
+                if (!pending_enqueued) complete_control(cmd, false, 0xFFFF, NULL, 0);
+                int64_t cooldown = engine_turnaround_delay_us(ctx);
+                if (cmd->channel_cmd_v2 && cmd->delay_ms > 0)
+                    cooldown += (int64_t)cmd->delay_ms * 1000;
+                cs->next_tx_us = now + cooldown;
+            } else if (cmd->channel_cmd_v2) {
+                complete_control(cmd, true, 0, NULL, 0);
+            }
+            if (!cmd->channel_cmd_v2) queue_write_rsp(cmd->request_id, true, 0, NULL);
+            scheduler_notify_channel_success(cmd->channel_id);
+        } else {
+            if (cmd->channel_cmd_v2) complete_control(cmd, false, (uint32_t)e, NULL, 0);
+            else queue_write_rsp(cmd->request_id, false, (uint32_t)e, "bus err");
+            scheduler_notify_channel_error(cmd->channel_id);
+        }
+    } else if (cmd->type == CMD_SAMPLE) {
+        esp_err_t e = bus_dma_write(ctx, cmd->tx_data, cmd->tx_len);
+        if (e != ESP_OK) {
+            /* Do NOT report success here (2026-09-22 field fix): a sampled
+             * channel's health is owned solely by rx_task, which observes the
+             * actual response (or its timeout). */
+            scheduler_notify_channel_error(cmd->channel_id);
+        } else {
+            (void)enqueue_pending(rt, ch_idx, cmd);
+        }
+        cs->next_tx_us = now + engine_turnaround_delay_us(ctx);
+    }
+}
+
+/* SPI/I2C single command: atomic transact, executed inline by default (or
+ * by the optional bus_sync task when spi_i2c_sync_task is configured). */
+static void engine_dispatch_sync_cmd(bus_runtime_t *rt, bus_dma_ctx_t *ctx,
+                                     const bus_cmd_t *cmd)
+{
+    uint8_t rx[256];
+    size_t rl = 0;
+    if (cmd->type == CMD_WRITE) {
+        esp_err_t e;
+        if (cmd->read_size > 0) {
+            size_t cap = cmd->read_size < sizeof(rx) ? cmd->read_size : sizeof(rx);
+            e = bus_dma_transact(ctx, cmd->tx_data, cmd->tx_len, rx, cap, &rl);
+        } else {
+            e = bus_dma_transact(ctx, cmd->tx_data, cmd->tx_len, rx, sizeof(rx), &rl);
+        }
+        if (e == ESP_OK) {
+            if (cmd->channel_cmd_v2) complete_control(cmd, true, 0, rx, rl);
+            else queue_write_rsp(cmd->request_id, true, 0, NULL);
+            scheduler_notify_channel_success(cmd->channel_id);
+            if (cmd->read_size > 0 && rl > 0) {
+                uint64_t ts = (uint64_t)esp_timer_get_time();
+                report_enqueue(cmd->channel_id, ts,
+                               next_report_sequence(rt, cmd->channel_id), rx, rl, 0,
+                               cmd->request_id, cmd->edge_device_id,
+                               cmd->command_template_id, cmd->command_index);
+            }
+        } else {
+            if (cmd->channel_cmd_v2) complete_control(cmd, false, (uint32_t)e, NULL, 0);
+            else queue_write_rsp(cmd->request_id, false, (uint32_t)e, "bus err");
+            scheduler_notify_channel_error(cmd->channel_id);
+        }
+    } else if (cmd->type == CMD_SAMPLE) {
+        esp_err_t e = bus_dma_transact(ctx, cmd->tx_data, cmd->tx_len, rx, sizeof(rx), &rl);
+        if (e == ESP_OK) {
+            scheduler_notify_channel_success(cmd->channel_id);
+            if (rl > 0) {
+                uint64_t ts = (uint64_t)esp_timer_get_time();
+                report_enqueue(cmd->channel_id, ts,
+                               next_report_sequence(rt, cmd->channel_id), rx, rl, 0,
+                               0, cmd->edge_device_id, cmd->command_template_id,
+                               cmd->command_index);
+            }
+        } else {
+            /* Legacy spi_i2c_cmd_loop never reported a channel error when a
+             * sample transact failed (its else branch was attached to the
+             * type check, not to e == ESP_OK).  Keep the observable outcome
+             * consistent for both bus types: a failed transact is an error. */
+            scheduler_notify_channel_error(cmd->channel_id);
+        }
+    }
+}
+
+/* Try to hand one queued command to channel ch_idx.  Returns true when a
+ * command left the pool (whether it completed immediately or is now in
+ * flight).  Responses are never awaited here. */
+static bool engine_dispatch_channel(bus_runtime_t *rt, int ch_idx, int64_t now,
+                                    bool stream_only, bool sync_only)
+{
+    if (!rt || ch_idx < 0 || ch_idx >= SCHED_MAX_CHANNELS) return false;
+    bus_dma_ctx_t *ctx = &rt->bus_ctx[ch_idx];
+    if (!ctx->initialized || rt->bus_ch[ch_idx] == 0) return false;
+    bool stream = engine_is_stream_bus(ctx);
+    if (stream_only && !stream) return false;
+    if (sync_only && stream) return false;
+    bus_channel_state_t *cs = &s_chan[ch_idx];
+    if (cs->batch_active) return false;
+    if (now < cs->next_tx_us) return false;
+    bool allow_fenced = !bus_pending_has(ch_idx);
+    bus_cmd_t cmd;
+    if (!pool_pick_for_channel(rt->bus_ch[ch_idx], allow_fenced,
+                               &cs->control_burst, &cmd)) return false;
+    if (cmd.channel_cmd_v2) {
+        ESP_LOGI(TAG_ENGINE, "V2 execute ch=%lu tx=%u read=%lu timeout=%lu slot=%u",
+                 (unsigned long)cmd.channel_id, (unsigned)cmd.tx_len,
+                 (unsigned long)cmd.read_size, (unsigned long)cmd.rx_timeout_ms,
+                 (unsigned)cmd.control_slot);
+    }
+    if (stream) engine_dispatch_uart_cmd(rt, ch_idx, ctx, &cmd, now);
+    else engine_dispatch_sync_cmd(rt, ctx, &cmd);
+    return true;
+}
+
+static void engine_run_once(bus_runtime_t *rt, bool stream_only, bool sync_only)
+{
+    if (!bus_core_state_ensure()) return;
+    int64_t now = esp_timer_get_time();
+    engine_purge_orphan_commands(rt);
     for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-      if (rt->bus_ch[i] == cmd.channel_id) {
-       (void)enqueue_pending(rt, i, &cmd);
-      break;
-     }
+        bus_dma_ctx_t *ctx = &rt->bus_ctx[i];
+        if (!ctx->initialized || rt->bus_ch[i] == 0) continue;
+        bool stream = engine_is_stream_bus(ctx);
+        if (stream_only && !stream) continue;
+        if (sync_only && stream) continue;
+        if (s_chan[i].batch_active) engine_batch_advance(i, ctx, now);
     }
-   }
-   uint32_t tu = compute_turnaround_us(ctx);
-   apply_turnaround_delay(tu);
-  }
-
-  /* Periodic stats */
-  TickType_t now = xTaskGetTickCount();
-  if (now - last_stats > pdMS_TO_TICKS(10000)) {
-   if (txn || errs || no_ctx) {
-    uint32_t rate = txn ? ((txn - errs) * 100 / txn) : 0;
-    ESP_LOGI(tag, "Stats: txn=%" PRIu32 " err=%" PRIu32 " (%" PRIu32 "%%) no_ctx=%" PRIu32,
-     txn, errs, rate, no_ctx);
-   }
-   txn = 0; errs = 0; no_ctx = 0;
-   last_stats = now;
-  }
- }
+    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+        (void)engine_dispatch_channel(rt, i, now, stream_only, sync_only);
+    }
 }
 
-/* ------------------------------------------------------------------ */
-/*  SPI/I2C cmd loop                                                  */
-/* ------------------------------------------------------------------ */
-
-static void spi_i2c_cmd_loop(bus_runtime_t *rt, QueueHandle_t sample_queue,
-                             QueueHandle_t control_queue, QueueSetHandle_t queue_set,
-                             const char *tag, EventBits_t suspend_bit)
+/* Next wake-up deadline: batch step readiness/idle/timeout, per-channel TX
+ * cooldown, or an immediate pass when a queued command is dispatchable. */
+#define ENGINE_WAKE_PERIOD_MS 50
+static TickType_t engine_next_wait_ticks(bus_runtime_t *rt, bool stream_only, bool sync_only)
 {
- bus_cmd_t cmd;
- uint8_t control_burst = 0;
- ESP_LOGI(tag, "Started (prio=%d)", uxTaskPriorityGet(NULL));
- esp_task_wdt_add(NULL);
-
- uint32_t txn = 0, errs = 0, no_ctx = 0;
- TickType_t last_stats = xTaskGetTickCount();
-
- while (1) {
-  esp_task_wdt_reset();
-  wait_if_suspended(suspend_bit);
-  if (!receive_prioritized_command(queue_set, sample_queue, control_queue,
-                                   &cmd, &control_burst)) continue;
-
-  bus_dma_ctx_t *ctx = rt->find_ctx(rt, cmd.channel_id);
-  if (!ctx) {
-   no_ctx++;
-   if (cmd.channel_cmd_v2) complete_control(&cmd, false, 4, NULL, 0);
-   else if (cmd.type == CMD_WRITE)
-    queue_write_rsp(cmd.request_id, false, 4, "no ctx");
-   scheduler_notify_channel_error(cmd.channel_id);
-   continue;
-  }
-  txn++;
-
-  if (cmd.type == CMD_WRITE) {
-   uint8_t rx[256]; size_t rl = 0; esp_err_t e;
-   if (cmd.read_size > 0) {
-    size_t cap = cmd.read_size < sizeof(rx) ? cmd.read_size : sizeof(rx);
-    e = bus_dma_transact(ctx, cmd.tx_data, cmd.tx_len, rx, cap, &rl);
-   } else {
-    e = bus_dma_transact(ctx, cmd.tx_data, cmd.tx_len, rx, sizeof(rx), &rl);
-   }
-   if (e == ESP_OK) {
-    if (cmd.channel_cmd_v2) complete_control(&cmd, true, 0, rx, rl);
-    else queue_write_rsp(cmd.request_id, true, 0, NULL);
-    scheduler_notify_channel_success(cmd.channel_id);
-    if (cmd.read_size > 0 && rl > 0) {
-     uint64_t ts = esp_timer_get_time();
-     report_enqueue(cmd.channel_id, ts, next_report_sequence(rt, cmd.channel_id), rx, rl, 0,
-      cmd.request_id, cmd.edge_device_id, cmd.command_template_id, cmd.command_index);
+    int64_t now = esp_timer_get_time();
+    int64_t next_us = now + (int64_t)ENGINE_WAKE_PERIOD_MS * 1000;
+    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+        bus_dma_ctx_t *ctx = &rt->bus_ctx[i];
+        if (!ctx->initialized || rt->bus_ch[i] == 0) continue;
+        bool stream = engine_is_stream_bus(ctx);
+        if (stream_only && !stream) continue;
+        if (sync_only && stream) continue;
+        bus_channel_state_t *cs = &s_chan[i];
+        if (cs->batch_active) {
+            if (!cs->batch_waiting) return 0;
+            int64_t wake = cs->batch_deadline_us;
+            if (cs->batch_ready_us > now && cs->batch_ready_us < wake)
+                wake = cs->batch_ready_us;
+            if (s_batch_rx[i].len > 0 && s_batch_rx[i].last_rx_us > 0) {
+                int64_t idle = s_batch_rx[i].last_rx_us + UART_BATCH_IDLE_GAP_US;
+                if (idle < wake) wake = idle;
+            }
+            if (wake < next_us) next_us = wake;
+            continue;
+        }
+        if (bus_pending_has(i)) continue;   /* completion wakes the engine */
+        if (!pool_channel_has_queued(rt->bus_ch[i])) continue;
+        if (now < cs->next_tx_us) {
+            if (cs->next_tx_us < next_us) next_us = cs->next_tx_us;
+        } else {
+            return 0;
+        }
     }
-   } else {
-    errs++;
-    if (cmd.channel_cmd_v2) complete_control(&cmd, false, (uint32_t)e, NULL, 0);
-    else queue_write_rsp(cmd.request_id, false, (uint32_t)e, "bus err");
-    scheduler_notify_channel_error(cmd.channel_id);
-   }
-  }
-
-  if (cmd.type == CMD_SAMPLE) {
-   uint8_t rx[256]; size_t rl = 0;
-   esp_err_t e = bus_dma_transact(ctx, cmd.tx_data, cmd.tx_len, rx, sizeof(rx), &rl);
-   if (e == ESP_OK) {
-    scheduler_notify_channel_success(cmd.channel_id);
-    if (rl > 0) {
-     uint64_t ts = esp_timer_get_time();
-     report_enqueue(cmd.channel_id, ts, next_report_sequence(rt, cmd.channel_id), rx, rl, 0,
-      0, cmd.edge_device_id, cmd.command_template_id, cmd.command_index);
-   }
-  } else {
-    errs++;
-    scheduler_notify_channel_error(cmd.channel_id);
-   }
-  }
-
-  TickType_t now = xTaskGetTickCount();
-  if (now - last_stats > pdMS_TO_TICKS(10000)) {
-   if (txn || errs || no_ctx) {
-    uint32_t rate = txn ? ((txn - errs) * 100 / txn) : 0;
-    ESP_LOGI(tag, "Stats: txn=%" PRIu32 " err=%" PRIu32 " (%" PRIu32 "%%) no_ctx=%" PRIu32,
-     txn, errs, rate, no_ctx);
-   }
-   txn = 0; errs = 0; no_ctx = 0;
-   last_stats = now;
-  }
- }
+    int64_t delta = next_us - now;
+    if (delta <= 0) return 0;
+    TickType_t ticks = pdMS_TO_TICKS((uint32_t)((delta + 999) / 1000));
+    return ticks == 0 ? 1 : ticks;
 }
 
-/* ------------------------------------------------------------------ */
-/*  Per-bus task entry points                                          */
-/* ------------------------------------------------------------------ */
+static void bus_engine_task_loop(bus_runtime_t *rt, bool stream_only, bool sync_only,
+                                 EventBits_t suspend_bit)
+{
+    ESP_LOGI(TAG_ENGINE, "Started (prio=%d, %s)", (int)uxTaskPriorityGet(NULL),
+             sync_only ? "SPI/I2C sync" : "event-driven");
+    esp_task_wdt_add(NULL);
+    for (;;) {
+        esp_task_wdt_reset();
+        wait_if_suspended(suspend_bit);
+        engine_run_once(rt, stream_only, sync_only);
+        TickType_t wait = engine_next_wait_ticks(rt, stream_only, sync_only);
+        if (wait == 0) {
+            vTaskDelay(0);   /* yield, then re-check the drainable work */
+            continue;
+        }
+        (void)ulTaskNotifyTake(pdTRUE, wait);
+    }
+}
 
-static void cmd_task_uart0(void *pv) {
- bus_runtime_t *rt = (bus_runtime_t *)pv;
- uart_cmd_loop(rt, rt->uart0_cmd_queue, rt->uart0_control_queue,
-               s_cmd_u0_set, TAG_U0, SUSPEND_U0_BIT);
+static void bus_engine_task(void *pv)
+{
+    bus_runtime_t *rt = (bus_runtime_t *)pv;
+    bus_engine_task_loop(rt, false, false, SUSPEND_ENGINE_BIT);
 }
-static void cmd_task_uart1(void *pv) {
- bus_runtime_t *rt = (bus_runtime_t *)pv;
- uart_cmd_loop(rt, rt->uart1_cmd_queue, rt->uart1_control_queue,
-               s_cmd_u1_set, TAG_U1, SUSPEND_U1_BIT);
-}
-static void cmd_task_uart2(void *pv) {
- bus_runtime_t *rt = (bus_runtime_t *)pv;
- uart_cmd_loop(rt, rt->uart2_cmd_queue, rt->uart2_control_queue,
-               s_cmd_u2_set, "CMD_U2", SUSPEND_U2_BIT);
-}
-static void cmd_task_spi(void *pv) {
- bus_runtime_t *rt = (bus_runtime_t *)pv;
- spi_i2c_cmd_loop(rt, rt->spi_cmd_queue, rt->spi_control_queue,
-                  s_cmd_spi_set, TAG_SPI, SUSPEND_SPI_BIT);
-}
-static void cmd_task_i2c(void *pv) {
- bus_runtime_t *rt = (bus_runtime_t *)pv;
- spi_i2c_cmd_loop(rt, rt->i2c_cmd_queue, rt->i2c_control_queue,
-                  s_cmd_i2c_set, TAG_I2C, SUSPEND_I2C_BIT);
+
+static void bus_sync_task(void *pv)
+{
+    bus_runtime_t *rt = (bus_runtime_t *)pv;
+    bus_engine_task_loop(rt, false, true, SUSPEND_SYNC_BIT);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1827,8 +2056,8 @@ static uint32_t    s_rx_error_count[SCHED_MAX_CHANNELS];
 
 static bool has_pending_cmd(bus_runtime_t *rt, int ch_idx)
 {
- return rt->pending_queues[ch_idx]
-   && uxQueueMessagesWaiting(rt->pending_queues[ch_idx]) > 0;
+ (void)rt;
+ return bus_pending_has(ch_idx);
 }
 
 /* Emit complete fixed-size chunks as soon as they are available.  A command
@@ -1840,8 +2069,7 @@ static void emit_ready_stream_chunks(bus_runtime_t *rt, int idx, int64_t now_us)
  stream_rx_t *s = &s_streams[idx];
  while (s->len > 0) {
   pending_cmd_t pcmd;
-  bool pending = rt->pending_queues[idx] &&
-                 xQueuePeek(rt->pending_queues[idx], &pcmd, 0) == pdTRUE;
+  bool pending = bus_pending_peek(idx, &pcmd);
   size_t target = bus_rx_boundary_length(s->len, pending,
                                          pending && pcmd.channel_cmd_v2,
                                          pending ? pcmd.read_size : 0);
@@ -1860,7 +2088,7 @@ static void emit_ready_stream_chunks(bus_runtime_t *rt, int idx, int64_t now_us)
     pending ? pcmd.command_template_id : 0,
     pending ? pcmd.command_index : 0);
   }
-  if (pending && consume_pending) (void)xQueueReceive(rt->pending_queues[idx], &pcmd, 0);
+  if (pending && consume_pending) (void)bus_pending_take(idx, &pcmd);
   if (pending && consume_pending) notify_pending_done(idx);
   if (pending && !consume_pending) s_stream_chunked[idx] = true;
   s->len -= target;
@@ -1884,7 +2112,7 @@ static uint32_t next_report_sequence(bus_runtime_t *rt, uint32_t channel_id)
  * rx_task has consumed the first response makes the FIFO head own the next
  * bytes, associating a control reply with a periodic sample (or vice versa).
  * rx_task releases this bounded fence after a complete response or timeout. */
-static bool wait_for_uart_response_slot(bus_runtime_t *rt, int ch_idx,
+static bool __attribute__((unused)) wait_for_uart_response_slot(bus_runtime_t *rt, int ch_idx,
                                         const char *tag, const bus_cmd_t *cmd)
 {
  if (__atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE)) return false;
@@ -1987,8 +2215,7 @@ static bool emit_buffered_frame(bus_runtime_t *rt, int idx, int64_t now_us)
 
  if (s->overflow) {
   pending_cmd_t pcmd;
-  bool pending = rt->pending_queues[idx] &&
-                 xQueueReceive(rt->pending_queues[idx], &pcmd, 0) == pdTRUE;
+  bool pending = bus_pending_take(idx, &pcmd);
    if (pending) notify_pending_done(idx);
   if (pending && pcmd.channel_cmd_v2) {
    queue_control_final(pcmd.control_slot, false, 0x02, NULL, 0);
@@ -2012,7 +2239,7 @@ static bool emit_buffered_frame(bus_runtime_t *rt, int idx, int64_t now_us)
   * exactly on a boundary and there are no residual bytes. */
  if (s->len == 0 && s_stream_chunked[idx] && has_pending_cmd(rt, idx)) {
   pending_cmd_t pcmd;
-  if (xQueueReceive(rt->pending_queues[idx], &pcmd, 0) == pdTRUE) {
+  if (bus_pending_take(idx, &pcmd)) {
    notify_pending_done(idx);
    s_stream_chunked[idx] = false;
    s_last_rx_us[idx] = 0;
@@ -2023,7 +2250,7 @@ static bool emit_buffered_frame(bus_runtime_t *rt, int idx, int64_t now_us)
 
  if (has_pending_cmd(rt, idx)) {
   pending_cmd_t pcmd;
-  if (xQueuePeek(rt->pending_queues[idx], &pcmd, 0) != pdTRUE) return false;
+  if (!bus_pending_peek(idx, &pcmd)) return false;
   /* Short-read rule.  For the legacy write-response path a reply shorter than
    * read_size means the slave answered incompletely, and that must stay an
    * error.  ChannelCmdV2 is different (2026-10-03): read_size there is the
@@ -2040,7 +2267,7 @@ static bool emit_buffered_frame(bus_runtime_t *rt, int idx, int64_t now_us)
    * per-action verifier (VerifyControlAction), decide whether it is valid.
    * A genuinely silent sensor still fails, via expire_uart_state() timeout. */
   if (pcmd.read_size > 0 && s->len < pcmd.read_size && !pcmd.channel_cmd_v2) {
-   (void)xQueueReceive(rt->pending_queues[idx], &pcmd, 0);
+   (void)bus_pending_take(idx, &pcmd);
    notify_pending_done(idx);
    /* Short read = the sensor answered incompletely: a command error.
     * 2026-09-30: move the counter the server reads (sched_command_t), not
@@ -2075,7 +2302,7 @@ static bool emit_buffered_frame(bus_runtime_t *rt, int idx, int64_t now_us)
     s->buffer, s->len, 0, pcmd.request_id, pcmd.edge_device_id,
     pcmd.command_template_id, pcmd.command_index);
   }
-  (void)xQueueReceive(rt->pending_queues[idx], &pcmd, 0);
+  (void)bus_pending_take(idx, &pcmd);
    notify_pending_done(idx);
  } else {
   /* Passive/terminal data follows the same automatic boundary path. */
@@ -2111,7 +2338,6 @@ static bool hw_boundary_pending(bus_runtime_t *rt, int idx)
 
 static bool complete_idle_response(bus_runtime_t *rt, int idx, int64_t now_us)
 {
- stream_rx_t *s = &s_streams[idx];
  if (s_last_rx_us[idx] == 0 ||
      now_us - s_last_rx_us[idx] < UART_IDLE_THRESHOLD_US)
   return false;
@@ -2289,18 +2515,18 @@ static uint32_t expire_uart_state(bus_runtime_t *rt)
  int64_t now_us = esp_timer_get_time();
  uint32_t completions = 0;
  for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-  if (!rt->pending_queues[i] || !rt->bus_ctx[i].initialized ||
+  if (!rt->bus_ctx[i].initialized ||
       (rt->bus_ctx[i].bus_type != BUS_TYPE_UART &&
        rt->bus_ctx[i].bus_type != BUS_TYPE_USB)) continue;
 
   if (complete_idle_response(rt, i, now_us)) completions++;
 
   pending_cmd_t pcmd;
-  if (xQueuePeek(rt->pending_queues[i], &pcmd, 0) != pdTRUE ||
+  if (!bus_pending_peek(i, &pcmd) ||
       pcmd.rx_timeout_ms == 0 || pcmd.tx_timestamp == 0) continue;
   int64_t elapsed_ms = (now_us - pcmd.tx_timestamp) / 1000;
   if (elapsed_ms <= (int64_t)pcmd.rx_timeout_ms) continue;
-  if (xQueueReceive(rt->pending_queues[i], &pcmd, 0) != pdTRUE) continue;
+  if (!bus_pending_take(i, &pcmd)) continue;
    notify_pending_done(i);
   completions++;
   s_rx_timeout_count[i]++;
@@ -2363,7 +2589,7 @@ static TickType_t rx_wait_ticks(bus_runtime_t *rt)
    if (deadline < next_us) next_us = deadline;
   }
   pending_cmd_t pcmd;
-  if (rt->pending_queues[i] && xQueuePeek(rt->pending_queues[i], &pcmd, 0) == pdTRUE &&
+  if (bus_pending_peek(i, &pcmd) &&
       pcmd.rx_timeout_ms > 0 && pcmd.tx_timestamp > 0) {
    int64_t deadline = pcmd.tx_timestamp + (int64_t)pcmd.rx_timeout_ms * 1000;
    if (deadline < next_us) next_us = deadline;
@@ -2440,10 +2666,15 @@ static void rx_task(void *pv)
  * 现在：依赖方向保持单向（main -> bus_worker / main -> msg_handler），
  * 由 main.c 显式注入；未注入时【可见地】失败，而不是静默降级。 */
 
-void bus_worker_start(bus_runtime_t *rt)
+void bus_core_start(bus_runtime_t *rt)
 {
  ensure_suspend_events();
  s_runtime = rt;
+ if (!bus_core_state_ensure()) {
+  ESP_LOGE("BUS_WORKER", "bus_core state allocation failed; not starting bus workers");
+  return;
+ }
+ bus_core_reset_all_state();
 
  /* ⭐ 2026-10-10：创建命令 fence 的事件等待对象（每总线槽一个二值信号量）。
   * 见 s_pending_done / UART_RESPONSE_WAIT_MS 的说明。
@@ -2458,11 +2689,8 @@ void bus_worker_start(bus_runtime_t *rt)
             "to %d ms polling (throughput will be lower)", i, UART_RESPONSE_WAIT_MS);
   }
  }
- /* 默认注入 DataBatch(0x20) 编码器（msg_handler 的强定义；main/ 若另行
-  * 注入会覆盖此默认值）。放在 start() 而不是 report_path_init()：编码器
-  * 只被 report_tx 使用，而 report_tx 由 report_path_init() 创建。 */
- /* D-06：不再兜底 —— 未注入就是配置错误，必须【看得见】。
-  * 静默降级（悄悄退回逐样本 0x03）正是弱符号时代最难查的故障形态。 */
+ /* D-06：未注入就是配置错误，必须【看得见】。静默降级（悄悄退回逐样本
+  * 0x03）正是弱符号时代最难查的故障形态。 */
  if (s_data_batch_cb == NULL) {
   ESP_LOGE(TAG_RX, "DataBatch encoder NOT injected: aggregation disabled "
                    "(capability bit may be advertised but 0x20 will never be sent). "
@@ -2472,49 +2700,34 @@ void bus_worker_start(bus_runtime_t *rt)
  report_path_init();
  if (!s_report_path_started) {
   /* report_path_init() failed (or was never able to build its pool).  Starting
-   * the RX/cmd tasks here would let rx_task write into a NULL stream buffer. */
+   * the RX/engine tasks here would let rx_task write into a NULL stream buffer. */
   ESP_LOGE("BUS_WORKER", "report path unavailable; not starting bus workers");
   return;
  }
- rebuild_cmd_queue_sets(rt);
+ /* The scheduler submits samples through the shared command pool from now on
+  * (app_callbacks' scheduler_queues_t handles are all NULL and ignored). */
+ scheduler_set_sample_submit(bus_core_submit_sample, bus_core_get_sample_free_slots);
  rebuild_uart_event_set(rt);
  xTaskCreate(rx_task, "rx_task", RX_STACK,
   (void *)rt, RX_PRIO, &s_rx_task_h);
- /* ⭐ 2026-10-08：UART 任务数**由硬件表派生**（P8：型号差异必须显式，
-  * 且"有几个 UART"hw_tables 已经写清楚了 —— 不该在这里再写死一遍）。
-  *
-  * 缺陷：原先无条件建 cmd_u0/u1/u2 三个。而 **C6 只有 2 个 UART**
-  * （hw_tables.c 的 C6 分支 HW_UART_COUNT=2），于是 cmd_u2 在 C6 上
-  * **永远收不到命令**：
-  *   · 后端只知道 2 个 UART（ResourceReport 只含 hw_uarts 那 2 条）
-  *   · bus_manager 按 hw_uarts 校验 controller_id ⇒ UART2 无法注册
-  *   · scheduler.dispatch_queue 的 UART_NUM_2 分支永不命中
-  * ⇒ 白占 **4096 B 内部连续块** + 一对队列 + TCB，而 C6 的门禁是 12 KiB。
-  *
-  * ⚠ 这不是"顺手省内存"：它是 P8 要求的"三型号差异显式化"没做到的地方。
-  * ⚠ S3/S3P 的 HW_UART_COUNT=3 ⇒ 仍建 3 个，**行为与改动前逐字节一致**。
-  * ⚠ 用 static_assert 钉住上限：下面的分支只写到 u2，若哪天有 4 UART 的
-  *   型号加进来，这里会**编译失败**而不是静默少建一个任务。 */
- _Static_assert(HW_UART_COUNT <= 3,
-                "bus_worker 的 UART 任务分支只写到 cmd_u2；"
-                "新增更多 UART 的型号时必须在这里补分支（不要静默少建任务）");
- xTaskCreate(cmd_task_uart0, "cmd_u0", UART_STACK,
-  (void *)rt, CMD_PRIO, &s_cmd_u0_h);
- if (HW_UART_COUNT >= 2) {
-  xTaskCreate(cmd_task_uart1, "cmd_u1", UART_STACK,
-   (void *)rt, CMD_PRIO, &s_cmd_u1_h);
+ /* Single event-driven engine replaces the five per-bus cmd tasks
+  * (design §15.5).  Task stack total with rx_task + report_tx:
+  * 6144 + 4096 + 6144 = 16384 B (was 30720 B). */
+ xTaskCreate(bus_engine_task, "bus_engine", ENGINE_STACK,
+  (void *)rt, CMD_PRIO, &s_engine_task_h);
+ if (s_core_cfg.spi_i2c_sync_task) {
+  ESP_LOGW("BUS_WORKER", "fallback enabled: dedicated bus_sync task handles SPI/I2C");
+  xTaskCreate(bus_sync_task, "bus_sync", SYNC_STACK,
+   (void *)rt, CMD_PRIO, &s_sync_task_h);
  }
- if (HW_UART_COUNT >= 3) {
-  xTaskCreate(cmd_task_uart2, "cmd_u2", UART_STACK,
-   (void *)rt, CMD_PRIO, &s_cmd_u2_h);
- }
- xTaskCreate(cmd_task_spi, "cmd_spi", SPI_I2C_STACK,
-  (void *)rt, CMD_PRIO, &s_cmd_spi_h);
- xTaskCreate(cmd_task_i2c, "cmd_i2c", SPI_I2C_STACK,
-  (void *)rt, CMD_PRIO, &s_cmd_i2c_h);
 }
 
-bool bus_worker_suspend(void)
+void bus_worker_start(bus_runtime_t *rt)
+{
+ bus_core_start(rt);
+}
+
+bool bus_core_suspend(void)
 {
  if (!ensure_suspend_events()) {
   ESP_LOGE("BUS_WORKER", "Cannot suspend: event group unavailable");
@@ -2526,13 +2739,11 @@ bool bus_worker_suspend(void)
  for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
   if (s_plan_active[i]) notify_batch_waiter(&s_batch_rx[i]);
  }
+ bus_engine_wake();
  EventBits_t active = 0;
  if (s_rx_task_h) active |= SUSPEND_RX_BIT;
- if (s_cmd_u0_h) active |= SUSPEND_U0_BIT;
- if (s_cmd_u1_h) active |= SUSPEND_U1_BIT;
- if (s_cmd_u2_h) active |= SUSPEND_U2_BIT;
- if (s_cmd_spi_h) active |= SUSPEND_SPI_BIT;
- if (s_cmd_i2c_h) active |= SUSPEND_I2C_BIT;
+ if (s_engine_task_h) active |= SUSPEND_ENGINE_BIT;
+ if (s_sync_task_h) active |= SUSPEND_SYNC_BIT;
  if (active) {
   EventBits_t observed = xEventGroupWaitBits(
       s_suspend_events, active, pdFALSE, pdTRUE,
@@ -2551,7 +2762,12 @@ bool bus_worker_suspend(void)
  return true;
 }
 
-void bus_worker_resume(void)
+bool bus_worker_suspend(void)
+{
+ return bus_core_suspend();
+}
+
+void bus_core_resume(void)
 {
  for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
   s_streams[i].len = 0;
@@ -2562,14 +2778,41 @@ void bus_worker_resume(void)
  rebuild_uart_event_set(s_runtime);
  __atomic_store_n(&s_suspend_requested, false, __ATOMIC_RELEASE);
  if (s_suspend_events) xEventGroupClearBits(s_suspend_events, SUSPEND_ALL_BITS);
+ bus_engine_wake();
  ESP_LOGI("BUS_WORKER", "Resumed");
 }
 
-static void discard_command_queue(QueueHandle_t queue)
+void bus_worker_resume(void)
 {
- if (!queue) return;
- bus_cmd_t cmd;
- while (xQueueReceive(queue, &cmd, 0) == pdTRUE) {
+ bus_core_resume();
+}
+
+static void discard_pool_commands(void)
+{
+ if (!s_cmd_pool) return;
+ for (;;) {
+  bus_cmd_t cmd;
+  bool got = false;
+  taskENTER_CRITICAL(&s_bus_state_mux);
+  int pick = -1;
+  uint32_t seq = UINT32_MAX;
+  for (uint32_t i = 0; i < BUS_CMD_POOL_SLOTS; i++) {
+   if (s_cmd_pool->slots[i].used && s_cmd_pool->slots[i].sequence < seq) {
+    seq = s_cmd_pool->slots[i].sequence;
+    pick = (int)i;
+   }
+  }
+  if (pick >= 0) {
+   cmd = s_cmd_pool->slots[pick].cmd;
+   if (s_cmd_pool->slots[pick].priority == BUS_CMD_PRIO_CONTROL)
+    s_cmd_pool->queued_control--;
+   else
+    s_cmd_pool->queued_sample--;
+   s_cmd_pool->slots[pick].used = false;
+   got = true;
+  }
+  taskEXIT_CRITICAL(&s_bus_state_mux);
+  if (!got) return;
   if (cmd.channel_cmd_v2) complete_control(&cmd, false, 1007, NULL, 0);
   else if (cmd.type == CMD_WRITE)
    queue_write_rsp(cmd.request_id, false, 1007, "configuration changed before dispatch");
@@ -2579,40 +2822,25 @@ static void discard_command_queue(QueueHandle_t queue)
 void bus_worker_discard_queued(bus_runtime_t *rt)
 {
  if (!rt || rt != s_runtime || !__atomic_load_n(&s_suspend_requested, __ATOMIC_ACQUIRE)) return;
- discard_command_queue(rt->uart0_cmd_queue);
- discard_command_queue(rt->uart1_cmd_queue);
- discard_command_queue(rt->uart2_cmd_queue);
- discard_command_queue(rt->spi_cmd_queue);
- discard_command_queue(rt->i2c_cmd_queue);
- discard_command_queue(rt->uart0_control_queue);
- discard_command_queue(rt->uart1_control_queue);
- discard_command_queue(rt->uart2_control_queue);
- discard_command_queue(rt->spi_control_queue);
- discard_command_queue(rt->i2c_control_queue);
+ discard_pool_commands();
  for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
   pending_cmd_t pending;
-  bool drained = false;
-  while (rt->pending_queues[i] && xQueueReceive(rt->pending_queues[i], &pending, 0) == pdTRUE) {
-   drained = true;
+  bool drained = bus_pending_take(i, &pending);
+  if (drained) {
    if (pending.channel_cmd_v2)
     queue_control_final(pending.control_slot, false, 1007, NULL, 0);
    else if (pending.request_id)
     queue_write_rsp(pending.request_id, false, 1007, "configuration changed before response");
+   notify_pending_done(i);
   }
-  /* 出队循环结束后唤醒：等待者此时看到 pending 已空，会立即离开 fence。 */
-  if (drained) notify_pending_done(i);
  }
 }
 
-void bus_worker_stop(void)
+void bus_core_stop(void)
 {
+ if (s_sync_task_h) { vTaskDelete(s_sync_task_h); s_sync_task_h = NULL; }
+ if (s_engine_task_h) { vTaskDelete(s_engine_task_h); s_engine_task_h = NULL; }
  if (s_rx_task_h)  { vTaskDelete(s_rx_task_h);  s_rx_task_h  = NULL; }
- if (s_cmd_u0_h)   { vTaskDelete(s_cmd_u0_h);   s_cmd_u0_h   = NULL; }
- if (s_cmd_u1_h)   { vTaskDelete(s_cmd_u1_h);   s_cmd_u1_h   = NULL; }
- if (s_cmd_u2_h)   { vTaskDelete(s_cmd_u2_h);   s_cmd_u2_h   = NULL; }
- if (s_cmd_spi_h)  { vTaskDelete(s_cmd_spi_h);  s_cmd_spi_h  = NULL; }
- if (s_cmd_i2c_h)  { vTaskDelete(s_cmd_i2c_h);  s_cmd_i2c_h  = NULL; }
- destroy_cmd_queue_sets();
  destroy_uart_event_set();
  /* ⭐ 2026-10-10：任务已全部删除，等待者不存在了 —— 释放 fence 信号量。
   * 顺序：必须在 vTaskDelete 之后（否则被删除的任务可能仍持有/等待它）。 */
@@ -2623,6 +2851,12 @@ void bus_worker_stop(void)
   }
  }
  report_path_deinit();
+ bus_core_state_free();
+}
+
+void bus_worker_stop(void)
+{
+ bus_core_stop();
 }
 
 uint32_t bus_worker_get_rx_timeout_count(int channel)
@@ -2631,22 +2865,47 @@ uint32_t bus_worker_get_rx_timeout_count(int channel)
  return 0;
 }
 
-/* D-14：这两个 getter 保留为【兼容转发】—— 仍可能有调用方（如诊断打印）。
+uint32_t bus_core_get_rx_timeout_count(uint32_t channel_id)
+{
+ if (s_runtime && s_runtime->bus_ch) {
+  for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
+   if (s_runtime->bus_ch[i] == channel_id) return s_rx_timeout_count[i];
+  }
+ }
+ return channel_id < SCHED_MAX_CHANNELS ? s_rx_timeout_count[channel_id] : 0;
+}
+
+/* D-14：这些 getter 保留为【兼容转发】—— 仍可能有调用方（如诊断打印）。
  * 真正的数据源已在中立组件 report_stats；msg_handler 不再经由这里读取，
  * 因此不再产生依赖环。 */
-uint32_t bus_worker_get_report_drop_count(void)
+uint32_t bus_core_get_report_drop_count(void)
 {
  return report_stats_get_drop_count();
 }
 
-uint32_t bus_worker_get_report_queue_high_water(void)
+uint32_t bus_core_get_report_queue_high_water(void)
 {
  return report_stats_get_queue_high_water();
 }
 
+uint32_t bus_worker_get_report_drop_count(void)
+{
+ return bus_core_get_report_drop_count();
+}
+
+uint32_t bus_worker_get_report_queue_high_water(void)
+{
+ return bus_core_get_report_queue_high_water();
+}
+
+bool bus_core_data_batch_encoder_present(void)
+{
+ return bus_worker_data_batch_encoder_present();
+}
+
 uint32_t bus_worker_get_min_stack_watermark(void)
 {
- TaskHandle_t handles[] = {s_cmd_u0_h, s_cmd_u1_h, s_cmd_u2_h, s_cmd_spi_h, s_cmd_i2c_h, s_rx_task_h};
+ TaskHandle_t handles[] = {s_engine_task_h, s_sync_task_h, s_rx_task_h};
  uint32_t minimum = UINT32_MAX;
  for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {
   if (!handles[i]) continue;

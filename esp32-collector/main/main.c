@@ -410,9 +410,13 @@ static void status_task(void *pv)
         if (mem_periodic) {
             static const char *names[] = {
                 "status", "ota_confirm", "sync", "rx_task",
-                "cmd_u0", "cmd_u1", "cmd_u2",
-                "cmd_spi", "cmd_i2c", "report_tx",
-                "hello_super", "periph_worker", "periph_rsp", "rgb_led",
+                /* task-4（2027-01-01）：5 个按总线拆分的 cmd_u0/u1/u2/spi/i2c
+                 * 任务已收敛为单个事件驱动 bus_engine（6144 B 栈）。 */
+                "bus_engine", "report_tx",
+                /* task-3（periph-merge）：periph_rsp 任务已删除，只保留
+                 * periph_worker；继续采样一个不存在的名字只会带来每 60 s
+                 * 一次无效的 xTaskGetHandle 查找。 */
+                "hello_super", "periph_worker", "rgb_led",
                 "factory_reset",
                 /* ⭐ task-34：以下两个任务此前**不在采样名单里**。
                  *
@@ -2056,6 +2060,10 @@ void app_main(void)
     log_boot_heap("after periph");
     ota_init();
     scheduler_init();
+    /* task-4：调度器改由 bus_core 共享命令池提交采样。在 bus_worker_start()
+     * 之前也安装一次，避免启动尾段若已有 ConfigManifest 到达时
+     * scheduler_prepare() 因 app_state 不再创建每总线队列而误拒。 */
+    scheduler_set_sample_submit(bus_core_submit_sample, bus_core_get_sample_free_slots);
     log_boot_heap("after ota+sched");
 
     /* ---- Transports ---- */
@@ -2188,10 +2196,12 @@ void app_main(void)
      * trace 窗口 = 一次 mTLS 连接，实测到的机制：
      *   · `device_link_wiring_init()` 建 devlink 任务后，该任务**立刻**开始连接
      *     （WiFi 此时已就绪）⇒ 进入 mbedTLS 握手；
-     *   · 而 app_main 继续往下走到 `bus_worker_start()`，它要建 **7 个任务**
+     *   · 而 app_main 继续往下走到 `bus_worker_start()`。当时它建 **7 个任务**
      *     （report_tx + rx_task + cmd_u0..2 + cmd_spi + cmd_i2c），
      *     **每个栈 4096 B、全在内部 RAM**（trace 里 7 条 4096 B 记录，调用栈指向
      *     `xTaskCreatePinnedToCore` ← `report_path_init`/`bus_worker_start`）；
+     *     task-4 之后只剩 3 个任务（report_tx 6144 + rx_task 4096 + bus_engine 6144），
+     *     但下面的顺序敏感性结论仍适用于这 3 个任务与 TLS 握手的并发。
      *   · 两者**并发** ⇒ 7×4096 的连续块需求与握手缓冲交错 ⇒ largest 塌到 7680。
      *
      * ⚠ **但"提前到链路之前"实测更差**（before_connect 的 largest 从 31744 掉到 12288）——

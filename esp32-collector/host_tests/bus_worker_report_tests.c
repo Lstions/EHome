@@ -158,6 +158,11 @@ static void test_control_final_cb(uint8_t slot, bool success, uint32_t code,
     g_last_final_success = success;
 }
 
+void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
+                                 scheduler_sample_free_fn free_slots) {
+    (void)submit; (void)free_slots;
+}
+
 static void reset_counters(void) {
     g_data_rpt_count = 0;
     g_control_final_count = 0;
@@ -375,20 +380,18 @@ static void test_report_enqueue_null_data_with_len(void) {
 static bus_dma_ctx_t  s_rt_bus_ctx[SCHED_MAX_CHANNELS];
 static uint32_t       s_rt_bus_ch[SCHED_MAX_CHANNELS];
 static char           s_rt_bus_hw_id[SCHED_MAX_CHANNELS * 16];
-static QueueHandle_t  s_rt_pending_queues[SCHED_MAX_CHANNELS];
 
 static void init_test_runtime(bus_runtime_t *rt) {
     memset(rt, 0, sizeof(*rt));
+    bus_core_reset_all_state();
     rt->bus_ctx = s_rt_bus_ctx;
     rt->bus_ch = s_rt_bus_ch;
     rt->bus_hw_id = s_rt_bus_hw_id;
-    rt->pending_queues = s_rt_pending_queues;
     rt->dma_pool = NULL;
     rt->find_ctx = NULL;
     rt->lease_hints_valid = false;
     memset(s_rt_bus_ctx, 0, sizeof(s_rt_bus_ctx));
     memset(s_rt_bus_ch, 0, sizeof(s_rt_bus_ch));
-    memset(s_rt_pending_queues, 0, sizeof(s_rt_pending_queues));
     /* Reset stream state */
     memset(s_streams, 0, sizeof(s_streams));
     memset(s_last_rx_us, 0, sizeof(s_last_rx_us));
@@ -465,7 +468,6 @@ static void test_emit_read_size_boundary(void) {
      * Use request_id=0 so the emitted report goes to the telemetry queue
      * (report_is_critical(0, 0, ...) is false).  edge_device_id is still
      * set to verify routing metadata is preserved. */
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.request_id = 0;
@@ -474,7 +476,7 @@ static void test_emit_read_size_boundary(void) {
     pcmd.edge_device_id = 55;
     pcmd.command_template_id = 77;
     pcmd.command_index = 3;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     /* Fill stream with 250 bytes; read_size=100 → one 100B chunk consumed */
     stream_rx_t *s = &s_streams[0];
@@ -501,11 +503,6 @@ static void test_emit_read_size_boundary(void) {
     CHECK(count == 1, "should emit one 100B chunk from read_size boundary");
     CHECK(s->len == 150, "150 bytes should remain after 100B consumed");
 
-    /* Cleanup */
-    if (rt.pending_queues[0]) {
-        vQueueDelete(rt.pending_queues[0]);
-        rt.pending_queues[0] = NULL;
-    }
 }
 
 static void test_emit_channel_cmd_v2_final(void) {
@@ -519,13 +516,12 @@ static void test_emit_channel_cmd_v2_final(void) {
     rt.bus_ch[0] = 50;
 
     /* Pending cmd with channel_cmd_v2 = true → queue_control_final */
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.read_size = 64;
     pcmd.channel_cmd_v2 = true;
     pcmd.control_slot = 7;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     stream_rx_t *s = &s_streams[0];
     s->len = 64;
@@ -549,12 +545,9 @@ static void test_emit_channel_cmd_v2_final(void) {
 
     /* Pending cmd consumed because read_size > 0 */
     pending_cmd_t peek;
-    bool still_pending = (rt.pending_queues[0] &&
-                          xQueuePeek(rt.pending_queues[0], &peek, 0) == pdTRUE);
+    bool still_pending = bus_pending_peek(0, &peek);
     CHECK(!still_pending, "pending cmd with read_size>0 should be consumed");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 /* =====================================================================
@@ -640,14 +633,13 @@ static void test_idle_completion_with_pending_cmd(void) {
     init_test_runtime(&rt);
     rt.bus_ch[0] = 77;
 
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.request_id = 42;
     pcmd.read_size = 0;
     pcmd.channel_cmd_v2 = false;
     pcmd.edge_device_id = 10;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     /* 80 bytes in buffer, idle gap > 10ms */
     s_last_rx_us[0] = 1000;
@@ -672,12 +664,9 @@ static void test_idle_completion_with_pending_cmd(void) {
 
     /* Pending cmd should be consumed */
     pending_cmd_t peek;
-    bool still_pending = (rt.pending_queues[0] &&
-                          xQueuePeek(rt.pending_queues[0], &peek, 0) == pdTRUE);
+    bool still_pending = bus_pending_peek(0, &peek);
     CHECK(!still_pending, "pending cmd should be consumed on idle completion");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 static void test_idle_completion_chunked_no_residual(void) {
@@ -688,13 +677,12 @@ static void test_idle_completion_chunked_no_residual(void) {
     init_test_runtime(&rt);
     rt.bus_ch[0] = 88;
 
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.request_id = 0;
     pcmd.read_size = 0;
     pcmd.channel_cmd_v2 = false;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     /* Stream was chunked (emitted full blocks), no residual bytes, but
      * pending cmd still alive → idle gap closes the descriptor. */
@@ -707,13 +695,10 @@ static void test_idle_completion_chunked_no_residual(void) {
 
     /* Pending cmd consumed */
     pending_cmd_t peek;
-    bool still_pending = (rt.pending_queues[0] &&
-                          xQueuePeek(rt.pending_queues[0], &peek, 0) == pdTRUE);
+    bool still_pending = bus_pending_peek(0, &peek);
     CHECK(!still_pending, "pending cmd should be consumed on chunked idle completion");
     CHECK(s_stream_chunked[0] == false, "s_stream_chunked cleared");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 /* Short read, ChannelCmdV2.  The expectation here flipped on 2026-10-03.
@@ -746,14 +731,13 @@ static void test_idle_short_read_is_delivered_for_v2(void) {
     bus_runtime_t rt;
     init_test_runtime(&rt);
     rt.bus_ch[0] = 91;
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
 
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.read_size = 100;
     pcmd.channel_cmd_v2 = true;
     pcmd.control_slot = 9;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     s_last_rx_us[0] = 1000;
     s_streams[0].len = 40;
@@ -771,12 +755,10 @@ static void test_idle_short_read_is_delivered_for_v2(void) {
         CHECK(final.raw_len == 40,
               "short V2 read must carry every byte that arrived");
     }
-    CHECK(uxQueueMessagesWaiting(rt.pending_queues[0]) == 0,
+    CHECK(!bus_pending_has(0),
           "short read pending descriptor should be consumed");
     CHECK(s_streams[0].len == 0, "short read buffer should be cleared");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 /* The counterpart: the legacy (non-V2) write-response path must STILL treat a
@@ -790,14 +772,13 @@ static void test_idle_short_read_legacy_is_failure(void) {
     bus_runtime_t rt;
     init_test_runtime(&rt);
     rt.bus_ch[0] = 92;
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
 
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.read_size = 100;
     pcmd.channel_cmd_v2 = false;   /* the path that must keep failing short reads */
     pcmd.request_id = 7;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     s_last_rx_us[0] = 1000;
     s_streams[0].len = 40;
@@ -805,7 +786,7 @@ static void test_idle_short_read_legacy_is_failure(void) {
 
     CHECK(complete_idle_response(&rt, 0, 15000),
           "legacy idle short read should complete as a failure");
-    CHECK(uxQueueMessagesWaiting(rt.pending_queues[0]) == 0,
+    CHECK(!bus_pending_has(0),
           "legacy short read pending descriptor should be consumed");
     CHECK(s_streams[0].len == 0, "legacy short read buffer should be cleared");
     /* It must be reported as an error on the telemetry path, not as data. */
@@ -821,8 +802,6 @@ static void test_idle_short_read_legacy_is_failure(void) {
     }
     CHECK(saw_error, "legacy short read must still report error 0x03");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 static void test_idle_overflow_is_failure(void) {
@@ -833,14 +812,13 @@ static void test_idle_overflow_is_failure(void) {
     bus_runtime_t rt;
     init_test_runtime(&rt);
     rt.bus_ch[0] = 92;
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
 
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.read_size = 0;
     pcmd.channel_cmd_v2 = true;
     pcmd.control_slot = 10;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     s_last_rx_us[0] = 1000;
     s_streams[0].overflow = true;
@@ -856,12 +834,10 @@ static void test_idle_overflow_is_failure(void) {
         CHECK(final.success == false, "overflow V2 read must not be successful");
         CHECK(final.error_code == 0x02, "overflow V2 read should use error 0x02");
     }
-    CHECK(uxQueueMessagesWaiting(rt.pending_queues[0]) == 0,
+    CHECK(!bus_pending_has(0),
           "overflow pending descriptor should be consumed");
     CHECK(s_streams[0].overflow == false, "overflow marker should be cleared after reporting");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 static void test_timeout_discards_partial_stream(void) {
@@ -874,7 +850,6 @@ static void test_timeout_discards_partial_stream(void) {
     rt.bus_ch[0] = 93;
     rt.bus_ctx[0].initialized = true;
     rt.bus_ctx[0].bus_type = BUS_TYPE_UART;
-    rt.pending_queues[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
 
     pending_cmd_t pcmd;
     memset(&pcmd, 0, sizeof(pcmd));
@@ -883,7 +858,7 @@ static void test_timeout_discards_partial_stream(void) {
     pcmd.read_size = 100;
     pcmd.tx_timestamp = 1000;
     pcmd.rx_timeout_ms = 1;
-    xQueueSend(rt.pending_queues[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     /* The hard timeout fires before the 10ms idle boundary. */
     g_test_time_us = 3000;
@@ -903,8 +878,6 @@ static void test_timeout_discards_partial_stream(void) {
     CHECK(s_last_rx_us[0] == 0, "timeout must clear idle timestamp");
     CHECK(s_stream_chunked[0] == false, "timeout must clear chunk state");
 
-    vQueueDelete(rt.pending_queues[0]);
-    rt.pending_queues[0] = NULL;
 }
 
 static void test_idle_no_completion_empty_no_chunked(void) {

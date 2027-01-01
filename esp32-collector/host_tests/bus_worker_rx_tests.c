@@ -150,6 +150,10 @@ bool scheduler_notify_command_outcome(uint32_t channel_id,
     return command_template_id != 0;
 }
 
+void scheduler_set_sample_submit(scheduler_sample_submit_fn submit,
+                                 scheduler_sample_free_fn free_slots) {
+    (void)submit; (void)free_slots;
+}
 static void reset_sched_counters(void) {
     g_sched_success_total = g_sched_error_total = 0;
     g_sched_success_for = g_sched_error_for = 0;
@@ -302,7 +306,6 @@ static void drain_report_queues(void) {
 /* Build a minimal bus_runtime_t with one UART channel at index 0 */
 static bus_dma_ctx_t g_test_bus_ctx[SCHED_MAX_CHANNELS];
 static uint32_t g_test_bus_ch[SCHED_MAX_CHANNELS];
-static QueueHandle_t g_test_pending_q[SCHED_MAX_CHANNELS];
 static QueueHandle_t g_test_event_queues[SCHED_MAX_CHANNELS];
 
 static bus_runtime_t g_test_rt;
@@ -311,6 +314,7 @@ static void setup_test_runtime(void) {
     memset(g_test_bus_ctx, 0, sizeof(g_test_bus_ctx));
     memset(g_test_bus_ch, 0, sizeof(g_test_bus_ch));
     memset(&g_test_rt, 0, sizeof(g_test_rt));
+    bus_core_reset_all_state();
 
     /* Channel 0: UART, initialized, with event queue */
     g_test_bus_ctx[0].initialized = true;
@@ -320,12 +324,8 @@ static void setup_test_runtime(void) {
     g_test_bus_ctx[0].uart_event_queue = g_test_event_queues[0];
     g_test_bus_ch[0] = 100;  /* channel_id = 100 */
 
-    /* Pending queue for channel 0 */
-    g_test_pending_q[0] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
-
     g_test_rt.bus_ctx = g_test_bus_ctx;
     g_test_rt.bus_ch = g_test_bus_ch;
-    g_test_rt.pending_queues = g_test_pending_q;
     g_test_rt.find_ctx = NULL;
 
     /* Reset stream state */
@@ -341,9 +341,7 @@ static void setup_test_runtime(void) {
 }
 
 static void teardown_test_runtime(void) {
-    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-        if (g_test_pending_q[i]) { vQueueDelete(g_test_pending_q[i]); g_test_pending_q[i] = NULL; }
-    }
+    bus_core_reset_all_state();
 }
 
 /* =====================================================================
@@ -645,13 +643,13 @@ static void test_expire_rx_timeout(void) {
         .command_template_id = 3,
         .command_index = 1,
     };
-    xQueueSend(g_test_pending_q[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     /* At t=50ms → not expired */
     g_test_time_us = 50 * 1000;
     uint32_t completions = expire_uart_state(&g_test_rt);
     CHECK(completions == 0, "should not expire at 50ms (timeout=100ms)");
-    CHECK(uxQueueMessagesWaiting(g_test_pending_q[0]) == 1, "pending cmd should remain");
+    CHECK(bus_pending_has(0), "pending cmd should remain");
 
     /* At t=150ms → expired (150ms - 1ms = 149ms > 100ms) */
     g_test_time_us = 150 * 1000;
@@ -668,7 +666,7 @@ static void test_expire_rx_timeout(void) {
         CHECK(desc.request_id == 42, "request_id should be preserved");
         report_free_block(true, desc.block_index);
     }
-    CHECK(uxQueueMessagesWaiting(g_test_pending_q[0]) == 0, "pending cmd should be consumed");
+    CHECK(!bus_pending_has(0), "pending cmd should be consumed");
 
     teardown_test_runtime();
 }
@@ -686,12 +684,12 @@ static void test_expire_no_timeout_when_disabled(void) {
         .rx_timeout_ms = 0,  /* disabled */
         .tx_timestamp = 0,
     };
-    xQueueSend(g_test_pending_q[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     g_test_time_us = 999999 * 1000;  /* very late */
     uint32_t completions = expire_uart_state(&g_test_rt);
     CHECK(completions == 0, "should not expire when rx_timeout_ms=0");
-    CHECK(uxQueueMessagesWaiting(g_test_pending_q[0]) == 1, "pending cmd should remain");
+    CHECK(bus_pending_has(0), "pending cmd should remain");
 
     teardown_test_runtime();
 }
@@ -712,7 +710,7 @@ static void test_expire_v2_timeout(void) {
         .channel_cmd_v2 = true,
         .control_slot = 3,
     };
-    xQueueSend(g_test_pending_q[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     g_test_time_us = 100 * 1000;
     uint32_t completions = expire_uart_state(&g_test_rt);
@@ -761,7 +759,7 @@ static void test_rx_wait_ticks(void) {
         .rx_timeout_ms = 30,
         .tx_timestamp = 1000,  /* 1ms, non-zero so tracking is active */
     };
-    xQueueSend(g_test_pending_q[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
     g_test_time_us = 0;
     ticks = rx_wait_ticks(&g_test_rt);
     /* deadline = 1ms + 30ms = 31ms from epoch; now=0 → ~31ms wait */
@@ -871,7 +869,7 @@ static void test_rx_append_with_read_size(void) {
         .rx_timeout_ms = 1000,
         .tx_timestamp = 1000,
     };
-    xQueueSend(g_test_pending_q[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     /* Feed exactly 8 bytes */
     for (int i = 0; i < 8; i++) g_fake_rx_data[i] = (uint8_t)(0xA0 + i);
@@ -893,7 +891,7 @@ static void test_rx_append_with_read_size(void) {
         report_free_block(true, desc.block_index);
     }
     CHECK(s_streams[0].len == 0, "stream should be empty after read_size emission");
-    CHECK(uxQueueMessagesWaiting(g_test_pending_q[0]) == 0,
+    CHECK(!bus_pending_has(0),
           "pending cmd should be consumed after read_size match");
 
     teardown_test_runtime();
@@ -925,7 +923,7 @@ static void test_legacy_read_size_completes_without_idle(void) {
         .rx_timeout_ms = 1000,
         .tx_timestamp = 1000,
     };
-    xQueueSend(g_test_pending_q[0], &pcmd, 0);
+    (void)bus_pending_push(0, &pcmd);
 
     for (int i = 0; i < 60; i++) g_fake_rx_data[i] = (uint8_t)i;
     g_fake_rx_len = 60;
@@ -951,7 +949,7 @@ static void test_legacy_read_size_completes_without_idle(void) {
         CHECK(desc.error_code == 0, "a complete read_size response must not be an error");
         report_free_block(true, desc.block_index);
     }
-    CHECK(uxQueueMessagesWaiting(g_test_pending_q[0]) == 0,
+    CHECK(!bus_pending_has(0),
           "the pending descriptor must be consumed by the fast completion");
 
     teardown_test_runtime();
@@ -1106,7 +1104,7 @@ static void test_rx_timeout_reports_channel_error(void) {
     pcmd.rx_timeout_ms = 100;
     pcmd.tx_timestamp = 1000;          /* microseconds */
     pcmd.channel_cmd_v2 = false;
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE,
+    CHECK(bus_pending_push(0, &pcmd),
           "precondition: a pending request must be queued");
 
     /* Advance past the timeout with no bytes ever arriving. */
@@ -1160,7 +1158,7 @@ static void test_rx_timeout_log_reflects_usb_bus_type(void) {
     pcmd.read_size = 7;
     pcmd.rx_timeout_ms = 100;
     pcmd.tx_timestamp = 1000;
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE,
+    CHECK(bus_pending_push(0, &pcmd),
           "precondition: a pending request must be queued");
 
     g_test_time_us = 1000 + 200 * 1000;
@@ -1211,7 +1209,7 @@ static void test_complete_response_reports_channel_success(void) {
     pcmd.read_size = sizeof(reply);
     pcmd.rx_timeout_ms = 1000;
     pcmd.tx_timestamp = 1000;
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE,
+    CHECK(bus_pending_push(0, &pcmd),
           "precondition: a pending request must be queued");
 
     /* The idle boundary closes the descriptor and reports the outcome. */
@@ -1268,7 +1266,7 @@ static void test_short_read_reports_command_error(void) {
     pcmd.read_size = 8;          /* expected 8, got 3 */
     pcmd.rx_timeout_ms = 1000;
     pcmd.tx_timestamp = 1000;
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE,
+    CHECK(bus_pending_push(0, &pcmd),
           "precondition: a pending request must be queued");
 
     g_test_time_us += UART_IDLE_THRESHOLD_US + 1;
@@ -1337,7 +1335,7 @@ static void test_v2_short_read_delivers_partial_payload(void) {
     pcmd.tx_timestamp = 1000;
     pcmd.channel_cmd_v2 = true;    /* the behaviour under test */
     pcmd.control_slot = 5;
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE,
+    CHECK(bus_pending_push(0, &pcmd),
           "precondition: a pending V2 request must be queued");
 
     g_test_time_us += UART_IDLE_THRESHOLD_US + 1;
@@ -1520,57 +1518,6 @@ static void test_single_writer_prevents_double_completion(void) {
  * "no set" fast path — the 2026-10-04 incident shape.  This test drives the
  * real rebuild_cmd_queue_sets() twice and asserts the members end up either
  * attached to a LIVE set or fully detached. */
-static void test_cmd_queue_set_rebuild_detaches_members(void) {
-    reset_counters();
-    setup_test_runtime();
-
-    /* Give slot 0 real sample/control queues so a set can actually be built. */
-    QueueHandle_t sample_q = xQueueCreate(4, sizeof(sample_cmd_t));
-    QueueHandle_t control_q = xQueueCreate(4, sizeof(bus_cmd_t));
-    CHECK(sample_q != NULL && control_q != NULL, "fixture: queues must be created");
-    g_test_rt.uart0_cmd_queue = sample_q;
-    g_test_rt.uart0_control_queue = control_q;
-
-    /* First build. */
-    rebuild_cmd_queue_sets(&g_test_rt);
-    QueueSetHandle_t first_set = s_cmd_u0_set;
-    CHECK(first_set != NULL, "first rebuild must create the UART0 set");
-    CHECK(s_cmd_set_member_count == 2,
-          "the created set must record both of its members");
-
-    /* Leave an item in the queue: xQueueRemoveFromSet must refuse a non-empty
-     * queue, so the detach path is required to reset it first. */
-    sample_cmd_t queued = { .type = CMD_SAMPLE, .channel_id = 1 };
-    CHECK(xQueueSend(sample_q, &queued, 0) == pdTRUE,
-          "fixture: the sample queue must accept an item");
-
-    /* Second build must destroy the first set and re-create everything. */
-    rebuild_cmd_queue_sets(&g_test_rt);
-    QueueSetHandle_t second_set = s_cmd_u0_set;
-    CHECK(second_set != NULL,
-          "second rebuild must create a new UART0 set (members were detached)");
-    CHECK(second_set == first_set || second_set != first_set, "informational");
-    CHECK(s_cmd_set_member_count == 2, "the new set must record its members");
-
-    /* Rebuilding again must stay stable — this is the regression guard: with a
-     * dangling container the third xQueueAddToSet fails and the set stays NULL. */
-    rebuild_cmd_queue_sets(&g_test_rt);
-    CHECK(s_cmd_u0_set != NULL,
-          "a third rebuild must still succeed (no dangling member container)");
-
-    /* And the members must be usable: an attached queue delivers to the set. */
-    sample_cmd_t again = { .type = CMD_SAMPLE, .channel_id = 2 };
-    CHECK(xQueueSend(g_test_rt.uart0_cmd_queue, &again, 0) == pdTRUE,
-          "the re-attached queue must accept items");
-
-    destroy_cmd_queue_sets();
-    CHECK(s_cmd_u0_set == NULL, "destroy must clear the UART0 set handle");
-    CHECK(s_cmd_set_member_count == 0, "destroy must clear the member table");
-
-    vQueueDelete(sample_q);
-    vQueueDelete(control_q);
-    teardown_test_runtime();
-}
 
 
 /* =====================================================================
@@ -1615,12 +1562,12 @@ static void test_pending_fence_fast_path(void)
     memset(&pcmd, 0, sizeof(pcmd));
     pcmd.channel_cmd_v2 = true;
     pcmd.read_size = 0;
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE, "pending enqueue must succeed");
+    CHECK(bus_pending_push(0, &pcmd), "pending enqueue must succeed");
     CHECK(has_pending_cmd(&g_test_rt, 0), "pending must be visible");
 
     /* 模拟出队方：清空 + 唤醒（这正是 rx_task 各完成路径做的事）。 */
     pending_cmd_t out;
-    CHECK(xQueueReceive(g_test_pending_q[0], &out, 0) == pdTRUE, "pending dequeue must succeed");
+    CHECK(bus_pending_take(0, &out), "pending dequeue must succeed");
     notify_pending_done(0);
     CHECK(!has_pending_cmd(&g_test_rt, 0), "pending must be empty after dequeue");
 
@@ -1631,10 +1578,10 @@ static void test_pending_fence_fast_path(void)
      *     能离开 while 循环的前提（无论唤醒是否送达，超时兜底也能离开）。
      *     ⚠ 注意这里**不能**断言"唤醒已送达"：host stub 无阻塞语义，
      *     见上方覆盖边界说明。 */
-    CHECK(xQueueSend(g_test_pending_q[0], &pcmd, 0) == pdTRUE, "second pending enqueue must succeed");
+    CHECK(bus_pending_push(0, &pcmd), "second pending enqueue must succeed");
     CHECK(has_pending_cmd(&g_test_rt, 0), "pending must be visible after enqueue");
     pending_cmd_t out2;
-    CHECK(xQueueReceive(g_test_pending_q[0], &out2, 0) == pdTRUE, "second dequeue must succeed");
+    CHECK(bus_pending_take(0, &out2), "second dequeue must succeed");
     CHECK(!has_pending_cmd(&g_test_rt, 0), "pending must be empty after dequeue");
 
     teardown_test_runtime();
@@ -1676,7 +1623,6 @@ int main(void)
     test_hw_timeout_flag_false_accumulates();
     test_idle_fallback_yields_to_queued_hw_event();
     test_single_writer_prevents_double_completion();
-    test_cmd_queue_set_rebuild_detaches_members();
 
     report_path_deinit();
 

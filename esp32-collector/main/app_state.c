@@ -133,17 +133,6 @@ void app_state_init_bus_runtime(app_state_t *s, bus_runtime_t *rt)
     rt->bus_ch          = s->bus_ch;
     rt->bus_hw_id       = (char *)s->bus_hw_id;  /* flat 2D array cast */
     rt->dma_pool        = s->dma_pool;
-    rt->pending_queues  = s->pending_queues;
-    rt->uart0_cmd_queue = s->uart0_cmd_queue;
-    rt->uart1_cmd_queue = s->uart1_cmd_queue;
-    rt->uart2_cmd_queue = s->uart2_cmd_queue;
-    rt->spi_cmd_queue   = s->spi_cmd_queue;
-    rt->i2c_cmd_queue   = s->i2c_cmd_queue;
-    rt->uart0_control_queue = s->uart0_control_queue;
-    rt->uart1_control_queue = s->uart1_control_queue;
-    rt->uart2_control_queue = s->uart2_control_queue;
-    rt->spi_control_queue   = s->spi_control_queue;
-    rt->i2c_control_queue   = s->i2c_control_queue;
     rt->find_ctx        = bus_manager_find_ctx;  /* P2-8: breaks circular dependency */
 }
 
@@ -167,46 +156,16 @@ app_state_t *app_state_init(void)
         ESP_LOGE(TAG, "Failed to create config mutex!");
     }
 
-    /* P1 (2026-10-10): the legacy WriteCommand compat queue was removed.
-     * It was created here but never read anywhere in the repository (the only
-     * other occurrence was its declaration), so it held CMD_QUEUE_DEPTH x
-     * sizeof(bus_cmd_t) bytes of heap for nothing.  Per-bus queues below are
-     * the real command paths. */
-
-    /* Per-bus command queues (for cmd_task split).
-     *
-     * P2 (2026-10-10): the SAMPLE queues carry sample_cmd_t (the slim prefix,
-     * 180 B on target) because a sample command can never carry a batch plan.
-     * The CONTROL queues keep the full bus_cmd_t (700 B) since that is where
-     * ChannelCmdV2 batch plans travel.  See cmd_queue.h for why the two
-     * element types may differ inside one queue set. */
-    s_app.uart0_cmd_queue = xQueueCreate(16, sizeof(sample_cmd_t));
-    s_app.uart1_cmd_queue = xQueueCreate(16, sizeof(sample_cmd_t));
-    s_app.uart2_cmd_queue = xQueueCreate(16, sizeof(sample_cmd_t));
-    s_app.spi_cmd_queue   = xQueueCreate(8, sizeof(sample_cmd_t));
-    s_app.i2c_cmd_queue   = xQueueCreate(8, sizeof(sample_cmd_t));
-    /* P2b (2026-10-10): only the UART control queues can carry a batch plan.
-     * bus_manager rejects plan_step_count > 0 on anything but UART/USB, and
-     * spi_i2c_cmd_loop never reads a plan member (the plan guard lives inside
-     * uart_cmd_loop).  USB rides uart0_control_queue, so the three UART
-     * control queues keep the full element and SPI/I2C use the slim one. */
-    s_app.uart0_control_queue = xQueueCreate(8, sizeof(bus_cmd_t));
-    s_app.uart1_control_queue = xQueueCreate(8, sizeof(bus_cmd_t));
-    s_app.uart2_control_queue = xQueueCreate(8, sizeof(bus_cmd_t));
-    s_app.spi_control_queue   = xQueueCreate(8, sizeof(sample_cmd_t));
-    s_app.i2c_control_queue   = xQueueCreate(8, sizeof(sample_cmd_t));
+    /* task-4 (2027-01-01): the ten per-bus sample/control queues and the five
+     * per-channel pending queues are gone.  Commands now live in bus_core's
+     * fixed pool (16 sample slots + 4 control reserve) and the per-channel
+     * in-flight pending slot; see components/bus_worker/include/bus_pool.h.
+     * The legacy queue pointer fields above stay NULL on purpose (they only
+     * keep main/app_callbacks.c's scheduler_queues_t initializer compiling). */
 
     /* Zero the pool markers */
     for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
         s_app.bus_ch[i] = 0;
-    }
-
-    /* Per-channel pending queues (depth=PENDING_QUEUE_DEPTH, replaces race-prone single-slot arrays) */
-    for (int i = 0; i < SCHED_MAX_CHANNELS; i++) {
-        s_app.pending_queues[i] = xQueueCreate(PENDING_QUEUE_DEPTH, sizeof(pending_cmd_t));
-        if (s_app.pending_queues[i] == NULL) {
-            ESP_LOGE(TAG, "Failed to create pending queue for slot %d!", i);
-        }
     }
 
     /* DMA pool init (from chip-specific hw_profile table) */
