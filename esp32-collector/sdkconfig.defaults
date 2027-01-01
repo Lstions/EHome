@@ -127,13 +127,13 @@ CONFIG_ESP_WIFI_WPA3_COMPATIBLE_SUPPORT=y
 #
 # The BLE Kconfig values do NOT live in this shared file (nor in the target
 # defaults).  Each supported target/model has a defaults fragment under
-# config/ble/<target>.defaults -- esp32c6 for c6-*, esp32s3psram for s3p-* --
-# appended to SDKCONFIG_DEFAULTS by build_firmware.sh when EHOME_BLE is on
-# (profile default: on for c6-*, s3p-*; off for s3-*).  The fragment sets
-# CONFIG_EHOME_BLE_ENABLED=y plus the NimBLE and EHOME_BLE_* values, and is
-# placed before EXTRA_SDKCONFIG_DEFAULTS so a user file can still override a
-# single value.  EHOME_BLE=0 on c6-*/s3p-* leaves the fragment out and
-# compiles BLE out; s3-* has no BLE fragment (no PSRAM, untested).
+# config/ble/<target>.defaults -- esp32c6 for c6-*, esp32s3 for s3-* (no
+# PSRAM) and esp32s3psram for s3p-* -- appended to SDKCONFIG_DEFAULTS by
+# build_firmware.sh when EHOME_BLE is on (profile default: on for all
+# profiles).  The fragment sets CONFIG_EHOME_BLE_ENABLED=y plus the NimBLE
+# and EHOME_BLE_* values, and is placed before EXTRA_SDKCONFIG_DEFAULTS so a
+# user file can still override a single value.  EHOME_BLE=0 on any profile
+# leaves the fragment out and compiles BLE out.
 
 # Memory reclaim: keep the Wi-Fi driver code in flash instead of IRAM.
 #

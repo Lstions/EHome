@@ -4,8 +4,7 @@
 # (EHOME_BLE=1, or the s3p-* profile default). It enables the EHome BLE
 # switch, the NimBLE stack and the s3p BLE/PSRAM tuning together; when
 # EHOME_BLE is off the fragment is not appended, so none of these values
-# apply. s3-* profiles have no BLE fragment and build with EHOME_BLE=0;
-# direct menuconfig builds must apply the same values manually.
+# apply. Direct menuconfig builds must apply the same values manually.
 CONFIG_EHOME_BLE_ENABLED=y
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -19,9 +18,8 @@ CONFIG_EHOME_BLE_ENABLED=y
 # SMP 配对/绑定，所以 MAX_CCCDS 保持最小值。内存预算门禁的实测更新见
 # tools/mem_budget.json 与 docs/验证/内存与吞吐基线-2026-10-05.md。
 #
-# C6（产品 BLE 目标）与 s3p（BLE 真机验证型号）各有一份 defaults 片段；
-# s3-n8/s3-n16（无 PSRAM）没有片段，避免在未实测的型号上抬静态 DIRAM 并
-# 使内存门禁失据。
+# c6-*、s3-*（无 PSRAM）与 s3p-* 各有一份 defaults 片段；s3-* 使用
+# INTERNAL 分配、controller 留 IRAM（config/ble/esp32s3.defaults）。
 # ─────────────────────────────────────────────────────────────────────────────
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y

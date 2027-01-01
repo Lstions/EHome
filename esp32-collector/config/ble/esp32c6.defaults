@@ -18,9 +18,9 @@ CONFIG_EHOME_BLE_ENABLED=y
 # SMP 配对/绑定，所以 MAX_CCCDS 保持最小值。内存预算门禁的实测更新见
 # tools/mem_budget.json 与 docs/验证/内存与吞吐基线-2026-10-05.md。
 #
-# C6（产品 BLE 目标）与 s3p（BLE 真机验证型号）各有一份 defaults 片段；
-# s3-n8/s3-n16（无 PSRAM）没有片段，避免在未实测的型号上抬静态 DIRAM 并
-# 使内存门禁失据。
+# c6-*、s3-*（无 PSRAM）与 s3p-* 各有一份 defaults 片段：c6-* →
+# config/ble/esp32c6.defaults、s3-* → config/ble/esp32s3.defaults（INTERNAL，
+# controller 留 IRAM）、s3p-* → config/ble/esp32s3psram.defaults。
 # ─────────────────────────────────────────────────────────────────────────────
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y

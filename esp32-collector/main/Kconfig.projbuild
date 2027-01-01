@@ -33,8 +33,9 @@ menu "EHome Collector Configuration"
                 switches BT_ENABLED and BT_NIMBLE_ENABLED on or off together,
                 sets this switch, and appends or omits the target/model
                 defaults fragment (config/ble/esp32c6.defaults for c6-*,
-                config/ble/esp32s3psram.defaults for s3p-*) that carries the
-                BLE stack and board tuning values. Removing BLE completely
+                config/ble/esp32s3.defaults for s3-*, config/ble/
+                esp32s3psram.defaults for s3p-*) that carries the BLE stack
+                and board tuning values. Removing BLE completely
                 therefore requires this switch off together with
                 BT_ENABLED/BT_NIMBLE_ENABLED off and no BLE fragment appended;
                 leaving NimBLE enabled still builds the BLE stack and consumes
@@ -43,8 +44,8 @@ menu "EHome Collector Configuration"
                 Direct menuconfig builds must configure BT_ENABLED,
                 BT_NIMBLE_ENABLED and the fragment's tuning values manually.
                 Because this option depends on BT_NIMBLE_ENABLED, it is hidden
-                while BT/NimBLE is disabled. s3-* profiles have no BLE fragment
-                (no PSRAM, untested) and build with EHOME_BLE=0.
+                while BT/NimBLE is disabled. Every catalog profile has a BLE
+                fragment; EHOME_BLE=0 builds without appending it.
 
                 Enabled: ble_mgr (advertising, GATT commands, status) and
                 ble_ota (BLE OTA) are built together with their configuration

@@ -36,8 +36,12 @@ func TestDefaultCatalogSixProfiles(t *testing.T) {
 		t.Fatalf("c6-n8 = %+v", c6)
 	}
 	s3, _ := c.Lookup("s3-n16")
-	if s3.BLEDefault {
-		t.Fatalf("s3-n16 ble_default = true, want false")
+	if !s3.BLEDefault {
+		t.Fatalf("s3-n16 ble_default = false, want true")
+	}
+	s3n8, _ := c.Lookup("s3-n8")
+	if !s3n8.BLEDefault {
+		t.Fatalf("s3-n8 ble_default = false, want true")
 	}
 	if _, ok := c.Lookup("unknown"); ok {
 		t.Fatal("unknown must not be in catalog")

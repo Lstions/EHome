@@ -29,7 +29,7 @@
     "psram": false,
     "ota_slot_bytes": 3670016,
     "partition_table": "partitions/ota_8m.csv",
-    "ble_default": false,
+    "ble_default": true,
     "display_name": "ESP32-S3 8MB"
   },
   {
@@ -40,7 +40,7 @@
     "psram": false,
     "ota_slot_bytes": 6815744,
     "partition_table": "partitions/ota_16m.csv",
-    "ble_default": false,
+    "ble_default": true,
     "display_name": "ESP32-S3 16MB"
   },
   {

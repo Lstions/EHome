@@ -283,11 +283,11 @@ BLE switch:
     Unset: keep the profile default from the catalog (ble_default in
            backend/internal/deviceprofile/profiles.json).
     1:     append the target BLE defaults fragment to SDKCONFIG_DEFAULTS:
-           config/ble/esp32c6.defaults for c6-*, config/ble/esp32s3psram.defaults
-           for s3p-*.  The fragment is placed before EXTRA_SDKCONFIG_DEFAULTS so
-           that file can still override individual BLE values.  Not supported
-           for s3-* (no PSRAM, untested, no fragment) -- that is an error; `all`
-           includes s3-* and is rejected with EHOME_BLE=1 as well.
+           config/ble/esp32c6.defaults for c6-*, config/ble/esp32s3.defaults
+           for s3-* and config/ble/esp32s3psram.defaults for s3p-*.  The
+           fragment is placed before EXTRA_SDKCONFIG_DEFAULTS so that file can
+           still override individual BLE values.  `all` includes s3-* and
+           builds them with BLE on as well.
     0:     do not append the BLE fragment (BLE compiled out).
     Any other value is an error, but --help/--version are read-only queries and
     still answer even with a bad value.  A missing BLE fragment is an error,
@@ -436,8 +436,8 @@ profile_ble_default() {
 }
 
 # Defaults fragment for a profile's BLE configuration.  Empty output means
-# the profile has no BLE fragment (s3-* without PSRAM).  Derived from catalog
-# chip/psram facts instead of a second hardcoded profile table.
+# the profile has no BLE fragment (unknown chip/psram combination).  Derived
+# from catalog chip/psram facts instead of a second hardcoded profile table.
 profile_ble_fragment() {
     local profile="$1" out chip psram
     out="$("${IDF_PY_CMD[0]}" "$PROJECT_DIR/tools/profile_catalog.py" shell "$profile" 2>/dev/null)" || return 1
@@ -446,7 +446,7 @@ profile_ble_fragment() {
     case "$chip:$psram" in
         esp32c6:*)       printf '%s\n' "$PROJECT_DIR/config/ble/esp32c6.defaults" ;;
         esp32s3:1)       printf '%s\n' "$PROJECT_DIR/config/ble/esp32s3psram.defaults" ;;
-        esp32s3:0)       printf '' ;;
+        esp32s3:0)       printf '%s\n' "$PROJECT_DIR/config/ble/esp32s3.defaults" ;;
         *) return 1 ;;
     esac
 }
@@ -514,14 +514,15 @@ build_profile() {
     # fragment joins the SDKCONFIG_DEFAULTS chain below.
     _ble_state="$(resolve_ble_state "$profile")" || return $?
 
-    # s3-* has no BLE fragment (no PSRAM, untested).  Rejecting EHOME_BLE=1
-    # explicitly is safer than building a "BLE" image that silently lacks BLE
-    # because there was no fragment to append.
+    # Every catalog profile has a BLE fragment now (c6-*, s3-* and s3p-*).
+    # An empty result means the profile's chip/psram combination is unknown;
+    # reject explicitly instead of building a "BLE" image that silently lacks
+    # BLE because there was no fragment to append.
     _ble_fragment=""
     if [[ "$_ble_state" == "1" ]]; then
         _ble_fragment="$(profile_ble_fragment "$profile")"
         if [[ -z "$_ble_fragment" ]]; then
-            echo "ERROR: $profile: EHOME_BLE=1 is not supported: s3-* has no BLE defaults fragment (no PSRAM, BLE untested)." >&2
+            echo "ERROR: $profile: EHOME_BLE=1 is not supported: no BLE defaults fragment for this profile's chip/psram combination." >&2
             return 2
         fi
         if [[ ! -f "$_ble_fragment" ]]; then
@@ -952,23 +953,6 @@ main() {
             return 2
             ;;
     esac
-
-    # s3-* has no BLE defaults fragment (no PSRAM, untested), so EHOME_BLE=1
-    # is a configuration error there rather than a fragment-less build.  `all`
-    # includes s3-*, so it is rejected with EHOME_BLE=1 as well.
-    if [[ "${EHOME_BLE:-}" == "1" ]]; then
-        if [[ "$profile" == "all" ]]; then
-            echo "ERROR: EHOME_BLE=1 is not supported for 'all': s3-* profiles have no BLE defaults fragment (no PSRAM, BLE untested)." >&2
-            return 2
-        fi
-        init_idf_py || return $?
-        local _ble_frag
-        _ble_frag="$(profile_ble_fragment "$profile" 2>/dev/null || true)"
-        if [[ -z "$_ble_frag" ]]; then
-            echo "ERROR: EHOME_BLE=1 is not supported for '$profile': profile has no BLE defaults fragment (s3-* without PSRAM)." >&2
-            return 2
-        fi
-    fi
 
     init_idf_py || return $?
     local _idf_ver

@@ -275,11 +275,11 @@ UART `[tx,rx,baud_be32]`、SPI `[cs,mode,freq_be32,mosi,miso,sclk]`、I2C `[sda,
 ## 5. BLE 本地管理（已实现）
 
 BLE 本地管理已按 BLE 方案实现，编译期总开关为 `CONFIG_EHOME_BLE_ENABLED`
-（`main/Kconfig.projbuild`）。c6-* / s3p-* profile 由 `build_firmware.sh` 追加
-`config/ble/esp32c6.defaults`（c6-*）/ `config/ble/esp32s3psram.defaults`（s3p-*）
-片段启用（`EHOME_BLE=1` 显式开启；默认开）；构建时传 `EHOME_BLE=0` 可关闭 BLE，
-不编入 NimBLE 与 BLE 本地管理/`ble_ota` 代码（`ota_local` 仍保留给 HTTP OTA 互斥）；
-s3-* profile 不启用 BLE（无 BLE 片段，`EHOME_BLE=1` 报错）。
+（`main/Kconfig.projbuild`）。各 profile 由 `build_firmware.sh` 追加 `config/ble/` 片段：
+c6-* → `config/ble/esp32c6.defaults`，s3-*（无 PSRAM）→ `config/ble/esp32s3.defaults`，
+s3p-* → `config/ble/esp32s3psram.defaults`；`EHOME_BLE=1` 显式开启，profile 默认开；
+构建时传 `EHOME_BLE=0` 可关闭 BLE，不编入 NimBLE 与 BLE 本地管理/`ble_ota` 代码
+（`ota_local` 仍保留给 HTTP OTA 互斥）。
 
 ---
 

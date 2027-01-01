@@ -43,13 +43,14 @@ esp_timer/esp_log）；其可判定逻辑（分片、鉴权门控、命令分发
 
 ## 总开关与 Kconfig 来源
 
-BLE 本地管理由 `CONFIG_EHOME_BLE_ENABLED`（`main/Kconfig.projbuild`，依赖 `BT_NIMBLE_ENABLED`）控制；c6-*/s3p-* profile 由 `build_firmware.sh` 追加 `config/ble/esp32c6.defaults`（c6-*）或 `config/ble/esp32s3psram.defaults`（s3p-*），`EHOME_BLE=0` 关闭时本组件注册为空组件、不编译/不链接；`EHOME_BLE=1` 显式开启；s3-* 无 BLE 片段（`EHOME_BLE=1` 报错）。
+BLE 本地管理由 `CONFIG_EHOME_BLE_ENABLED`（`main/Kconfig.projbuild`，依赖 `BT_NIMBLE_ENABLED`）控制；各 profile 由 `build_firmware.sh` 追加对应片段：c6-* → `config/ble/esp32c6.defaults`，s3-*（无 PSRAM）→ `config/ble/esp32s3.defaults`，s3p-* → `config/ble/esp32s3psram.defaults`；`EHOME_BLE=0` 关闭时本组件注册为空组件、不编译/不链接；`EHOME_BLE=1` 显式开启。
 
 BLE/NimBLE Kconfig 的单一来源是上述片段，不在本 README 重复维护：
 - c6-*：`BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL`、NimBLE MSYS/ACL/EVT/GATT_MAX_PROCS 收缩、关闭 SMP/BLE5/DTM；
+- s3-*（无 PSRAM）：`BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL`、`BT_CTRL_BLE_MAX_ACT=2`、关闭 scan/DTM/SMP/BLE5；
 - s3p-*：`BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL`（NimBLE host 放 PSRAM）、`BT_CTRL_BLE_MAX_ACT=2`、关闭 scan/DTM/SMP/BLE5；
 - 公共：`BT_ENABLED=y`、`BT_NIMBLE_ENABLED=y`、`BT_CONTROLLER_ENABLED=y`、Peripheral + Broadcaster + GATT server、连接后 MTU exchange 所需的 `ROLE_CENTRAL` + `GATT_CLIENT`、`MAX_CONNECTIONS=1`、`MAX_CCCDS=1`、`ATT_PREFERRED_MTU=256`、`HOST_TASK_STACK_SIZE=4096`；鉴权不使用 SMP，故不设 `MAX_BONDS`；
-- 未启用实验性 `BT_CTRL_RUN_IN_FLASH_ONLY`，使用标准 controller。
+- 所有档位均未启用 `BT_CTRL_RUN_IN_FLASH_ONLY`/`SPI_FLASH_AUTO_SUSPEND`，使用标准 controller（s3-* 按方案 A 保留 controller 在 IRAM，保障 BLE OTA 与 Flash 写并发）。
 
 本组件自己的 Kconfig（默认值即可，无需手改）：
 
