@@ -1,7 +1,7 @@
 # EHomeSystem 文档中心
 
 > **版本**: v3.4（v3.3 已交付 + v3.4 已落地：时序化 5/5 / 告警引擎 3/4 / Redis 退役 4/4）
-> **更新**: 2027-01-01（蓝牙配网评审问题修复：删除后重新添加闭环、配网中断/会话释放、WiFi 重连定时器、错误映射与前端共享化；删除节点同步恢复出厂、配网失败重试修复、蓝牙配网流程修正与添加节点交互同步；新增 S3 无 PSRAM 蓝牙与组件内存优化方案并完成 S3 默认蓝牙/OTA 共享暂存/外设任务收敛/总线核心重构与实机验证，未提交）
+> **更新**: 2027-01-01（蓝牙配网评审问题修复：删除后重新添加闭环、配网中断/会话释放、WiFi 重连定时器、错误映射与前端共享化；删除节点同步恢复出厂、配网失败重试修复、蓝牙配网流程修正与添加节点交互同步；S3 无 PSRAM 蓝牙与组件内存优化已提交 `96de47d2..e35a3e39`；R4.1–R4.4 组件与内存优化已提交 `0f88bbb8..767a5dec`）
 > **规范**: [规范/文档规范.md](规范/文档规范.md) — 所有文档的命名/目录/状态强制约束
 > **术语基准**: [设计/术语表.md](设计/术语表.md)
 
@@ -27,16 +27,24 @@
 
 ## 变更清单
 
-### 2027-01-01（**ESP32-S3 默认蓝牙与组件内存优化** —— 已实施，未提交）
+### 2027-01-01（**ESP32 组件与内存优化 R4.1–R4.4** —— 已实现并验证，已提交 `0f88bbb8..767a5dec`）
+
+- **文档**：[计划/ESP32组件与内存优化R4方案-2027-01-01.md](计划/ESP32组件与内存优化R4方案-2027-01-01.md) 升级 v1.2（新增 §10 R4.1 实施记录、§11 R4.2–R4.4 细化设计、§12 验证补齐细化、§13 R4.2–R4.4 与完整验证结果）；[验证/ESP32组件与内存优化R4-验证记录-2027-01-01.md](验证/ESP32组件与内存优化R4-验证记录-2027-01-01.md) 升级 v1.1（追加 §8）。
+- **实现**：R4.1 `scheduler` 纯策略化并入 `bus_engine` tick、`factory_reset`/`rgb_led` 合并入 `periph_worker` 管家任务、`log_stream` 工作缓冲懒分配、`ota_confirm` 仅 PENDING_VERIFY 创建；R4.2 删除 BLE OTA 独立 writer，复用静态 4 KB `ota_task`，新增 source-aware abort；R4.3 合并 `ble_mgr`/`ble_proto`/`ble_auth`/`device_provisioning` 为 `components/ble_service`（组件 46→34），BLE TX 改 3 槽固定池（约 3.14 KB 内部堆，替代每响应 malloc/free）；R4.4 合并链路组件为 `components/device_link`，删除 `transport`/`session_transport`/`ehome_tcp`/DEBUG_TCP，`msg_handler` 注入上行回调，Hello/普通上行共用 `tx_lock`/scratch 并修复 PARTIAL 续写，SNTP 归 main、`on_ready` 恢复 `crash_diag_report_pending()`；修复评审阻断项与 v1 `interval_ms=0` 兼容（归一化 10 ms）。
+- **验证**：最终构建 s3p-n16 DIRAM 144,980（≤157,000）/s3-n16&s3-n8 162,180（≤176,000）/c6-n16 210,359（≤224,500）/s3-n16 BLE off 142,980，全部门禁 PASS；宿主 114/114（旧 transport/ehome_tcp 等 8 个失效 target 删除，新增 `device_link_tx_tests`）；s3p-n16 实机启动/配网/稳态 free 96,391/largest 31,744（较 R3 85,483 +10.9 KB）；OTA 共享 worker 栈余量 HTTP commit 856 B / HTTP fail 1,432 B / BLE done 2,616 B；HTTP OTA 真机 success/fail-retry/mutex 全 ok；5×100 Hz 实际事务负载 60 s（5 edge_device+10ms 命令）通过，命令池高水位 14/15、skipped≈6,000/通道、rejected=0、report_drops=0、无 panic/WDT；BLE OTA 成功 134.99 s（切 ota_1、30 s 确认、post-BLE free 95,575/min 61,528），失败脚本四组全 PASS；1 h 内存采样 3600/3600 行有效（free 99,155–99,323、largest 31,744、min_ever 61,528、无下降）；后端环境已回滚、上传固件已删、节点 9 软删、claims=0，设备恢复原 s3p-n16 固件（ELF 82666f10…、caps=3）。
+- **未验证/后续**：真实无 PSRAM s3 硬件；最终 R4 的 s3-n16 代理配网/BLE OTA 因主机 WiFi AP 漫游导致网段变化（`192.168.20.114`→`10.205.12.187`，设备 `192.168.20.68`）未复跑（R4.1 s3-n16 已验证 146.79 s）；BOOT 按键物理长按/LED 视觉未人工实测；PARTIAL 续写仅宿主覆盖、弱网大帧未专项压测；`device_link` 胶水层旧 rebind 并发测试随 session_transport 删除、粘合层并发覆盖有限；largest 31,744 未达 ≥32,768 目标；`gate_selftest` 已在提交后干净工作树补跑通过。**R4.1–R4.4 代码与文档已按审核粒度提交：`0f88bbb8`（scheduler）、`396058df`（periph/管家/log_stream/ota_confirm）、`3265454d`（OTA 单 worker）、`e5d3bccf`（ble_service）、`767a5dec`（device_link）。**
+- **ESP32-C6 追加验证（2027-01-01）**：c6-n8 档位（8 MB Flash，节点 `F0F5BD02F35C`）构建 DIRAM 210,359 ≤224,500 PASS；启动稳态 166,296/131,072（BLE 启动后 200,620/184,320）；ECDH 配网成功（IP 10.205.12.243，HelloAck/READY）；BLE OTA 成功（1,872,128 B，切 C6 `ota_1` 偏移 0x390000、30 s 确认、post-BLE free 137,360/min 132,468、ota_task 栈余量 3,172 B）；HTTP OTA success ok=true（ota_task 栈余量 1,256 B、30 s 确认）；60 s 采样 free 137,792–139,348、largest 120,832 恒定、drops=0；节点 18 软删/claims=0/固件行文件删除/后端回滚，设备保留 R4 最终 c6-n8 固件（caps=3 未配置；干净验证执行 erase_flash，原 2.10.0 固件/NVS/certs 已擦除未恢复）。
+
+### 2027-01-01（**ESP32-S3 默认蓝牙与组件内存优化** —— 已实施，已提交 `96de47d2..e35a3e39`）
 
 - **文档**：[计划/ESP32-S3无PSRAM蓝牙与组件内存优化方案-2027-01-01.md](计划/ESP32-S3无PSRAM蓝牙与组件内存优化方案-2027-01-01.md) 状态改为已实现并新增 §15 细化设计/团队分工、§16 实施记录；新增 [验证/ESP32-S3蓝牙与组件内存优化-验证记录-2027-01-01.md](验证/ESP32-S3蓝牙与组件内存优化-验证记录-2027-01-01.md)；[验证/内存与吞吐基线-2026-10-05.md](验证/内存与吞吐基线-2026-10-05.md) 更新 s3 阈值/实测与 2027-01-01 运行期数据；[操作/ESP32刷机指南.md](操作/ESP32刷机指南.md)、[操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md](操作/设备链路TLS-PSK认证-运维说明-2026-12-27.md)、[设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md](设计/设备凭据加密存储与蓝牙配网方案-2026-12-31.md)、[计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md](计划/节点存储可靠性与蓝牙本地管理方案-2026-12-17.md) 同步 s3 默认蓝牙结论；代码/配置内过期文案同步清理。
 - **实现**：新增 `config/ble/esp32s3.defaults`（方案 A：NimBLE INTERNAL、controller 留 IRAM、关闭 auto suspend；早期 flash-only + auto suspend 因 BLE OTA 失败已回退），`build_firmware.sh` 支持 s3 BLE 片段、`profiles.json` s3-n8/s3-n16 `ble_default=true`、`mem_budget.json` s3 阈值 176,000；OTA 共享 4KB staging（HTTP 去掉 malloc、BLE OTA 队列复用 staging、writer 任务懒创建）、`handler_periph` 单任务收敛（去 periph_rsp）、总线核心命令池 + 单 `bus_engine`（去 5 个 cmd 任务和 app_state 每总线队列）；新增 `bus_core_pool_tests`/`bus_core_engine_tests`/`ota_staging_tests`。
 - **验证**：构建 s3p-n16 DIRAM 153,652（≤157,000）/s3-n16&s3-n8 DIRAM 170,852（≤176,000）/s3-n16 BLE off 151,700，全部门禁 PASS；宿主 120/120 通过（gate_selftest skipped）；后端 deviceprofile 5/5；ESP32 实机 s3p-n16 启动/ECDH 配网/Hello/ConfigManifest/READY、稳态 free 85,483/largest 31,744、BLE OTA 成功 143.04s（切 ota_1、30s 确认、post-BLE free_heap 85,795/min_heap 51,968）、恢复出厂成功；非 PSRAM s3-n16 直刷最终构建启动/蓝牙配网/上线成功（BLE 启动后 136,896/94,208、Init done 84,560/43,008、配网期稳态 free 99,772/largest 43,008），BLE OTA 成功 145.06s（镜像 1,486,896 B、切 ota_1、30s 确认、post-BLE free_heap 78,428/min_heap 71,976）。设备已恢复原 s3p-n16 固件（ELF 82666f10…、caps=3），沙箱节点软删、claims 0。
-- **未验证/后续**：真实无 PSRAM s3-n8/n16 硬件、HTTP OTA 真机、5×100Hz/SPI-I2C 满配时序未测；BLE OTA 失败脚本部分期望错误码/缺省路径需对齐（已确认拒绝/不切分区/不崩溃/在线）；scheduler 任务合并、ble_service/device_link 合并、BLE TX 固定池、log_stream 懒初始化、factory/reset+rgb 管家任务合并列为后续 R4。未提交。
+- **未验证/后续**：真实无 PSRAM s3-n8/n16 硬件、HTTP OTA 真机、5×100Hz/SPI-I2C 满配时序未测；BLE OTA 失败脚本部分期望错误码/缺省路径需对齐（已确认拒绝/不切分区/不崩溃/在线）；scheduler 任务合并、ble_service/device_link 合并、BLE TX 固定池、log_stream 懒初始化、factory/reset+rgb 管家任务合并列为后续 R4，见 [计划/ESP32组件与内存优化R4方案-2027-01-01.md](计划/ESP32组件与内存优化R4方案-2027-01-01.md)。已提交 5 个 commit：`96de47d2`、`65f3d449`、`12450c9f`、`fa00aec6`、`e35a3e39`。
 
-### 2027-01-01（**ESP32-S3 无 PSRAM 蓝牙与组件内存优化方案** —— 提案，待审核）
+### 2027-01-01（**ESP32-S3 无 PSRAM 蓝牙与组件内存优化方案** —— 历史提案记录，已实现并提交）
 
-- **新增文档**：[计划/ESP32-S3无PSRAM蓝牙与组件内存优化方案-2027-01-01.md](计划/ESP32-S3无PSRAM蓝牙与组件内存优化方案-2027-01-01.md)：针对无 PSRAM 的 s3-n8/s3-n16 给出蓝牙启用配置（方案 A：NimBLE INTERNAL、controller 留 IRAM、关闭 auto suspend；静态 DIRAM 170,852 B、阈值 176,000）、实测内存数据、BLE/HTTP OTA 资源共享、任务/队列/日志/外设与组件统筹、碎片治理、分阶段 WBS、验收标准与待裁决项；§13 已补首轮诊断基线；§14 已补大头组件破坏性重构设计；§15 已补本轮实施细化与团队分工；§16 已补实施与实机验证记录（含非 PSRAM BLE OTA 问题与方案 A 闭环）。已实现，未提交。
+- **新增文档**：[计划/ESP32-S3无PSRAM蓝牙与组件内存优化方案-2027-01-01.md](计划/ESP32-S3无PSRAM蓝牙与组件内存优化方案-2027-01-01.md)：针对无 PSRAM 的 s3-n8/s3-n16 给出蓝牙启用配置（方案 A：NimBLE INTERNAL、controller 留 IRAM、关闭 auto suspend；静态 DIRAM 170,852 B、阈值 176,000）、实测内存数据、BLE/HTTP OTA 资源共享、任务/队列/日志/外设与组件统筹、碎片治理、分阶段 WBS、验收标准与待裁决项；§13 已补首轮诊断基线；§14 已补大头组件破坏性重构设计；§15 已补本轮实施细化与团队分工；§16 已补实施与实机验证记录（含非 PSRAM BLE OTA 问题与方案 A 闭环）。已实现并提交；R4 后续见 [计划/ESP32组件与内存优化R4方案-2027-01-01.md](计划/ESP32组件与内存优化R4方案-2027-01-01.md)。
 
 ### 2027-01-01（**蓝牙配网评审问题修复** —— 已实施，未提交）
 
