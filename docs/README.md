@@ -27,7 +27,7 @@
 
 ## 变更清单
 
-### 2027-01-02（**Techfine 只读协议补全与工作模式安全修复** —— 已实现，未提交）
+### 2027-01-02（**Techfine 只读协议补全与工作模式安全修复** —— 已实现，已提交 `7f7979fd`）
 
 - **文档**：[分析/EHome-Techfine-只读协议补全与安全修复-2027-01-02.md](分析/EHome-Techfine-只读协议补全与安全修复-2027-01-02.md)；[分析/动作门禁台账.md](分析/动作门禁台账.md) 增补 §2.1.2（29 条只读动作）与 `set_work_mode` 冻结行。
 - **实现**：H 系列末尾追加 `read_protocol_type`（QPRTL）、`read_power_info`（HIMSG2）、`read_eeprom2`（HEEP2）、`read_bms2`（HBMS2）；新增 14 条 PI30 只读命令（CRC16/XMODEM 收发校验）；HOP/HGRID/HBAT/HGEN/HSTS/HEEP1 字段补全；QPRTL 机型识别（A/B/C/D/F）；`set_work_mode` 因缺按设备机型上下文显式 gated，HEEP1 工作模式/充电优先只输出原始码。
