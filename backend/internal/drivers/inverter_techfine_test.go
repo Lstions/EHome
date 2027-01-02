@@ -449,8 +449,9 @@ func TestTechfine_DriverMetadata(t *testing.T) {
 	}
 }
 
-// TestTechfine_ControlActionsAreEnabledReads pins the eleven Techfine queries as
-// ENABLED low-risk reads (2026-10-03).
+// TestTechfine_ControlActionsAreEnabledReads pins the Techfine read-only queries
+// as ENABLED low-risk reads (2026-10-03; extended from 11 to 15 on 2027-01-02
+// with QPRTL/HIMSG2/HEEP2/HBMS2 appended at the end of the registry).
 //
 // What this test is really guarding is NOT the Enabled literal — it is that only
 // side-effect-free ASCII queries are reachable.  Until 2026-10-03 the assertions
@@ -471,20 +472,26 @@ func TestTechfine_ControlActionsAreEnabledReads(t *testing.T) {
 	var _ ControlActionCompiler = d
 	var _ ControlActionPlanCompiler = d
 	allActions := d.ControlActions()
-	actions := make([]ControlAction, 0, 11)
+	actions := make([]ControlAction, 0, 29)
 	for _, action := range allActions {
 		if action.Semantics == "read" {
 			actions = append(actions, action)
 		}
 	}
-	if len(actions) != 11 {
-		t.Fatalf("got %d read actions, want 11", len(actions))
+	if len(actions) != 29 {
+		t.Fatalf("got %d read actions, want 29", len(actions))
 	}
 	wantCommands := map[string]string{
 		"read_status": "HSTS\r", "read_grid": "HGRID\r", "read_output": "HOP\r",
 		"read_battery": "HBAT\r", "read_pv1": "HPV\r", "read_pv2": "HPVB\r",
 		"read_temperature": "HTEMP\r", "read_energy": "HGEN\r", "read_bms": "HBMS1\r",
 		"read_eeprom": "HEEP1\r", "read_version": "HIMSG1\r",
+		"read_protocol_type": "QPRTL\r", "read_power_info": "HIMSG2\r",
+		"read_eeprom2": "HEEP2\r", "read_bms2": "HBMS2\r",
+	}
+	for i := range techfinePi30Commands {
+		c := &techfinePi30Commands[i]
+		wantCommands[c.ID] = string(c.Frame)
 	}
 	for _, action := range actions {
 		command, ok := wantCommands[action.ID]
@@ -533,12 +540,16 @@ func TestTechfine_SensorDefinitions(t *testing.T) {
 		"pv2_voltage", "pv2_current", "pv2_power",
 		// Grid
 		"grid_voltage", "grid_frequency",
+		"grid_loss_voltage_high", "grid_loss_voltage_low",
+		"grid_loss_frequency_high", "grid_loss_frequency_low",
 		// Output
 		"output_voltage", "output_frequency", "output_apparent_power",
 		"output_active_power", "output_load_percent",
+		"output_dc_component", "output_internal_power", "output_inductor_current",
 		// Battery
 		"battery_voltage", "battery_capacity", "battery_charge_current",
 		"battery_discharge_current", "bus_voltage",
+		"battery_string_count", "battery_flags",
 		// Temperature
 		"pv_temp", "inverter_temp", "boost_temp", "transformer_temp",
 		"max_temp", "pv2_temp", "dc_rectifier_temp",
@@ -546,8 +557,13 @@ func TestTechfine_SensorDefinitions(t *testing.T) {
 		"fan1_speed", "fan2_speed", "fan1_status", "fan2_status",
 		// Energy
 		"daily_energy", "monthly_energy", "yearly_energy", "total_energy",
+		"system_date", "system_time",
 		// Status
 		"fault_code", "work_mode",
+		"status_parallel_count", "status_grid_tie_flag", "status_parallel_role",
+		"status_main_relay", "status_second_output", "status_bms_comm_fault",
+		"status_temp_sensor_fault", "status_led_ac", "status_led_inverter",
+		"status_led_charge", "status_led_alarm",
 		// Alarms
 		"alarm_pv_to_load", "alarm_output", "alarm_battery_low",
 		"alarm_battery_missing", "alarm_overload", "alarm_overtemp",
@@ -560,6 +576,21 @@ func TestTechfine_SensorDefinitions(t *testing.T) {
 		"bms_soc", "bms_charge_current", "bms_discharge_current",
 		"bms_charge_voltage_limit", "bms_discharge_voltage_limit",
 		"bms_charge_current_limit", "bms_temp",
+		"bms2_remaining_capacity", "bms2_nominal_capacity", "bms2_display_mode",
+		"bms2_max_cell_voltage", "bms2_max_cell_position",
+		"bms2_min_cell_voltage", "bms2_min_cell_position",
+		// EEPROM additions (HEEP1 packed fields[18]/[19] + HEEP2)
+		"eeprom_grid_tie_current", "eeprom_grid_tie_function",
+		"eeprom2_dual_output_mode", "eeprom2_second_output_off_voltage",
+		"eeprom2_second_output_off_soc", "eeprom2_battery_low_alarm_voltage",
+		"eeprom2_mains_return_voltage", "eeprom2_battery_return_voltage",
+		"eeprom2_balance_mode", "eeprom2_balance_voltage", "eeprom2_balance_time",
+		"eeprom2_balance_timeout", "eeprom2_balance_interval_days",
+		"eeprom2_charge_window", "eeprom2_output_window",
+		"eeprom2_second_output_delay",
+		"eeprom2_second_output_recovery_voltage", "eeprom2_second_output_recovery_ss",
+		// Power info (HIMSG2)
+		"rated_inverter_power", "rated_mppt_power", "ac_power_capability", "fourth_power_value",
 		// Version
 		"software_version", "software_date",
 		// Protocol
@@ -618,14 +649,26 @@ func TestTechfine_CommandTemplates(t *testing.T) {
 // ============================================================================
 
 func TestTechfine_QPRTL(t *testing.T) {
-	// (MMMMMMMM) — single field response
-	raw := []byte("(MMMMMMMM\r")
+	// 无上下文 ParseData 只接受可自证的已知机型码（实测 "(HPVINV02"）。
+	// 旧占位夹具 "(MMMMMMMM" 不是合法机型码，审查 M1 后必须不再被兜底接受，
+	// 否则带二进制 CRC 的 PI30 单字段回包会绕过 CRC 落入 QPRTL。
+	raw := []byte("(HPVINV02\r")
 	data, err := (&TechfineInverterDriver{}).ParseData(raw)
 	if err != nil {
 		t.Fatalf("ParseData error: %v", err)
 	}
 
 	assertFloat(t, data, "protocol_type", 1, 0.01)
+	if s := findSensor(data, "machine_type"); s == nil || s.StringValue != "B" {
+		t.Fatalf("machine_type = %+v, want B", s)
+	}
+	if _, err := (&TechfineInverterDriver{}).ParseData([]byte("(MMMMMMMM\r")); err == nil {
+		t.Fatal("unknown single-field placeholder must be rejected without command context")
+	}
+	// 带命令上下文时，未知但格式合法的机型码仍可解析（供未来新机型）。
+	if _, err := (&TechfineInverterDriver{}).parseQPRTL([]string{"HPVINV99"}); err != nil {
+		t.Fatalf("parseQPRTL must still accept future well-formed model codes: %v", err)
+	}
 }
 
 // ============================================================================

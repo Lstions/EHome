@@ -28,8 +28,9 @@ func TestTechfineHEEP1Packed21FieldFirmware(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHEEP1 packed: %v", err)
 	}
-	if len(sensors) != 22 {
-		t.Fatalf("got %d sensors, want 22", len(sensors))
+	// packed 21 字段格式现在额外暴露 fields[18] 并网电流与 fields[19] 并网功能：22 + 2 = 24。
+	if len(sensors) != 24 {
+		t.Fatalf("got %d sensors, want 24", len(sensors))
 	}
 	byName := map[string]SensorData{}
 	for _, s := range sensors {
@@ -40,7 +41,8 @@ func TestTechfineHEEP1Packed21FieldFirmware(t *testing.T) {
 		val  float64
 		str  string
 	}{
-		{"eeprom_work_mode", 1, "SUB"},
+		// 机型码决定标签；无 per-device 机型上下文时只发布原始码，不猜 A/C 枚举。
+		{"eeprom_work_mode", 1, ""},
 		{"eeprom_max_charge_current", 60, ""},
 		{"eeprom_grid_charge_current", 2, ""},
 		{"eeprom_grid_input_range", 1, "UPS"},
@@ -50,7 +52,7 @@ func TestTechfineHEEP1Packed21FieldFirmware(t *testing.T) {
 		{"eeprom_overtemp_restart", 1, ""},
 		{"eeprom_output_voltage", 220, ""},
 		{"eeprom_output_frequency", 50, ""},
-		{"eeprom_charge_priority", 2, "SNU"},
+		{"eeprom_charge_priority", 2, ""},
 		{"eeprom_buzzer", 1, ""},
 		{"eeprom_lcd_backlight", 0, ""},
 		{"eeprom_overload_bypass", 1, ""},
@@ -118,9 +120,11 @@ func TestTechfineSettingFrameUsesBinaryCRC(t *testing.T) {
 // 已被设备执行也报 0x1400 超时。ReadSize 必须为 0（行空闲定帧）。
 func TestTechfineBoundedPlansUseLineIdleFraming(t *testing.T) {
 	d := &TechfineInverterDriver{}
-	ids := []string{"set_work_mode", "set_output_voltage", "set_switch_backlight"}
+	if _, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"SUB"}`)); err == nil {
+		t.Fatal("set_work_mode must remain gated until per-device machine type context exists")
+	}
+	ids := []string{"set_output_voltage", "set_switch_backlight"}
 	params := map[string]string{
-		"set_work_mode":        `{"mode":"SUB"}`,
 		"set_output_voltage":   `{"voltage":"220"}`,
 		"set_switch_backlight": `{"enabled":true}`,
 	}
@@ -196,21 +200,22 @@ func encodeBatchSteps(steps ...[]byte) []byte {
 
 func TestTechfineSettingPlanCompile(t *testing.T) {
 	d := &TechfineInverterDriver{}
-	plan, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"SBU"}`))
+	// set_work_mode 的 POP 码取决于机型；当前无 per-device 机型上下文，必须 fail-closed。
+	if _, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"SBU"}`)); err == nil {
+		t.Fatal("set_work_mode must remain gated until per-device machine type context exists")
+	}
+	plan, err := d.CompileControlActionPlan("set_output_voltage", json.RawMessage(`{"voltage":"230"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(plan.Steps) != 2 || !plan.AtMostOnce {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
-	if !strings.HasPrefix(string(plan.Steps[0].TXData), "POP02") || !strings.HasSuffix(string(plan.Steps[0].TXData), "\r") {
+	if !strings.HasPrefix(string(plan.Steps[0].TXData), "V230") || !strings.HasSuffix(string(plan.Steps[0].TXData), "\r") {
 		t.Fatalf("write frame=%q", plan.Steps[0].TXData)
 	}
 	if string(plan.Steps[1].TXData) != "HEEP1\r" || plan.Steps[1].Kind != "readback" {
 		t.Fatalf("readback step=%+v", plan.Steps[1])
-	}
-	if _, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"BAD"}`)); err == nil {
-		t.Fatal("invalid enum must be rejected")
 	}
 	// set_battery_voltage_profile is now a coordinated_sequence action: the old
 	// fixed three-write plan/verifier path must be unreachable. Its safe order is
@@ -234,21 +239,21 @@ func TestTechfineSettingVerifyReadback(t *testing.T) {
 	d := &TechfineInverterDriver{}
 	heep1 := []byte("(1 060 020 0 2 0 1 230 1 2 1 1 1 0 1 010 020 030 040 56.4 54.0 44.0 O\r")
 	batch := encodeBatchSteps([]byte("(ACK0000\r"), heep1)
-	sensors, err := d.VerifyControlAction("set_work_mode", json.RawMessage(`{"mode":"SUB"}`), batch)
+	if _, err := d.VerifyControlAction("set_work_mode", json.RawMessage(`{"mode":"SUB"}`), batch); err == nil {
+		t.Fatal("gated set_work_mode must not pass verification")
+	}
+	sensors, err := d.VerifyControlAction("set_output_voltage", json.RawMessage(`{"voltage":"230"}`), batch)
 	if err != nil {
 		t.Fatalf("verify matching readback: %v", err)
 	}
 	if sensors[0].Name != "write_ack" || sensors[0].Value != 1 {
 		t.Fatalf("first sensor=%+v", sensors[0])
 	}
-	if _, err := d.VerifyControlAction("set_work_mode", json.RawMessage(`{"mode":"UTI"}`), batch); err == nil {
+	if _, err := d.VerifyControlAction("set_output_voltage", json.RawMessage(`{"voltage":"220"}`), batch); err == nil {
 		t.Fatal("mismatched readback must fail")
 	}
-	if _, err := d.VerifyControlAction("set_work_mode", json.RawMessage(`{"mode":"SUB"}`), encodeBatchSteps([]byte("NAK\r"), heep1)); err == nil {
+	if _, err := d.VerifyControlAction("set_output_voltage", json.RawMessage(`{"voltage":"230"}`), encodeBatchSteps([]byte("NAK\r"), heep1)); err == nil {
 		t.Fatal("NAK response must fail")
-	}
-	if _, err := d.VerifyControlAction("set_output_voltage", json.RawMessage(`{"voltage":"230"}`), batch); err != nil {
-		t.Fatalf("voltage readback compare: %v", err)
 	}
 }
 

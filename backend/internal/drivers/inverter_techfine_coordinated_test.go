@@ -742,8 +742,9 @@ func TestInternalBatteryVoltageFieldAction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: verify success: %v", tc.field, err)
 		}
-		if len(sensors) != 23 || sensors[0].Name != "write_ack" || sensors[0].Value != 1 {
-			t.Fatalf("%s: verify must return write_ack + full 22-sensor HEEP1 snapshot: len=%d first=%+v", tc.field, len(sensors), sensors[0])
+		// packed HEEP1 解析补全 fields[18]/[19] 后快照为 24 个传感器：write_ack + 24 = 25。
+		if len(sensors) != 25 || sensors[0].Name != "write_ack" || sensors[0].Value != 1 {
+			t.Fatalf("%s: verify must return write_ack + full 24-sensor HEEP1 snapshot: len=%d first=%+v", tc.field, len(sensors), sensors[0])
 		}
 		found := false
 		for _, s := range sensors[1:] {
@@ -786,12 +787,9 @@ func TestInternalBatteryVoltageFieldAction(t *testing.T) {
 
 func TestV1ActionPlansRemainUnchanged(t *testing.T) {
 	d := &TechfineInverterDriver{}
-	plan, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"SBU"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plan.Steps) != 2 || !plan.AtMostOnce || plan.Steps[0].Kind != "write" || plan.Steps[1].Kind != "readback" {
-		t.Fatalf("set_work_mode plan shape changed: %+v", plan)
+	// set_work_mode 的 POP 码取决于 QPRTL 机型；per-device 机型上下文接入前必须 fail-closed。
+	if _, err := d.CompileControlActionPlan("set_work_mode", json.RawMessage(`{"mode":"SBU"}`)); err == nil {
+		t.Fatal("set_work_mode must remain gated until per-device machine type context exists")
 	}
 	power, err := d.CompileControlActionPlan("power_on", nil)
 	if err != nil {

@@ -95,11 +95,12 @@ afterEach(() => {
   clientGet.mockReset()
 })
 
-/** 逆变器 7 个预定义分组 → 每组的 category 列表（与组件 inverterChartGroups 一一对应） */
+/** 逆变器 7 个预定义分组 → 每组的 category 列表（与组件 inverterChartGroups 一一对应；
+ *  2027-01-02 电网/输出组追加了 HGRID/HOP 扩展字段）。 */
 const GROUP_CATEGORIES: Record<string, string[]> = {
   'PV输入': ['pv1_voltage', 'pv1_current', 'pv1_power', 'pv2_voltage', 'pv2_current', 'pv2_power'],
-  '电网': ['grid_voltage', 'grid_frequency'],
-  '输出': ['output_voltage', 'output_frequency', 'output_apparent_power', 'output_active_power', 'output_load_percent'],
+  '电网': ['grid_voltage', 'grid_frequency', 'grid_loss_voltage_high', 'grid_loss_voltage_low', 'grid_loss_frequency_high', 'grid_loss_frequency_low'],
+  '输出': ['output_voltage', 'output_frequency', 'output_apparent_power', 'output_active_power', 'output_load_percent', 'output_dc_component', 'output_internal_power', 'output_inductor_current'],
   '电池': ['battery_voltage', 'battery_capacity', 'battery_charge_current', 'battery_discharge_current', 'bus_voltage'],
   '温度 (°C)': ['pv_temp', 'inverter_temp', 'boost_temp', 'transformer_temp', 'max_temp'],
   '发电量 (kWh)': ['daily_energy', 'monthly_energy', 'yearly_energy', 'total_energy'],
@@ -275,7 +276,7 @@ describe('源码契约：tab 结构 / 高度 / 不得用 ellipsis 隐藏分组�
     expect(code()).not.toContain('el-select')
   })
 
-  it('没有回退成 7 图平铺 / 窄屏下拉的老结构', () => {
+  it('没有回退成多图平铺 / 窄屏下拉的老结构', () => {
     expect(code()).not.toContain('chart-grid')
     expect(code()).not.toContain('chart-sub-section')
     expect(code()).not.toContain('hist-mobile')

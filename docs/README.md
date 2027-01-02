@@ -27,6 +27,13 @@
 
 ## 变更清单
 
+### 2027-01-02（**Techfine 只读协议补全与工作模式安全修复** —— 已实现，未提交）
+
+- **文档**：[分析/EHome-Techfine-只读协议补全与安全修复-2027-01-02.md](分析/EHome-Techfine-只读协议补全与安全修复-2027-01-02.md)；[分析/动作门禁台账.md](分析/动作门禁台账.md) 增补 §2.1.2（29 条只读动作）与 `set_work_mode` 冻结行。
+- **实现**：H 系列末尾追加 `read_protocol_type`（QPRTL）、`read_power_info`（HIMSG2）、`read_eeprom2`（HEEP2）、`read_bms2`（HBMS2）；新增 14 条 PI30 只读命令（CRC16/XMODEM 收发校验）；HOP/HGRID/HBAT/HGEN/HSTS/HEEP1 字段补全；QPRTL 机型识别（A/B/C/D/F）；`set_work_mode` 因缺按设备机型上下文显式 gated，HEEP1 工作模式/充电优先只输出原始码。
+- **前端**：`frontend-shared` 增加 161 个 Techfine 传感器中文标签/单位；逆变器页新增「扩展读数」卡（HEEP2/BMS2/PI30/HIMSG2 等）与 HSTS 扩展状态胶囊；29 条只读动作归入「读取信息」；历史图「电网」「输出」接入 HGRID/HOP 扩展字段；补登记 `machine_type_context_required` 与 `observation_pending` 可用性指引。字符串类读数（协议/机型名、版本、设备 ID 等）受既有 latest-values 仅数值契约限制不入库，详见实施文档 §3.2。
+- **验证**：后端 `go test ./internal/drivers ./internal/ingest -count=1`、定向 `deviceaction` 测试、`go build ./cmd/server ./cmd/ehomectl`、`go vet` 通过；前端 `vue-tsc --noEmit` 与 Vite 生产构建通过，定向 71 个用例通过，完整单测 3313 passed / 13 failed（均为既有无关失败，详见实施文档 §7）；仅本地测试，未向生产逆变器发送任何设置/控制/复位/写帧。新命令 `DefaultIntervalMs=0`，不自动进入现有设备轮询。
+
 ### 2027-01-01（**ESP32 组件与内存优化 R4.1–R4.4** —— 已实现并验证，已提交 `0f88bbb8..767a5dec`）
 
 - **文档**：[计划/ESP32组件与内存优化R4方案-2027-01-01.md](计划/ESP32组件与内存优化R4方案-2027-01-01.md) 升级 v1.2（新增 §10 R4.1 实施记录、§11 R4.2–R4.4 细化设计、§12 验证补齐细化、§13 R4.2–R4.4 与完整验证结果）；[验证/ESP32组件与内存优化R4-验证记录-2027-01-01.md](验证/ESP32组件与内存优化R4-验证记录-2027-01-01.md) 升级 v1.1（追加 §8）。

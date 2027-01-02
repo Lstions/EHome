@@ -35,9 +35,12 @@ const inverterCategories = [
   'pv2_voltage', 'pv2_current', 'pv2_power',
   // Grid
   'grid_voltage', 'grid_frequency',
+  'grid_loss_voltage_high', 'grid_loss_voltage_low',
+  'grid_loss_frequency_high', 'grid_loss_frequency_low',
   // Output
   'output_voltage', 'output_frequency',
   'output_apparent_power', 'output_active_power', 'output_load_percent',
+  'output_dc_component', 'output_internal_power', 'output_inductor_current',
   // Battery
   'battery_voltage', 'battery_capacity',
   'battery_charge_current', 'battery_discharge_current', 'bus_voltage',
@@ -50,6 +53,9 @@ const inverterCategories = [
   'bms_soc', 'bms_charge_current', 'bms_discharge_current',
   'bms_charge_voltage_limit', 'bms_discharge_voltage_limit',
   'bms_charge_current_limit', 'bms_temp',
+  // 说明：PI30 是默认关闭的可选命令；不静态加入本列表，避免未启用时为每条 PI30
+  // 传感器各发一次空查询。PI30 历史数据仍可在「数据」页（按实际 category 动态列表）
+  // 查看；逆变器页的「扩展读数」卡显示其当前值。
 ]
 
 /** 通用设备的兜底 category 清单（unified-data batch） */
@@ -103,8 +109,8 @@ const bmsChartGroups: ChartSubGroup[] = [
  */
 const inverterChartGroups: ChartSubGroup[] = [
   { title: 'PV输入', categories: ['pv1_voltage', 'pv1_current', 'pv1_power', 'pv2_voltage', 'pv2_current', 'pv2_power'] },
-  { title: '电网', categories: ['grid_voltage', 'grid_frequency'] },
-  { title: '输出', categories: ['output_voltage', 'output_frequency', 'output_apparent_power', 'output_active_power', 'output_load_percent'] },
+  { title: '电网', categories: ['grid_voltage', 'grid_frequency', 'grid_loss_voltage_high', 'grid_loss_voltage_low', 'grid_loss_frequency_high', 'grid_loss_frequency_low'] },
+  { title: '输出', categories: ['output_voltage', 'output_frequency', 'output_apparent_power', 'output_active_power', 'output_load_percent', 'output_dc_component', 'output_internal_power', 'output_inductor_current'] },
   { title: '电池', categories: ['battery_voltage', 'battery_capacity', 'battery_charge_current', 'battery_discharge_current', 'bus_voltage'] },
   /*
    * 温度组**不含 pv2_temp / dc_rectifier_temp**（2026-10-21 生产数据实测）。

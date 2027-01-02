@@ -33,6 +33,30 @@ type productionFrame struct {
 	line   int
 }
 
+// techfineReplayAdditiveSensors 列出 2027-01 字段补全后新增的传感器。
+//
+// 生产帧样本（testdata/techfine_production_frames.txt）记录的是补全前解析器
+// 的期望值，不能改写历史夹具；这里保留对旧字段**逐值精确**断言，同时要求
+// 新增字段必须真实产出（缺失即失败），并允许输出字段数 = 旧字段数 + 新增数。
+// 新增字段的具体取值由 inverter_techfine_extra_test.go 的实测样本表驱动覆盖。
+var techfineReplayAdditiveSensors = map[string][]string{
+	"read_status": {
+		"status_parallel_count", "status_grid_tie_flag", "status_parallel_role",
+		"status_main_relay", "status_second_output", "status_bms_comm_fault",
+		"status_temp_sensor_fault", "status_led_ac", "status_led_inverter",
+		"status_led_charge", "status_led_alarm",
+	},
+	"read_grid": {
+		"grid_loss_voltage_high", "grid_loss_voltage_low",
+		"grid_loss_frequency_high", "grid_loss_frequency_low",
+	},
+	"read_output": {
+		"output_dc_component", "output_internal_power", "output_inductor_current",
+	},
+	"read_battery": {"battery_string_count", "battery_flags"},
+	"read_energy":  {"system_date", "system_time"},
+}
+
 func loadProductionFrames(t *testing.T) []productionFrame {
 	t.Helper()
 	path := filepath.Join("testdata", "techfine_production_frames.txt")
@@ -107,9 +131,21 @@ func TestTechfineProductionFramesReplay(t *testing.T) {
 		for _, s := range got {
 			gotMap[s.Name] = s.Value
 		}
-		if len(gotMap) != len(fr.expect) {
-			t.Errorf("第 %d 行 %s 字段数不符: 期望 %d 个，实际 %d 个\n  期望=%v\n  实际=%v",
-				fr.line, fr.cmd, len(fr.expect), len(gotMap), fr.expect, gotMap)
+		additive := techfineReplayAdditiveSensors[fr.cmd]
+		wantCount := len(fr.expect) + len(additive)
+		if len(gotMap) != wantCount {
+			t.Errorf("第 %d 行 %s 字段数不符: 期望 %d 个（旧字段 %d + 新增 %d），实际 %d 个\n  期望=%v\n  实际=%v",
+				fr.line, fr.cmd, wantCount, len(fr.expect), len(additive), len(gotMap), fr.expect, gotMap)
+			continue
+		}
+		missingAdditive := false
+		for _, name := range additive {
+			if _, ok := gotMap[name]; !ok {
+				t.Errorf("第 %d 行 %s 缺少字段补全新增传感器 %s（实际字段=%v）", fr.line, fr.cmd, name, gotMap)
+				missingAdditive = true
+			}
+		}
+		if missingAdditive {
 			continue
 		}
 		bad := false

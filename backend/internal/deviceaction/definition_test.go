@@ -169,8 +169,8 @@ func TestCurrentEngineAllowsMultiStepReads(t *testing.T) {
 }
 
 // TestTechfineReadActionsExcludeUnverifiedWrites asserts the property that
-// actually protects the inverter: the catalog contains eleven reachable,
-// side-effect-free reads and no unverified write.
+// actually protects the inverter: the catalog contains reachable, side-effect-free
+// reads (H series + PI30, 29 in total) and no unverified write.
 //
 // 2026-10-03: the eleven were previously pinned as DISABLED here.  That made
 // this test lock a rollout flag instead of the safety property, and the
@@ -191,6 +191,14 @@ func TestTechfineReadActionsExcludeUnverifiedWrites(t *testing.T) {
 			if definition.ID == "reset_system" {
 				if definition.Enabled || definition.AvailabilityCode == "" || definition.AvailabilityReason == "" || definition.verifier == nil {
 					t.Fatalf("reset_system must be explicitly gated until observation verification exists: %+v", definition)
+				}
+				continue
+			}
+			if definition.ID == "set_work_mode" {
+				// POP 码取决于 QPRTL 机型；per-device 机型上下文接入前必须保持 gated，
+				// 不能用全局默认码表写入（B 型的 SBU 若按旧表编成 POP02 会变成 SUF 馈网）。
+				if definition.Enabled || definition.AvailabilityCode != "machine_type_context_required" || definition.AvailabilityReason == "" {
+					t.Fatalf("set_work_mode must be gated on machine_type_context_required: %+v", definition)
 				}
 				continue
 			}
@@ -222,8 +230,8 @@ func TestTechfineReadActionsExcludeUnverifiedWrites(t *testing.T) {
 			t.Fatalf("Techfine read is enabled but the engine gate rejects it: %+v", definition)
 		}
 	}
-	if readCount != 11 {
-		t.Fatalf("got %d Techfine enabled read actions, want 11", readCount)
+	if readCount != 29 {
+		t.Fatalf("got %d Techfine enabled read actions, want 29", readCount)
 	}
 }
 

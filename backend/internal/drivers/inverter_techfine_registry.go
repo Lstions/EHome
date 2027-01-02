@@ -60,38 +60,41 @@ type techfineCommand struct {
 	DefaultIntervalMs int
 }
 
-// techfineCommands 是 GB3024 全部 11 条只读查询命令的定义。
+// techfineCommands 是 GB3024 全部 15 条只读查询命令的定义。
 //
 // 顺序即 id 的声明顺序（历史上 command_index 就按这个顺序编号，
 // 见 parseHTEMP 上方关于"索引 5 其实是 HPVB"的注释）—— 不要重排。
 var techfineCommands = []techfineCommand{
 	{
 		ID: "read_status", Name: "读取运行状态", Wire: "HSTS\r",
-		Description:       "故障代码、运行模式与告警标志",
-		Parser:            (*TechfineInverterDriver).parseHSTS,
-		MinSensors:        14, // fault_code + work_mode + 12 个告警位
-		Family:            []string{"fault_code", "work_mode", "alarm_"},
+		Description: "故障代码、运行模式与告警标志",
+		Parser:      (*TechfineInverterDriver).parseHSTS,
+		// 14 = fault_code + work_mode + 12 个告警位。第 3 字段（扩展状态串，厂商
+		// GB 工具前 11 位）是可选尾部：真机 3 字段帧会额外产出 11 个 status_*，
+		// 但历史 2 字段帧必须继续被接受（旧固件/既有测试夹具），故下界保持 14。
+		MinSensors:        14,
+		Family:            []string{"fault_code", "work_mode", "alarm_", "status_"},
 		DefaultIntervalMs: 1000,
 	},
 	{
 		ID: "read_grid", Name: "读取市电信息", Wire: "HGRID\r",
 		Description: "市电电压、频率与丢失阈值",
 		Parser:      (*TechfineInverterDriver).parseHGRID,
-		MinSensors:  2, // grid_voltage + grid_frequency
+		MinSensors:  6, // grid_voltage/frequency + 丢失电压高/低点 + 丢失频率高/低点
 		Family:      []string{"grid_"},
 	},
 	{
 		ID: "read_output", Name: "读取输出信息", Wire: "HOP\r",
 		Description: "输出电压、频率、功率与负载",
 		Parser:      (*TechfineInverterDriver).parseHOP,
-		MinSensors:  5, // output_voltage/frequency/apparent/active/load
+		MinSensors:  8, // output_voltage/frequency/apparent/active/load + 直流分量/内部数据/电感电流
 		Family:      []string{"output_"},
 	},
 	{
 		ID: "read_battery", Name: "读取电池信息", Wire: "HBAT\r",
 		Description: "电池电压、容量、充放电电流与 BUS 电压",
 		Parser:      (*TechfineInverterDriver).parseHBAT,
-		MinSensors:  5, // battery_voltage/capacity/charge/discharge + bus_voltage
+		MinSensors:  7, // battery_voltage/capacity/charge/discharge + bus_voltage + 电池串数 + 标志原始串
 		Family:      []string{"battery_", "bus_voltage"},
 	},
 	{
@@ -136,8 +139,8 @@ var techfineCommands = []techfineCommand{
 		ID: "read_energy", Name: "读取发电量", Wire: "HGEN\r",
 		Description: "日、月、年与总发电量",
 		Parser:      (*TechfineInverterDriver).parseHGEN,
-		MinSensors:  4,
-		Family:      []string{"daily_energy", "monthly_energy", "yearly_energy", "total_energy"},
+		MinSensors:  6, // 日/月/年/总发电量 + 系统日期/时间（字符串型，Value=0）
+		Family:      []string{"daily_energy", "monthly_energy", "yearly_energy", "total_energy", "system_"},
 	},
 	{
 		ID: "read_bms", Name: "读取 BMS 信息", Wire: "HBMS1\r",
@@ -153,7 +156,9 @@ var techfineCommands = []techfineCommand{
 		ID: "read_eeprom", Name: "读取 EEPROM 设置", Wire: "HEEP1\r",
 		Description: "持久化配置与 BMS SOC 阈值",
 		Parser:      (*TechfineInverterDriver).parseHEEP1,
-		// 完整 HEEP1 应答产出 22 个设置字段（parseHEEP1 固定产出 22 个）。
+		// 旧 V0.5 22 字段格式产出 22 个设置字段；真机 21 字段 packed 格式产出 24 个
+		// （额外暴露 fields[18] 并网电流、fields[19] 并网功能）。下界取两者较小值，
+		// 否则旧格式帧会被误判为截断。
 		MinSensors: 22,
 		Family:     []string{"eeprom_"},
 	},
@@ -163,6 +168,34 @@ var techfineCommands = []techfineCommand{
 		Parser:      (*TechfineInverterDriver).parseHIMSG1,
 		MinSensors:  2, // software_version + software_date
 		Family:      []string{"software_"},
+	},
+	{
+		ID: "read_protocol_type", Name: "读取协议/机型标识", Wire: "QPRTL\r",
+		Description: "协议/机型标识字符串（本机实测 HPVINV02）",
+		Parser:      (*TechfineInverterDriver).parseQPRTL,
+		MinSensors:  2, // protocol_type + machine_type
+		Family:      []string{"protocol_type", "machine_type"},
+	},
+	{
+		ID: "read_power_info", Name: "读取额定/能力信息", Wire: "HIMSG2\r",
+		Description: "额定逆变功率、额定 MPPT 功率、AC 功率能力与第四功率值（含义待确认）",
+		Parser:      (*TechfineInverterDriver).parseHIMSG2,
+		MinSensors:  4,
+		Family:      []string{"rated_", "ac_power_", "fourth_power_"},
+	},
+	{
+		ID: "read_eeprom2", Name: "读取第二组 EEPROM 设置", Wire: "HEEP2\r",
+		Description: "第二组配置：并机/双输出、电池均衡、返回电压与恢复延时",
+		Parser:      (*TechfineInverterDriver).parseHEEP2,
+		MinSensors:  14, // 本机 15 字段帧解析字段 0..13；厂商 17 字段额外产出 [15]/[16]
+		Family:      []string{"eeprom2_"},
+	},
+	{
+		ID: "read_bms2", Name: "读取 BMS 容量信息", Wire: "HBMS2\r",
+		Description: "BMS 剩余/标称容量与单体电压极值（本机 3 字段：BMS 未提供）",
+		Parser:      (*TechfineInverterDriver).parseHBMS2,
+		MinSensors:  3, // 本机 3 字段只产出 3 个；厂商 >=7 字段帧额外产出 3..6
+		Family:      []string{"bms2_"},
 	},
 }
 
@@ -284,7 +317,10 @@ var techfineShapeRules = []techfineShapeRule{
 		// 机型码位数有两种说法：协议文档写单字符 0-2，驱动里的 dispatch 回归
 		// 测试备注称真机是两位（"01"）。生产没有 read_eeprom 帧可证，因此两种
 		// 都放行 —— 15+ 字段这个特征本身就是 HEEP1 独有的，不会与其它形状撞车。
-		if len(f) < 15 {
+		// 2027-01-02：HEEP2 也是 15+ 字段、f[0] 同为 0/1 模式码，但 HEEP2 的
+		// f[1] 是带小数的电压（如 044.4），HEEP1 的 f[1] 是整数充电电流（如 060）。
+		// 用 f[1] 是否带小数点把两者互斥。
+		if len(f) < 15 || strings.Contains(f[1], ".") {
 			return false
 		}
 		code := f[0]
@@ -330,6 +366,11 @@ var techfineShapeRules = []techfineShapeRule{
 			return false
 		}
 		if !isAllDigits(f[2]) || !isAllDigits(f[3]) || !isAllDigits(f[4]) || !isAllDigits(f[5]) {
+			return false
+		}
+		// 与 HBMS2（厂商 >=7 字段格式）互斥：后者 f[0]/f[1] 带小数且 f[2..6]
+		// 也是数字，单看 HGRID 的数字阈值判据会撞车。
+		if techfineLooksLikeHBMS2(f) {
 			return false
 		}
 		// 与 HOP 互斥：同一个谓词取反即 HGRID（见 techfineLooksLikeHOP）。
@@ -380,6 +421,23 @@ var techfineShapeRules = []techfineShapeRule{
 	// HPV/HPVB: (AAA.A BB.B CCCCC ...) —— 形状同构，**无法自证是 PV1 还是 PV2**。
 	// Command 留空：ParseData 遇到它会返回"需要命令上下文"，而不是去猜。
 	{Name: "PV", Command: "", Match: techfineLooksLikePV},
+
+	// QPRTL: 单字段协议/机型标识（实测 "(HPVINV02"）。
+	// 不能让任意单字段响应命中：PI30 的无上下文单字段应答（QPI/QMOD 等带二进制 CRC）
+	// 必须不被误当 QPRTL，否则会绕过 CRC 校验产出垃圾 protocol_type。
+	{Name: "QPRTL", Command: "read_protocol_type", Match: func(f []string) bool {
+		return len(f) == 1 && techfineKnownQPRTLModel(f[0])
+	}},
+
+	// HIMSG2: (NNNNN NNNNN NNNNN NNNNN <尾部零串>) —— 恰好 5 字段、前 4 位整数。
+	{Name: "HIMSG2", Command: "read_power_info", Match: techfineLooksLikeHIMSG2},
+
+	// HEEP2: 15+ 字段，f[1]/f[3]/f[4]/f[5]/f[7] 带小数（与 HEEP1 整数电流位互斥）。
+	{Name: "HEEP2", Command: "read_eeprom2", Match: techfineLooksLikeHEEP2},
+
+	// HBMS2: 本机 3 字段 (0000.0 0000.0 <长零串>) 或厂商 >=7 字段
+	// (剩余/标称容量 + 显示模式 + 最高/最低单体电压与位置)。
+	{Name: "HBMS2", Command: "read_bms2", Match: techfineLooksLikeHBMS2},
 }
 
 // techfineLooksLikeHOP 判定一帧是否是 HOP（输出）形状。
@@ -404,7 +462,9 @@ func techfineLooksLikePV(f []string) bool {
 		return false
 	}
 	if len(f) == 3 {
-		return isAllDigits(f[2]) && len(f[2]) >= 4
+		// 功率字段是定宽 5 位（允许 4~6 位容差）。上界 6 用来与 HBMS2 本机 3 字段
+		// 帧（第 3 位是 40+ 位全零串）互斥 —— 否则 HBMS2 会被误认成 PV。
+		return isAllDigits(f[2]) && len(f[2]) >= 4 && len(f[2]) <= 6
 	}
 	if len(f) == 9 {
 		return strings.Contains(f[3], ".") && !strings.Contains(f[7], ".")

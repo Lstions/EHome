@@ -67,3 +67,30 @@ describe('sensor.ts BMS mappings', () => {
     expect(sensorUnitMap.current).toBe('A')
   })
 })
+
+describe('sensor.ts Techfine 扩展读数映射（2027-01-02）', () => {
+  it('covers new H-series sensors', () => {
+    expect(sensorNameMap.grid_loss_voltage_high).toBe('市电丢失电压高点')
+    expect(sensorUnitMap.grid_loss_voltage_high).toBe('V')
+    expect(sensorNameMap.output_inductor_current).toBe('电感电流')
+    expect(sensorUnitMap.output_inductor_current).toBe('A')
+    expect(sensorNameMap.eeprom_grid_tie_current).toBe('并网电流（单位待确认）')
+    expect(sensorNameMap.eeprom2_balance_voltage).toBe('电池均衡电压')
+    expect(sensorUnitMap.eeprom2_balance_voltage).toBe('V')
+    expect(sensorNameMap.bms2_remaining_capacity).toBe('BMS 剩余容量')
+    expect(sensorUnitMap.bms2_remaining_capacity).toBe('Ah')
+    expect(sensorNameMap.machine_type).toContain('QPRTL 机型族')
+    expect(sensorNameMap.protocol_type).toBe('协议/机型标识')
+  })
+
+  it('covers PI30 sensors with readable labels and units', () => {
+    expect(sensorNameMap.pi30_grid_voltage).toBe('市电电压')
+    expect(sensorUnitMap.pi30_grid_voltage).toBe('V')
+    expect(sensorNameMap.pi30_output_active_power).toBe('输出有功功率')
+    expect(sensorUnitMap.pi30_output_active_power).toBe('W')
+    expect(sensorNameMap.pi30_inverter_temp).toBe('逆变器散热器温度')
+    expect(sensorUnitMap.pi30_inverter_temp).toBe('°C')
+    expect(sensorNameMap.pi30_flag_solar_feed_to_grid).toContain('光伏馈网')
+    expect(sensorNameMap.pi30_mchgcr_allowed_currents).toContain('允许的最大充电电流列表')
+  })
+})

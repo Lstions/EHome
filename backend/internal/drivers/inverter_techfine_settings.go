@@ -29,9 +29,13 @@ type techfineSetting struct {
 	Group          string
 	Risk           string
 	RiskReason     string
-	MaxSteps       uint8
-	Params         []ControlParameter
-	Fields         []SettingField
+	// AvailabilityCode/AvailabilityReason 非空表示动作已知但暂不可用（fail-closed）。
+	// 例如 set_work_mode 的 POP 编码依赖 QPRTL 机型，当前没有 per-device 机型上下文。
+	AvailabilityCode   string
+	AvailabilityReason string
+	MaxSteps           uint8
+	Params             []ControlParameter
+	Fields             []SettingField
 	// Encode 返回待发送的 ASCII 负载（不含 CRC 与结尾 CR）。
 	// coordinated_sequence 动作没有固定物理计划，Encode 必须为 nil。
 	Encode func(vals map[string]json.RawMessage) ([]string, error)
@@ -107,20 +111,20 @@ var techfineSettings = []techfineSetting{
 		},
 	},
 	{
-		ActionID: "set_work_mode", Name: "设置工作模式", Description: "决定市电、太阳能与电池之间的供电优先级",
+		ActionID: "set_work_mode", Name: "设置工作模式", Description: "决定市电、太阳能与电池之间的供电优先级（暂不可用：需要按设备 QPRTL 机型上下文）",
 		Group: "output", Risk: "high", RiskReason: "切换工作模式会改变供电来源", MaxSteps: 2,
-		Params: []ControlParameter{{Name: "mode", Type: "string", Required: true, Enum: []string{"UTI", "SUB", "SBU"}}},
+		AvailabilityCode:   "machine_type_context_required",
+		AvailabilityReason: "工作模式 POP 编码取决于 QPRTL 机型；每设备机型上下文尚未接入，写入已禁用",
+		Params:             []ControlParameter{{Name: "mode", Type: "string", Required: true, Enum: []string{"UTI", "SUB", "SBU"}}},
 		Fields: []SettingField{tfEnumField("mode", "工作模式", "eeprom_work_mode", []SettingOption{
 			{Value: "UTI", Label: "市电优先", Description: "优先使用市电，电池作为后备"},
 			{Value: "SUB", Label: "太阳能优先", Description: "优先使用太阳能，不足时切换市电"},
 			{Value: "SBU", Label: "电池优先", Description: "优先使用电池，电量不足时切换市电"},
 		})},
+		// 禁用原因：旧固定映射在 HPVINV02（B 型）上把 SBU 编成 POP02（SUF 馈网）。
+		// 在按设备保存 QPRTL 机型并接入带设备上下文的编解码前，Encode 必须拒绝。
 		Encode: func(vals map[string]json.RawMessage) ([]string, error) {
-			code, err := tfParamEnum(vals, "mode", map[string]string{"UTI": "00", "SUB": "01", "SBU": "02"})
-			if err != nil {
-				return nil, err
-			}
-			return []string{"POP" + code}, nil
+			return nil, fmt.Errorf("set_work_mode unavailable: %w (per-device QPRTL machine type context required)", ErrTechfineMachineUnknown)
 		},
 	},
 	{
@@ -287,9 +291,11 @@ func techfineSettingActions() []ControlAction {
 			ID: s.ActionID, Version: version, Name: s.Name, Description: s.Description,
 			Semantics: "set", Exposure: "configuration", Risk: s.Risk, RiskReason: s.RiskReason,
 			ExecutionShape: shape, Verification: "readback", AtMostOnce: true, MaxSteps: s.MaxSteps,
-			Internal:   s.Internal,
-			Parameters: s.Params,
-			Setting:    &SettingSpec{Group: s.Group, ReadAction: "read_eeprom", Fields: s.Fields},
+			Internal:           s.Internal,
+			AvailabilityCode:   s.AvailabilityCode,
+			AvailabilityReason: s.AvailabilityReason,
+			Parameters:         s.Params,
+			Setting:            &SettingSpec{Group: s.Group, ReadAction: "read_eeprom", Fields: s.Fields},
 		})
 	}
 	return out

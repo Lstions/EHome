@@ -133,4 +133,37 @@ describe('InverterStatusGrid', () => {
     expect(flag.text()).toContain('有输出')
     expect(flag.classes()).toContain('on')
   })
+
+  it('shows HSTS extended status and QPRTL machine type only when reported', () => {
+    const wrapper = mountGrid({
+      work_mode: 2,
+      fault_code: 0,
+      machine_type: 2,
+      status_parallel_count: 1,
+      status_grid_tie_flag: 1,
+      status_bms_comm_fault: 1,
+      status_temp_sensor_fault: 0,
+    })
+    const chips = wrapper.findAll('.ext-chip')
+    expect(chips.map((c) => c.find('.ext-label').text())).toEqual([
+      'QPRTL 机型', '并机台数', '并网标志', 'BMS 通讯', '温度传感器',
+    ])
+    expect(chips[0].text()).toContain('B')
+    expect(chips[1].text()).toContain('1 台')
+    expect(chips[2].text()).toContain('是')
+    expect(chips[3].text()).toContain('故障')
+    expect(chips[3].classes()).toContain('warn')
+    expect(chips[4].text()).toContain('正常')
+    expect(chips[4].classes()).not.toContain('warn')
+  })
+
+  it('omits the extended status row when no extended fields are reported', () => {
+    const wrapper = mountGrid({ work_mode: 2, fault_code: 0, alarm_overload: 0 })
+    expect(wrapper.find('.ext-status').exists()).toBe(false)
+  })
+
+  it('maps an unknown QPRTL machine code to a readable unknown value', () => {
+    const wrapper = mountGrid({ machine_type: 9 })
+    expect(wrapper.find('.ext-chip').text()).toContain('未知(9)')
+  })
 })

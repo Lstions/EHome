@@ -26,17 +26,21 @@ import (
 // techfineCanonicalFrames 是每个命令一条**生产实测**应答帧（不含结尾 CR）。
 // 来源：生产 device_data（device_id=15），2026-10-19 ~ 10-21。
 var techfineCanonicalFrames = map[string]string{
-	"read_status":      "(00 B010000000000 102110021000000000000",
-	"read_grid":        "(213.0 49.9 280 170 65 40 +00000 0000000000000000",
-	"read_output":      "(217.5 50.0 00652 00612 010 030 06200 004.9 00790",
-	"read_battery":     "(04 051.1 069 000 00010 356 110007100000000000000",
-	"read_pv1":         "(230.5 12.4 02577 00000.0 00000 2 205.3 0 0000000",
-	"read_pv2":         "(000.0 00.0 00000 00000.0 00000 0 070.7 0 0000000",
-	"read_temperature": "(025 034 028 031 034 030 030 11000000000000000000",
-	"read_energy":      "(261020 11:21 05.766 0177.3 2200.0 000004601.6 000000000000",
-	"read_bms":         "(00 0001000000000000 000.0 000.0 002.0 000 0000.0 0000.0 00000 000000",
-	"read_eeprom":      "(1 060 020 0 0 0 0 230 1 0 0 0 0 0 0 000 000 000 000 230.0 50.0 000.0 O",
-	"read_version":     "(0000.03 20230220 00",
+	"read_status":        "(00 B010000000000 102110021000000000000",
+	"read_grid":          "(213.0 49.9 280 170 65 40 +00000 0000000000000000",
+	"read_output":        "(217.5 50.0 00652 00612 010 030 06200 004.9 00790",
+	"read_battery":       "(04 051.1 069 000 00010 356 110007100000000000000",
+	"read_pv1":           "(230.5 12.4 02577 00000.0 00000 2 205.3 0 0000000",
+	"read_pv2":           "(000.0 00.0 00000 00000.0 00000 0 070.7 0 0000000",
+	"read_temperature":   "(025 034 028 031 034 030 030 11000000000000000000",
+	"read_energy":        "(261020 11:21 05.766 0177.3 2200.0 000004601.6 000000000000",
+	"read_bms":           "(00 0001000000000000 000.0 000.0 002.0 000 0000.0 0000.0 00000 000000",
+	"read_eeprom":        "(1 060 020 0 0 0 0 230 1 0 0 0 0 0 0 000 000 000 000 230.0 50.0 000.0 O",
+	"read_version":       "(0000.03 20230220 00",
+	"read_protocol_type": "(HPVINV02",
+	"read_power_info":    "(06200 07500 06200 06200 000000000000000000000000",
+	"read_eeprom2":       "(0 044.4 020 063.0 049.0 053.0 0 058.4 060 120 030 0000 0000 00 000000000000000",
+	"read_bms2":          "(0000.0 0000.0 00000000000000000000000000000000000000000000",
 }
 
 // techfineExtraFrames 是不属于「每个命令一条」主夹具、但必须被覆盖的形状。
@@ -51,7 +55,13 @@ var techfineExtraFrames = []struct {
 	// bms_temp 只在设备报告有效平均温度时产出；主夹具是真机「未接 BMS」（00000 → 哨兵），
 	// 所以这里补一条 BMS 在线帧，保证该传感器有可达的产出路径。
 	{"BMS 在线（平均温度 25°C，c7=0）", "read_bms", "(01 1001000000000000 048.0 054.0 020.0 080 010.0 005.0 29815 000000"},
-	{"QPRTL 协议类型查询（无命令模板）", "", "(MMMMMMMM"},
+	// 真机 packed HEEP1（21 字段）会额外产出 eeprom_grid_tie_current / eeprom_grid_tie_function，
+	// 这两项在旧 V0.5 22 字段格式中不存在，故用真机帧补足声明面覆盖。
+	{"真机 packed HEEP1（21 字段，含 fields[18]/[19] 并网电流与并网功能）", "read_eeprom", "(1 060 002 1021111 220 002 1 0 1 0 0 010 020 095 050 056.0 055.0 044.0 010 0 0"},
+	// 厂商 HEEP2 17 字段格式（[15] 恢复第二输出电池电压、[16] SSnnn），用于覆盖条件产出传感器。
+	{"厂商 HEEP2 17 字段格式（[15]/[16] 条件字段）", "read_eeprom2", "(0 044.4 020 063.0 049.0 053.0 0 058.4 060 120 030 0000 0000 00 000000000000000 051.2 SS080"},
+	// 厂商 HBMS2 >=7 字段格式（单体极值），用于覆盖条件产出传感器。
+	{"厂商 HBMS2 7+ 字段格式（单体电压极值）", "read_bms2", "(0123.4 0200.0 01 03350 08 03200 12 0000"},
 }
 
 // techfineParseFixture 用给定命令解析一条夹具；cmd 为空时走 ParseData。
@@ -67,6 +77,43 @@ func techfineParseFixture(t *testing.T, cmd, frame string) ([]SensorData, error)
 		t.Fatalf("fixture refers to unknown command %q", cmd)
 	}
 	return d.ParseDataWithCommand(raw, hex.EncodeToString([]byte(c.Wire)))
+}
+
+// techfinePi30CanonicalReply 返回每条 PI30 命令的一条真实抓包/等长脱敏应答（含 CRC 与 CR）。
+// 真实抓包值来自 pi30_test.go 的常量；QID/QSID 用等长全零脱敏帧构造。
+func techfinePi30CanonicalReply(id string) ([]byte, bool) {
+	switch id {
+	case "read_pi30_protocol_id":
+		return TechfinePi30Frame("(PI30"), true
+	case "read_pi30_model":
+		return TechfinePi30Frame("(VMII-6200"), true
+	case "read_pi30_firmware":
+		return TechfinePi30Frame("(VERFW:00030.02"), true
+	case "read_pi30_firmware2":
+		return TechfinePi30Frame("(VERFW2:00000.00"), true
+	case "read_pi30_mode":
+		return TechfinePi30Frame("(B"), true
+	case "read_pi30_warnings":
+		return TechfinePi30Frame("(" + strings.Repeat("0", 32)), true
+	case "read_pi30_status":
+		return TechfinePi30Frame(pi30QPIGSPayload), true
+	case "read_pi30_ratings":
+		return TechfinePi30Frame(pi30QPIRIPayload), true
+	case "read_pi30_flags":
+		return TechfinePi30Frame("(EabuvyDjkxz"), true
+	case "read_pi30_beqi":
+		return TechfinePi30Frame(pi30QBEQIPayload), true
+	case "read_pi30_charge_currents":
+		return TechfinePi30Frame("(010 020 030 040 050 060 070 080"), true
+	case "read_pi30_utility_charge_currents":
+		return TechfinePi30Frame("(002 010 020 030 040 050 060"), true
+	case "read_pi30_device_id":
+		return TechfinePi30Frame("(" + strings.Repeat("0", 14)), true
+	case "read_pi30_serial_number":
+		return TechfinePi30Frame("(" + strings.Repeat("0", 22)), true
+	default:
+		return nil, false
+	}
 }
 
 // TestTechfineRegistryIsSingleSourceOfTruth 钉住「四个入口只有一个真相源」。
@@ -111,7 +158,7 @@ func TestTechfineRegistryIsSingleSourceOfTruth(t *testing.T) {
 
 	// --- ControlActions 的前半段必须与只读注册表逐条一致；后半段是设置动作 ---
 	actions := d.ControlActions()
-	wantActions := len(techfineCommands) + len(techfineSettings) + len(techfineMaintenanceActions())
+	wantActions := len(techfineCommands) + len(techfinePi30Commands) + len(techfineSettings) + len(techfineMaintenanceActions())
 	if len(actions) != wantActions {
 		t.Fatalf("ControlActions 返回 %d 条，期望 %d 条（只读 + 设置 + 维护）", len(actions), wantActions)
 	}
@@ -132,9 +179,30 @@ func TestTechfineRegistryIsSingleSourceOfTruth(t *testing.T) {
 			t.Errorf("%s: ReadSize/RXTimeoutMS 必须非零", c.ID)
 		}
 	}
-	for i := len(techfineCommands); i < len(actions); i++ {
+	for i := range techfinePi30Commands {
+		act := actions[len(techfineCommands)+i]
+		c := &techfinePi30Commands[i]
+		if act.ID != c.ID {
+			t.Errorf("ControlActions[%d].ID=%q，PI30 注册表=%q（顺序/内容漂移）", len(techfineCommands)+i, act.ID, c.ID)
+			continue
+		}
+		if string(act.TXData) != string(c.Frame) {
+			t.Errorf("%s: TXData=% x，注册表 Frame=% x", c.ID, act.TXData, c.Frame)
+		}
+		if !act.Enabled || act.Semantics != "read" || act.Risk != "low" || act.ReadSize == 0 || act.RXTimeoutMS == 0 {
+			t.Errorf("%s: PI30 只读动作形态异常: %+v", c.ID, act)
+		}
+	}
+	for i := len(techfineCommands) + len(techfinePi30Commands); i < len(actions); i++ {
 		act := actions[i]
 		if _, ok := techfineSettingByID[act.ID]; ok {
+			if act.ID == "set_work_mode" {
+				// 工作模式 POP 码取决于 QPRTL 机型；在 per-device 机型上下文接入前必须显式禁用。
+				if act.AvailabilityCode != "machine_type_context_required" || act.AvailabilityReason == "" || act.Setting == nil {
+					t.Errorf("set_work_mode 必须显式 gated 并给出原因: %+v", act)
+				}
+				continue
+			}
 			if act.Semantics != "set" || act.Setting == nil || act.AvailabilityCode != "" {
 				t.Errorf("设置动作 %q 必须以可执行设置形态出现: %+v", act.ID, act)
 			}
@@ -159,10 +227,11 @@ func TestTechfineRegistryIsSingleSourceOfTruth(t *testing.T) {
 
 	// --- 轮询模板必须与注册表逐条一致 ---
 	templates := d.GetCommandTemplates()
-	if len(templates) != len(techfineCommands) {
-		t.Fatalf("GetCommandTemplates 返回 %d 条，注册表 %d 条", len(templates), len(techfineCommands))
+	if len(templates) != len(techfineCommands)+len(techfinePi30Commands) {
+		t.Fatalf("GetCommandTemplates 返回 %d 条，注册表 %d 条", len(templates), len(techfineCommands)+len(techfinePi30Commands))
 	}
-	for i, tmpl := range templates {
+	for i := range techfineCommands {
+		tmpl := templates[i]
 		c := &techfineCommands[i]
 		if tmpl.ID != c.ID {
 			t.Errorf("模板[%d].ID=%q，注册表=%q", i, tmpl.ID, c.ID)
@@ -183,6 +252,23 @@ func TestTechfineRegistryIsSingleSourceOfTruth(t *testing.T) {
 		}
 		if _, ok := techfineCommandByWire(tmpl.WriteData); !ok {
 			t.Errorf("%s: 模板 WriteData 反查不到命令（发送帧与解析帧不一致）", c.ID)
+		}
+	}
+	for i := range techfinePi30Commands {
+		tmpl := templates[len(techfineCommands)+i]
+		c := &techfinePi30Commands[i]
+		if tmpl.ID != c.ID {
+			t.Errorf("模板[%d].ID=%q，PI30 注册表=%q", len(techfineCommands)+i, tmpl.ID, c.ID)
+			continue
+		}
+		if tmpl.WriteData != c.FrameHex {
+			t.Errorf("%s: WriteData=%q，期望抓包帧 %q", c.ID, tmpl.WriteData, c.FrameHex)
+		}
+		if tmpl.ReadLength != 0 || !tmpl.Schedulable || tmpl.IntervalMs != c.DefaultIntervalMs {
+			t.Errorf("%s: PI30 模板形态异常: %+v", c.ID, tmpl)
+		}
+		if id, ok := TechfinePi30ResolveActionID(tmpl.WriteData); !ok || id != c.ID {
+			t.Errorf("%s: 模板 WriteData 反查不到 PI30 命令（得到 %q, ok=%v）", c.ID, id, ok)
 		}
 	}
 }
@@ -222,6 +308,25 @@ func TestTechfineEveryCommandIsReachable(t *testing.T) {
 			t.Errorf("%s: verifier 拒绝了规范帧: %v", c.ID, err)
 		}
 	}
+	for i := range techfinePi30Commands {
+		c := &techfinePi30Commands[i]
+		raw, ok := techfinePi30CanonicalReply(c.ID)
+		if !ok {
+			t.Errorf("%s: 缺少 PI30 规范夹具", c.ID)
+			continue
+		}
+		data, err := ParseTechfinePi30WithCommand(raw, c.ID)
+		if err != nil {
+			t.Errorf("%s: PI30 规范帧解析失败: %v", c.ID, err)
+			continue
+		}
+		if len(data) < c.MinSensors {
+			t.Errorf("%s: PI30 规范帧产出 %d 个传感器，小于 MinSensors=%d", c.ID, len(data), c.MinSensors)
+		}
+		if _, err := (&TechfineInverterDriver{}).VerifyControlAction(c.ID, json.RawMessage("{}"), raw); err != nil {
+			t.Errorf("%s: PI30 verifier 拒绝了规范帧: %v", c.ID, err)
+		}
+	}
 }
 
 // TestTechfineSensorDefinitionsMatchParserOutput 钉住「声明面 == 产出面」。
@@ -254,6 +359,26 @@ func TestTechfineSensorDefinitionsMatchParserOutput(t *testing.T) {
 	for i := range techfineCommands {
 		c := &techfineCommands[i]
 		record(c.ID, techfineCanonicalFrames[c.ID])
+	}
+	for i := range techfinePi30Commands {
+		c := &techfinePi30Commands[i]
+		raw, ok := techfinePi30CanonicalReply(c.ID)
+		if !ok {
+			t.Fatalf("%s: 缺少 PI30 规范夹具", c.ID)
+		}
+		data, err := ParseTechfinePi30WithCommand(raw, c.ID)
+		if err != nil {
+			t.Fatalf("%s: PI30 规范帧解析失败: %v", c.ID, err)
+		}
+		for _, s := range data {
+			produced[s.Name] = true
+		}
+	}
+	// QFLAG 的 d/l 字母未出现在真实抓包中；用全字母合成帧覆盖这两个声明项（解析器只对出现的字母产出）。
+	if data, err := ParseTechfinePi30WithCommand(TechfinePi30Frame("(Eabdujklvxyz"), "read_pi30_flags"); err == nil {
+		for _, s := range data {
+			produced[s.Name] = true
+		}
 	}
 	for _, extra := range techfineExtraFrames {
 		record(extra.cmd, extra.frame)
@@ -305,6 +430,11 @@ func TestTechfineShapeRulesAreMutuallyExclusive(t *testing.T) {
 		{"协议 §5.8 完整 10 字段温度帧", "(035 045 040 050 050 060 050 01 038 042000000000", "HTEMP10"},
 		{"HBMS1 10 字段帧（协议 §5.10，16 位状态串）", "(00 0001000000000000 000.0 000.0 002.0 000 0000.0 0000.0 00000 000000", "HBMS1"},
 		{"HIMSG1 版本帧", "(0000.03 20230220 00", "HIMSG1"},
+		{"QPRTL 单字段协议标识帧", "(HPVINV02", "QPRTL"},
+		{"HIMSG2 5 字段额定/能力帧", "(06200 07500 06200 06200 000000000000000000000000", "HIMSG2"},
+		{"HEEP2 15 字段第二组配置帧", "(0 044.4 020 063.0 049.0 053.0 0 058.4 060 120 030 0000 0000 00 000000000000000", "HEEP2"},
+		{"HBMS2 本机 3 字段帧（BMS 未提供）", "(0000.0 0000.0 00000000000000000000000000000000000000000000", "HBMS2"},
+		{"HBMS2 厂商 7+ 字段帧（单体极值）", "(0123.4 0200.0 01 03350 08 03200 12 0000", "HBMS2"},
 	}
 	for _, c := range cases {
 		fields := strings.Fields(strings.TrimRight(strings.TrimPrefix(c.frame, "("), "\r"))
@@ -428,17 +558,20 @@ func TestTechfineMalformedNumericFieldIsRejected(t *testing.T) {
 	// parseRequiredFloat，于是"把 parseHOP 的 apparent_power 改成 0 兜底"能存活。
 	// 现在按"每个真正被解析的数值位"逐一破坏（共 43 个组合）。
 	parsedIndices := map[string][]int{
-		"read_status":      {0},             // fault_code（Atoi）
-		"read_grid":        {0, 1},          // 电压、频率
-		"read_output":      {0, 1, 2, 3, 4}, // 电压/频率/视在功率/有功功率/负载
-		"read_battery":     {1, 2, 3, 4, 5}, // 电压/容量/充电流/放电流/BUS 电压
-		"read_pv1":         {0, 1, 2},       // 电压/电流/功率
+		"read_status":      {0, 1},                   // fault_code/状态串（扩展状态串为可选增强，见 M3 容错测试）
+		"read_grid":        {0, 1, 2, 3, 4, 5},       // 电压/频率/丢失电压高/低/频率高/低
+		"read_output":      {0, 1, 2, 3, 4, 5, 6, 7}, // 电压/频率/功率/负载/直流分量/内部数据/电感电流
+		"read_battery":     {0, 1, 2, 3, 4, 5},       // 串数/电压/容量/充电流/放电流/BUS 电压
+		"read_pv1":         {0, 1, 2},                // 电压/电流/功率
 		"read_pv2":         {0, 1, 2},
-		"read_temperature": {0, 1, 2, 3, 4, 5, 6},    // 5 温度 + 2 风扇转速
-		"read_energy":      {2, 3, 4, 5},             // 日/月/年/总
-		"read_bms":         {1, 2, 3, 4, 5, 6, 7, 8}, // 状态串 + 限制值/SOC/电流/温度原始值
-		"read_eeprom":      {0, 1, 7, 8},             // 机型码/充电限流/输出电压/频率标志
-		"read_version":     {0, 1},                   // 版本号/日期
+		"read_temperature": {0, 1, 2, 3, 4, 5, 6},                          // 5 温度 + 2 风扇转速
+		"read_energy":      {0, 1, 2, 3, 4, 5},                             // 日期/时间/日/月/年/总
+		"read_bms":         {1, 2, 3, 4, 5, 6, 7, 8},                       // 状态串 + 限制值/SOC/电流/温度原始值
+		"read_eeprom":      {0, 1, 7, 8},                                   // 机型码/充电限流/输出电压/频率标志
+		"read_version":     {0, 1},                                         // 版本号/日期
+		"read_power_info":  {0, 1, 2, 3},                                   // 额定逆变/MPPT/AC 能力/第四功率
+		"read_eeprom2":     {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, // 字段 14 为保留串（忽略）
+		"read_bms2":        {0, 1, 2},                                      // 剩余/标称容量/显示模式
 	}
 	d := &TechfineInverterDriver{}
 	checked := 0
@@ -488,32 +621,41 @@ func TestTechfineMalformedNumericFieldIsRejected(t *testing.T) {
 
 // techfineShapeFixtures 是每种真实形状的一条代表帧（生产帧或协议夹具）。
 var techfineShapeFixtures = map[string]string{
-	"HSTS":    "(00 B010000000000 102110021000000000000",
-	"HGRID":   "(213.0 49.9 280 170 65 40 +00000 0000000000000000",
-	"HOP":     "(217.5 50.0 00652 00612 010 030 06200 004.9 00790",
-	"HBAT":    "(04 051.1 069 000 00010 356 110007100000000000000",
-	"PV":      "(230.5 12.4 02577 00000.0 00000 2 205.3 0 0000000",
-	"HTEMP8":  "(041 037 032 033 041 100 100 11000000000000000000",
-	"HTEMP10": "(035 045 040 050 050 060 050 01 038 042000000000",
-	"HGEN":    "(261020 11:21 05.766 0177.3 2200.0 000004601.6 000000000000",
-	"HBMS1":   "(00 0001000000000000 000.0 000.0 002.0 000 0000.0 0000.0 00000 000000",
-	"HEEP1":   "(1 060 020 0 0 0 0 230 1 0 0 0 0 0 0 000 000 000 000 230.0 50.0 000.0 O",
-	"HIMSG1":  "(0000.03 20230220 00",
+	"HSTS":     "(00 B010000000000 102110021000000000000",
+	"HGRID":    "(213.0 49.9 280 170 65 40 +00000 0000000000000000",
+	"HOP":      "(217.5 50.0 00652 00612 010 030 06200 004.9 00790",
+	"HBAT":     "(04 051.1 069 000 00010 356 110007100000000000000",
+	"PV":       "(230.5 12.4 02577 00000.0 00000 2 205.3 0 0000000",
+	"HTEMP8":   "(041 037 032 033 041 100 100 11000000000000000000",
+	"HTEMP10":  "(035 045 040 050 050 060 050 01 038 042000000000",
+	"HGEN":     "(261020 11:21 05.766 0177.3 2200.0 000004601.6 000000000000",
+	"HBMS1":    "(00 0001000000000000 000.0 000.0 002.0 000 0000.0 0000.0 00000 000000",
+	"HEEP1":    "(1 060 020 0 0 0 0 230 1 0 0 0 0 0 0 000 000 000 000 230.0 50.0 000.0 O",
+	"HIMSG1":   "(0000.03 20230220 00",
+	"QPRTL":    "(HPVINV02",
+	"HIMSG2":   "(06200 07500 06200 06200 000000000000000000000000",
+	"HEEP2":    "(0 044.4 020 063.0 049.0 053.0 0 058.4 060 120 030 0000 0000 00 000000000000000",
+	"HBMS2":    "(0000.0 0000.0 00000000000000000000000000000000000000000000",
+	"HBMS2_V7": "(0123.4 0200.0 01 03350 08 03200 12 0000",
 }
 
 // techfineAllowedShapes 声明每个命令**允许**接受的应答形状。
 var techfineAllowedShapes = map[string][]string{
-	"read_status":      {"HSTS"},
-	"read_grid":        {"HGRID"},
-	"read_output":      {"HOP"},
-	"read_battery":     {"HBAT"},
-	"read_pv1":         {"PV"},
-	"read_pv2":         {"PV"},
-	"read_temperature": {"HTEMP8", "HTEMP10"},
-	"read_energy":      {"HGEN"},
-	"read_bms":         {"HBMS1"},
-	"read_eeprom":      {"HEEP1"},
-	"read_version":     {"HIMSG1"},
+	"read_status":        {"HSTS"},
+	"read_grid":          {"HGRID"},
+	"read_output":        {"HOP"},
+	"read_battery":       {"HBAT"},
+	"read_pv1":           {"PV"},
+	"read_pv2":           {"PV"},
+	"read_temperature":   {"HTEMP8", "HTEMP10"},
+	"read_energy":        {"HGEN"},
+	"read_bms":           {"HBMS1"},
+	"read_eeprom":        {"HEEP1"},
+	"read_version":       {"HIMSG1"},
+	"read_protocol_type": {"QPRTL"},
+	"read_power_info":    {"HIMSG2"},
+	"read_eeprom2":       {"HEEP2"},
+	"read_bms2":          {"HBMS2", "HBMS2_V7"},
 }
 
 func TestTechfineCrossCommandMatrix(t *testing.T) {

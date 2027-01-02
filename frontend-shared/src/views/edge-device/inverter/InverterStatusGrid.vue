@@ -26,6 +26,14 @@
       </div>
     </div>
 
+    <!-- 扩展状态（HSTS 第 3 段可选串）与 QPRTL 机型：只在后端实际上报时显示 -->
+    <div v-if="extendedStatus.length" class="ext-status">
+      <span v-for="item in extendedStatus" :key="item.key" class="ext-chip" :class="{ warn: item.warn }">
+        <span class="ext-label">{{ item.label }}</span>
+        <span class="ext-value">{{ item.text }}</span>
+      </span>
+    </div>
+
     <!-- Alarm grid（只含 10 个真告警位） -->
     <StatusItemGrid
       :items="alarmItems"
@@ -117,6 +125,65 @@ const alarmItems = computed<StatusItem[]>(() => {
     }))
 })
 
+/** QPRTL 机型族：与后端 TechfineMachineType 的枚举值一一对应（0 Unknown / 1 A / 2 B / 3 C / 4 D / 5 F）。 */
+const MACHINE_TYPE_LABELS: Record<number, string> = {
+  0: '未知',
+  1: 'A',
+  2: 'B',
+  3: 'C',
+  4: 'D',
+  5: 'F',
+}
+
+interface ExtendedStatusItem {
+  key: string
+  label: string
+  text: string
+  warn: boolean
+}
+
+/**
+ * HSTS 扩展串的可选字段（`status_*`）与 QPRTL 机型。
+ * 这些字段只在固件/启用对应只读命令时出现；缺字段就跳过，绝不补默认值。
+ */
+const extendedStatus = computed<ExtendedStatusItem[]>(() => {
+  const data = props.latestData
+  if (!data) return []
+  const items: ExtendedStatusItem[] = []
+  const has = (key: string) => data[key] !== undefined && data[key] !== null && data[key] !== ''
+  const num = (key: string) => Number(data[key])
+
+  if (has('machine_type')) {
+    const code = num('machine_type')
+    items.push({ key: 'machine_type', label: 'QPRTL 机型', text: MACHINE_TYPE_LABELS[code] ?? `未知(${data.machine_type})`, warn: false })
+  }
+  if (has('status_parallel_count')) {
+    items.push({ key: 'status_parallel_count', label: '并机台数', text: `${data.status_parallel_count} 台`, warn: false })
+  }
+  if (has('status_grid_tie_flag')) {
+    items.push({ key: 'status_grid_tie_flag', label: '并网标志', text: num('status_grid_tie_flag') > 0 ? '是' : '否', warn: false })
+  }
+  if (has('status_parallel_role')) {
+    // 后端只发布原始枚举码（角色含义依赖机型/协议版本），这里不猜中文名。
+    items.push({ key: 'status_parallel_role', label: '并机角色', text: `码 ${data.status_parallel_role}`, warn: false })
+  }
+  if (has('status_main_relay')) {
+    items.push({ key: 'status_main_relay', label: '主继电器', text: num('status_main_relay') > 0 ? '吸合' : '断开', warn: false })
+  }
+  if (has('status_second_output')) {
+    items.push({ key: 'status_second_output', label: '第二输出', text: num('status_second_output') > 0 ? '开启' : '关闭', warn: false })
+  }
+  if (has('status_bms_comm_fault')) {
+    const fault = num('status_bms_comm_fault') > 0
+    items.push({ key: 'status_bms_comm_fault', label: 'BMS 通讯', text: fault ? '故障' : '正常', warn: fault })
+  }
+  if (has('status_temp_sensor_fault')) {
+    const fault = num('status_temp_sensor_fault') > 0
+    items.push({ key: 'status_temp_sensor_fault', label: '温度传感器', text: fault ? '故障' : '正常', warn: fault })
+  }
+  return items
+})
+
 /** 运行标志（非告警）：只在后端确实上报了该字段时显示 */
 const runningFlags = computed(() => {
   const data = props.latestData
@@ -181,6 +248,40 @@ const runningFlags = computed(() => {
 }
 .rf-label {
   color: var(--el-text-color-secondary);
+}
+
+/* 扩展状态：中性胶囊；故障用警示色，不参与「运行标志」语义色 */
+.ext-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -6px 0 14px;
+}
+.ext-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--radius-sm);
+  background: var(--el-fill-color-lighter);
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.ext-chip.warn {
+  border-color: var(--el-color-danger-light-5);
+  background: var(--el-color-danger-light-9);
+}
+.ext-chip.warn .ext-value {
+  color: var(--el-color-danger);
+}
+.ext-label {
+  color: var(--el-text-color-secondary);
+}
+.ext-value {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
 }
 .rf-value {
   font-weight: 600;

@@ -121,6 +121,9 @@
         <div class="overview-card-body"><InverterEnergyCard :latest-data="latestData" /></div>
       </section>
 
+      <!-- 扩展读数：新增只读命令（H 扩展 / PI30）的实际回读；无数据时不渲染 -->
+      <InverterExtraReadings :latest-data="latestData" />
+
       <!-- History chart -->
       <HistoryChartSection
         ref="historyChartRef"
@@ -190,6 +193,7 @@ import { batteryFlow } from './powerFlow'
 import { useSiblingBattery } from './useSiblingBattery'
 import InverterTempCard from './InverterTempCard.vue'
 import InverterEnergyCard from './InverterEnergyCard.vue'
+import InverterExtraReadings from './InverterExtraReadings.vue'
 import MetricStatCard from '@/components/common/MetricStatCard.vue'
 import { useDeviceData } from '@/composables/useDeviceData'
 import { getDeviceTypeLabel } from '@/utils/deviceType'
@@ -363,6 +367,11 @@ const alarmCount = computed(() => {
   const faultCode = latestData.value.fault_code ?? latestData.value.error_code
   if (faultCode && faultCode > 0) {
     count++
+  }
+  // HSTS 扩展状态串里的两项故障位（仅在固件上报该串时存在）。
+  for (const key of ['status_bms_comm_fault', 'status_temp_sensor_fault']) {
+    const v = latestData.value[key]
+    if (typeof v === 'number' && v > 0) count++
   }
   return count
 })

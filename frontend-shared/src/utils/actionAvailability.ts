@@ -29,6 +29,8 @@ export const AVAILABILITY_REASON_CODES = [
   'command_engine_gate',
   'protocol_unverified',
   'hardware_evidence_required',
+  'machine_type_context_required',
+  'observation_pending',
 ] as const
 
 /**
@@ -118,6 +120,22 @@ export function classifyUnavailable(item: EffectiveAction): UnavailableGuidance 
         key: code,
         summary: '该动作只允许在开发实机取证，生产环境按设计禁止使用这条路径。',
         action: '无需操作：生产请改用对应的 bounded 工作流动作。',
+        selfHealable: false,
+        raw: item.reason || '',
+      }
+    case 'machine_type_context_required':
+      return {
+        key: code,
+        summary: '该动作的编码取决于按设备识别的逆变器机型，当前系统还不具备每设备机型上下文。',
+        action: '无需操作：需开发接入按设备隔离的机型状态并完成回读验证后才会放行。',
+        selfHealable: false,
+        raw: item.reason || '',
+      }
+    case 'observation_pending':
+      return {
+        key: code,
+        summary: '该动作需要设备复位后重新上线等观察类结果才能确认成功，当前指令引擎还不具备这种校验。',
+        action: '无需操作：需开发接入观察类校验后才会放行。',
         selfHealable: false,
         raw: item.reason || '',
       }

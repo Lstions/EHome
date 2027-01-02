@@ -94,6 +94,7 @@ func (d *TechfineInverterDriver) HardwareTypes() []string { return []string{"uar
 // RXTimeoutMS remains the hard bound so a silent inverter still fails.
 func (d *TechfineInverterDriver) ControlActions() []ControlAction {
 	actions := techfineControlActions()
+	actions = append(actions, techfinePi30ControlActions()...)
 	actions = append(actions, techfineSettingActions()...)
 	actions = append(actions, techfineMaintenanceActions()...)
 	return actions
@@ -133,6 +134,9 @@ func (d *TechfineInverterDriver) VerifyControlAction(actionID string, params jso
 	}
 	if string(params) != "{}" {
 		return nil, fmt.Errorf("techfine action %q does not accept parameters", actionID)
+	}
+	if _, ok := techfinePi30CommandByID[actionID]; ok {
+		return ParseTechfinePi30WithCommand(raw, actionID)
 	}
 	cmd, ok := techfineCommandByID[actionID]
 	if !ok {
@@ -225,7 +229,7 @@ func tailForError(raw []byte) string {
 
 // GetSensorDefinitions returns all sensor definitions for HA Discovery.
 func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
-	return []SensorData{
+	sensors := []SensorData{
 		// PV
 		{Name: "pv1_voltage", Unit: "V", LabelZh: "光伏输入 1 电压", ValueType: "number"},
 		{Name: "pv1_current", Unit: "A", LabelZh: "光伏输入 1 电流", ValueType: "number"},
@@ -239,18 +243,27 @@ func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
 		// Grid
 		{Name: "grid_voltage", Unit: "V", LabelZh: "市电电压", ValueType: "number"},
 		{Name: "grid_frequency", Unit: "Hz", LabelZh: "市电频率", ValueType: "number"},
+		{Name: "grid_loss_voltage_high", Unit: "V", LabelZh: "市电丢失电压高点", ValueType: "number"},
+		{Name: "grid_loss_voltage_low", Unit: "V", LabelZh: "市电丢失电压低点", ValueType: "number"},
+		{Name: "grid_loss_frequency_high", Unit: "Hz", LabelZh: "市电丢失频率高点", ValueType: "number"},
+		{Name: "grid_loss_frequency_low", Unit: "Hz", LabelZh: "市电丢失频率低点", ValueType: "number"},
 		// Output
 		{Name: "output_voltage", Unit: "V", LabelZh: "输出电压", ValueType: "number"},
 		{Name: "output_frequency", Unit: "Hz", LabelZh: "输出频率", ValueType: "number"},
 		{Name: "output_apparent_power", Unit: "VA", LabelZh: "输出视在功率", ValueType: "number"},
 		{Name: "output_active_power", Unit: "W", LabelZh: "输出有功功率", ValueType: "number"},
 		{Name: "output_load_percent", Unit: "%", LabelZh: "输出负载率", ValueType: "number"},
+		{Name: "output_dc_component", Unit: "", LabelZh: "输出直流分量", ValueType: "number"},
+		{Name: "output_internal_power", Unit: "", LabelZh: "输出内部功率数据（厂商读作额定功率）", ValueType: "number"},
+		{Name: "output_inductor_current", Unit: "A", LabelZh: "电感电流", ValueType: "number"},
 		// Battery
 		{Name: "battery_voltage", Unit: "V", LabelZh: "电池电压", ValueType: "number"},
 		{Name: "battery_capacity", Unit: "%", LabelZh: "电池容量", ValueType: "number"},
 		{Name: "battery_charge_current", Unit: "A", LabelZh: "电池充电电流", ValueType: "number"},
 		{Name: "battery_discharge_current", Unit: "A", LabelZh: "电池放电电流", ValueType: "number"},
 		{Name: "bus_voltage", Unit: "V", LabelZh: "母线电压", ValueType: "number"},
+		{Name: "battery_string_count", Unit: "节", LabelZh: "电池串数（每串 12V）", ValueType: "number"},
+		{Name: "battery_flags", Unit: "", LabelZh: "电池打包标志原始串", ValueType: "string"},
 		// Temperature
 		{Name: "pv_temp", Unit: "°C", LabelZh: "光伏模块温度", ValueType: "number"},
 		{Name: "inverter_temp", Unit: "°C", LabelZh: "逆变器温度", ValueType: "number"},
@@ -269,9 +282,22 @@ func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
 		{Name: "monthly_energy", Unit: "kWh", LabelZh: "月发电量", ValueType: "number"},
 		{Name: "yearly_energy", Unit: "kWh", LabelZh: "年发电量", ValueType: "number"},
 		{Name: "total_energy", Unit: "kWh", LabelZh: "累计发电量", ValueType: "number"},
+		{Name: "system_date", Unit: "", LabelZh: "系统日期（YYMMDD）", ValueType: "string"},
+		{Name: "system_time", Unit: "", LabelZh: "系统时间（HH:MM）", ValueType: "string"},
 		// Status
 		{Name: "fault_code", Unit: "", LabelZh: "故障码", ValueType: "enum"},
 		{Name: "work_mode", Unit: "", LabelZh: "工作模式", ValueType: "enum"},
+		{Name: "status_parallel_count", Unit: "", LabelZh: "并机台数", ValueType: "number"},
+		{Name: "status_grid_tie_flag", Unit: "", LabelZh: "并网标志", ValueType: "boolean"},
+		{Name: "status_parallel_role", Unit: "", LabelZh: "并机角色", ValueType: "enum"},
+		{Name: "status_main_relay", Unit: "", LabelZh: "主继电器状态", ValueType: "boolean"},
+		{Name: "status_second_output", Unit: "", LabelZh: "第二输出状态", ValueType: "boolean"},
+		{Name: "status_bms_comm_fault", Unit: "", LabelZh: "BMS 通讯故障", ValueType: "boolean"},
+		{Name: "status_temp_sensor_fault", Unit: "", LabelZh: "温度传感器故障", ValueType: "boolean"},
+		{Name: "status_led_ac", Unit: "", LabelZh: "AC 指示灯状态", ValueType: "enum"},
+		{Name: "status_led_inverter", Unit: "", LabelZh: "逆变指示灯状态", ValueType: "enum"},
+		{Name: "status_led_charge", Unit: "", LabelZh: "充电指示灯状态", ValueType: "enum"},
+		{Name: "status_led_alarm", Unit: "", LabelZh: "报警指示灯状态", ValueType: "enum"},
 		// Alarms
 		{Name: "alarm_pv_to_load", Unit: ""},
 		{Name: "alarm_output", Unit: ""},
@@ -302,8 +328,16 @@ func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
 		{Name: "bms_discharge_voltage_limit", Unit: "V"},
 		{Name: "bms_charge_current_limit", Unit: "A"},
 		{Name: "bms_temp", Unit: "°C"},
+		// BMS2（HBMS2 容量/单体极值）
+		{Name: "bms2_remaining_capacity", Unit: "Ah", LabelZh: "BMS 剩余容量", ValueType: "number"},
+		{Name: "bms2_nominal_capacity", Unit: "Ah", LabelZh: "BMS 标称容量", ValueType: "number"},
+		{Name: "bms2_display_mode", Unit: "", LabelZh: "BMS 显示模式", ValueType: "enum"},
+		{Name: "bms2_max_cell_voltage", Unit: "mV", LabelZh: "BMS 最高单体电压", ValueType: "number"},
+		{Name: "bms2_max_cell_position", Unit: "节", LabelZh: "BMS 最高电压单体位置", ValueType: "number"},
+		{Name: "bms2_min_cell_voltage", Unit: "mV", LabelZh: "BMS 最低单体电压", ValueType: "number"},
+		{Name: "bms2_min_cell_position", Unit: "节", LabelZh: "BMS 最低电压单体位置", ValueType: "number"},
 		// EEPROM（read_eeprom 动作产出，对应 HEEP1 全量字段）
-		{Name: "eeprom_work_mode", Unit: "", LabelZh: "工作模式", ValueType: "enum"},
+		{Name: "eeprom_work_mode", Unit: "", LabelZh: "工作模式原始码（待机型上下文）", ValueType: "number"},
 		{Name: "eeprom_max_charge_current", Unit: "A", LabelZh: "最大总充电电流", ValueType: "number"},
 		{Name: "eeprom_grid_charge_current", Unit: "A", LabelZh: "市电最大充电电流", ValueType: "number"},
 		{Name: "eeprom_grid_input_range", Unit: "", LabelZh: "市电输入范围", ValueType: "enum"},
@@ -312,7 +346,7 @@ func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
 		{Name: "eeprom_overtemp_restart", Unit: "", LabelZh: "过温重启功能", ValueType: "boolean"},
 		{Name: "eeprom_output_voltage", Unit: "V", LabelZh: "输出设定电压", ValueType: "number"},
 		{Name: "eeprom_output_frequency", Unit: "Hz", LabelZh: "输出设定频率", ValueType: "number"},
-		{Name: "eeprom_charge_priority", Unit: "", LabelZh: "充电优先顺序", ValueType: "enum"},
+		{Name: "eeprom_charge_priority", Unit: "", LabelZh: "充电优先原始码（待机型上下文）", ValueType: "number"},
 		{Name: "eeprom_buzzer", Unit: "", LabelZh: "蜂鸣器功能", ValueType: "boolean"},
 		{Name: "eeprom_lcd_backlight", Unit: "", LabelZh: "LCD 背光", ValueType: "boolean"},
 		{Name: "eeprom_overload_bypass", Unit: "", LabelZh: "过载转旁路功能", ValueType: "boolean"},
@@ -325,12 +359,38 @@ func (d *TechfineInverterDriver) GetSensorDefinitions() []SensorData {
 		{Name: "eeprom_charge_voltage", Unit: "V", LabelZh: "强充（恒压）电压", ValueType: "number"},
 		{Name: "eeprom_float_voltage", Unit: "V", LabelZh: "浮充电压", ValueType: "number"},
 		{Name: "eeprom_low_voltage", Unit: "V", LabelZh: "低电锁机电压", ValueType: "number"},
+		{Name: "eeprom_grid_tie_current", Unit: "", LabelZh: "并网电流（单位待确认）", ValueType: "number"},
+		{Name: "eeprom_grid_tie_function", Unit: "", LabelZh: "并网功能", ValueType: "boolean"},
+		// EEPROM2（read_eeprom2 动作产出，对应 HEEP2 第二组配置）
+		{Name: "eeprom2_dual_output_mode", Unit: "", LabelZh: "双输出/并机模式", ValueType: "boolean"},
+		{Name: "eeprom2_second_output_off_voltage", Unit: "V", LabelZh: "并机模式关闭电压（第二输出关闭电压）", ValueType: "number"},
+		{Name: "eeprom2_second_output_off_soc", Unit: "%", LabelZh: "并机模式关闭 SOC", ValueType: "number"},
+		{Name: "eeprom2_battery_low_alarm_voltage", Unit: "V", LabelZh: "电池低电告警电压（语义待确认）", ValueType: "number"},
+		{Name: "eeprom2_mains_return_voltage", Unit: "V", LabelZh: "返回市电模式电压（充电恢复电压）", ValueType: "number"},
+		{Name: "eeprom2_battery_return_voltage", Unit: "V", LabelZh: "返回电池模式电压（回切电压）", ValueType: "number"},
+		{Name: "eeprom2_balance_mode", Unit: "", LabelZh: "电池均衡模式", ValueType: "enum"},
+		{Name: "eeprom2_balance_voltage", Unit: "V", LabelZh: "电池均衡电压", ValueType: "number"},
+		{Name: "eeprom2_balance_time", Unit: "", LabelZh: "电池均衡时间", ValueType: "number"},
+		{Name: "eeprom2_balance_timeout", Unit: "", LabelZh: "电池均衡超时值", ValueType: "number"},
+		{Name: "eeprom2_balance_interval_days", Unit: "天", LabelZh: "电池均衡间隔", ValueType: "number"},
+		{Name: "eeprom2_charge_window", Unit: "", LabelZh: "AC 充电时间窗原始串", ValueType: "string"},
+		{Name: "eeprom2_output_window", Unit: "", LabelZh: "AC 输出时间窗原始串", ValueType: "string"},
+		{Name: "eeprom2_second_output_delay", Unit: "min", LabelZh: "恢复第二输出延时", ValueType: "number"},
+		{Name: "eeprom2_second_output_recovery_voltage", Unit: "V", LabelZh: "恢复第二输出电池电压", ValueType: "number"},
+		{Name: "eeprom2_second_output_recovery_ss", Unit: "", LabelZh: "恢复容量百分比/放电时间原始串（SSnnn）", ValueType: "string"},
+		// Power info（HIMSG2 额定/能力信息）
+		{Name: "rated_inverter_power", Unit: "W", LabelZh: "额定逆变器功率", ValueType: "number"},
+		{Name: "rated_mppt_power", Unit: "W", LabelZh: "额定 MPPT 功率", ValueType: "number"},
+		{Name: "ac_power_capability", Unit: "W", LabelZh: "AC 功率能力", ValueType: "number"},
+		{Name: "fourth_power_value", Unit: "W", LabelZh: "第四功率值（含义待确认）", ValueType: "number"},
 		// Version
 		{Name: "software_version", Unit: ""},
 		{Name: "software_date", Unit: ""},
 		// Protocol
-		{Name: "protocol_type", Unit: ""},
+		{Name: "protocol_type", Unit: "", LabelZh: "协议/机型标识", ValueType: "string"},
+		{Name: "machine_type", Unit: "", LabelZh: "QPRTL 机型族（A/B/C/D/F）", ValueType: "enum"},
 	}
+	return append(sensors, techfinePi30SensorDefinitions()...)
 }
 
 // ============================================================================
@@ -362,11 +422,9 @@ func (d *TechfineInverterDriver) ParseData(raw []byte) ([]SensorData, error) {
 	if err != nil {
 		return nil, err
 	}
-	// QPRTL: 单字段应答 = 协议类型查询。它没有对应命令模板（不在注册表里），
-	// 也不产出物理量，只把「对端自称是 GB3024」记下来。
-	if len(fields) == 1 {
-		return []SensorData{{Name: "protocol_type", Value: 1, Unit: ""}}, nil
-	}
+	// QPRTL 单字段应答现在由形状规则表里的 QPRTL 条目分派到 read_protocol_type
+	// 的解析器（见 techfineShapeRules），不再需要这里的特判；ParseData 对单字段
+	// 帧仍返回 protocol_type（Value=1 + StringValue 原始标识），保持旧行为兼容。
 	rule, ok := techfineClassifyShape(fields)
 	if !ok {
 		return nil, fmt.Errorf("techfine: unrecognized response shape (%d fields: %v) — "+
@@ -415,6 +473,11 @@ func (d *TechfineInverterDriver) ParseDataWithCommand(raw []byte, commandWriteDa
 	if wire == "" {
 		// 没有上下文（诊断/测试路径）：交给形状判定，认不出会报错。
 		return d.ParseData(raw)
+	}
+	// PI30 帧含二进制 CRC，必须先按完整 wire hex 匹配并走 CRC 校验入口；
+	// 不能落入只认 ASCII 字面量的 techfineCommandByWire。
+	if id, ok := TechfinePi30ResolveActionID(wire); ok {
+		return ParseTechfinePi30WithCommand(raw, id)
 	}
 	cmd, ok := techfineCommandByWire(wire)
 	if !ok {
@@ -561,6 +624,39 @@ func (d *TechfineInverterDriver) parseHSTS(fields []string) ([]SensorData, error
 		result = append(result, SensorData{Name: name, Value: val, Unit: ""})
 	}
 
+	// 扩展状态串（fields[2]，厂商 GB 工具解析前 11 位）：
+	//   [0] 并机台数  [1] 并网标志  [2] 并机角色  [3] 主继电器状态  [4] 第二输出状态
+	//   [5] BMS 通讯故障  [6] 温度传感器故障  [7] AC 灯  [8] 逆变灯  [9] 充电灯  [10] 报警灯
+	// 这是真机 3 字段帧的可选尾部；历史 2 字段帧（旧固件/既有夹具）继续接受，
+	// 此时不产出 status_* 字段（缺失不伪造）。
+	// 扩展串是可选尾部（旧固件只有 2 字段）。若尾部存在但不是 11 位数字，跳过扩展字段
+	// 而不是让整个核心状态帧失败：核心故障码/模式/12 告警位仍严格校验。
+	if len(fields) >= 3 {
+		ext := strings.TrimSpace(fields[2])
+		extOK := len(ext) >= 11
+		for i := 0; extOK && i < 11; i++ {
+			if ext[i] < '0' || ext[i] > '9' {
+				extOK = false
+			}
+		}
+		if extOK {
+			digit := func(i int) float64 { return float64(ext[i] - '0') }
+			result = append(result,
+				SensorData{Name: "status_parallel_count", Value: digit(0), Unit: ""},
+				SensorData{Name: "status_grid_tie_flag", Value: digit(1), Unit: ""},
+				SensorData{Name: "status_parallel_role", Value: digit(2), Unit: ""},
+				SensorData{Name: "status_main_relay", Value: digit(3), Unit: ""},
+				SensorData{Name: "status_second_output", Value: digit(4), Unit: ""},
+				SensorData{Name: "status_bms_comm_fault", Value: digit(5), Unit: ""},
+				SensorData{Name: "status_temp_sensor_fault", Value: digit(6), Unit: ""},
+				SensorData{Name: "status_led_ac", Value: digit(7), Unit: ""},
+				SensorData{Name: "status_led_inverter", Value: digit(8), Unit: ""},
+				SensorData{Name: "status_led_charge", Value: digit(9), Unit: ""},
+				SensorData{Name: "status_led_alarm", Value: digit(10), Unit: ""},
+			)
+		}
+	}
+
 	return result, nil
 }
 
@@ -605,9 +701,42 @@ func (d *TechfineInverterDriver) parseHGRID(fields []string) ([]SensorData, erro
 		return nil, err
 	}
 
+	lossVoltageHigh, err := parseRequiredFloat(fields, 2, "grid_loss_voltage_high")
+	if err != nil {
+		return nil, err
+	}
+	lossVoltageLow, err := parseRequiredFloat(fields, 3, "grid_loss_voltage_low")
+	if err != nil {
+		return nil, err
+	}
+	lossFrequencyHigh, err := parseRequiredFloat(fields, 4, "grid_loss_frequency_high")
+	if err != nil {
+		return nil, err
+	}
+	lossFrequencyLow, err := parseRequiredFloat(fields, 5, "grid_loss_frequency_low")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRange(lossVoltageHigh, 0, 1000, "grid_loss_voltage_high"); err != nil {
+		return nil, err
+	}
+	if err := checkRange(lossVoltageLow, 0, 1000, "grid_loss_voltage_low"); err != nil {
+		return nil, err
+	}
+	if err := checkRange(lossFrequencyHigh, 0, 100, "grid_loss_frequency_high"); err != nil {
+		return nil, err
+	}
+	if err := checkRange(lossFrequencyLow, 0, 100, "grid_loss_frequency_low"); err != nil {
+		return nil, err
+	}
+
 	return []SensorData{
 		{Name: "grid_voltage", Value: voltage, Unit: "V"},
 		{Name: "grid_frequency", Value: freq, Unit: "Hz"},
+		{Name: "grid_loss_voltage_high", Value: lossVoltageHigh, Unit: "V"},
+		{Name: "grid_loss_voltage_low", Value: lossVoltageLow, Unit: "V"},
+		{Name: "grid_loss_frequency_high", Value: lossFrequencyHigh, Unit: "Hz"},
+		{Name: "grid_loss_frequency_low", Value: lossFrequencyLow, Unit: "Hz"},
 	}, nil
 }
 
@@ -677,12 +806,37 @@ func (d *TechfineInverterDriver) parseHOP(fields []string) ([]SensorData, error)
 		return nil, err
 	}
 
+	dcComponent, err := parseRequiredFloat(fields, 5, "output_dc_component")
+	if err != nil {
+		return nil, err
+	}
+	internalPower, err := parseRequiredFloat(fields, 6, "output_internal_power")
+	if err != nil {
+		return nil, err
+	}
+	inductorCurrent, err := parseRequiredFloat(fields, 7, "output_inductor_current")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRange(dcComponent, 0, 1000, "output_dc_component"); err != nil {
+		return nil, err
+	}
+	if err := checkRange(internalPower, 0, maxPower, "output_internal_power"); err != nil {
+		return nil, err
+	}
+	if err := checkRange(inductorCurrent, 0, 1000, "output_inductor_current"); err != nil {
+		return nil, err
+	}
+
 	return []SensorData{
 		{Name: "output_voltage", Value: voltage, Unit: "V"},
 		{Name: "output_frequency", Value: freq, Unit: "Hz"},
 		{Name: "output_apparent_power", Value: apparentPower, Unit: "VA"},
 		{Name: "output_active_power", Value: activePower, Unit: "W"},
 		{Name: "output_load_percent", Value: loadPercent, Unit: "%"},
+		{Name: "output_dc_component", Value: dcComponent, Unit: ""},
+		{Name: "output_internal_power", Value: internalPower, Unit: ""},
+		{Name: "output_inductor_current", Value: inductorCurrent, Unit: "A"},
 	}, nil
 }
 
@@ -721,6 +875,17 @@ func (d *TechfineInverterDriver) parseHBAT(fields []string) ([]SensorData, error
 	if strings.Contains(fields[0], ".") {
 		return nil, fmt.Errorf("techfine HBAT: first field %q is not an integer cell count — "+
 			"该帧不是电池应答（很可能是 HGRID），拒绝按 HBAT 位置解读", fields[0])
+	}
+	if !isAllDigits(fields[0]) {
+		return nil, fmt.Errorf("techfine HBAT: first field %q is not an integer cell count — "+
+			"该帧不是电池应答，拒绝按 HBAT 位置解读", fields[0])
+	}
+	stringCount, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return nil, fmt.Errorf("techfine HBAT: invalid battery string count %q", fields[0])
+	}
+	if err := checkRange(stringCount, 0, 100, "battery_string_count"); err != nil {
+		return nil, err
 	}
 
 	voltage, err := strconv.ParseFloat(fields[1], 64)
@@ -767,6 +932,8 @@ func (d *TechfineInverterDriver) parseHBAT(fields []string) ([]SensorData, error
 		{Name: "battery_charge_current", Value: chargeCurrent, Unit: "A"},
 		{Name: "battery_discharge_current", Value: dischargeCurrent, Unit: "A"},
 		{Name: "bus_voltage", Value: busVoltage, Unit: "V"},
+		{Name: "battery_string_count", Value: stringCount, Unit: "节"},
+		{Name: "battery_flags", Value: 0, StringValue: fields[6], Unit: ""},
 	}, nil
 }
 
@@ -1058,6 +1225,16 @@ func (d *TechfineInverterDriver) parseHGEN(fields []string) ([]SensorData, error
 		return nil, fmt.Errorf("techfine HGEN: field 1 %q is not an HH:MM timestamp — "+
 			"该帧不是发电量应答（错配帧比缺失更难排查）", fields[1])
 	}
+	dateStr := strings.TrimSpace(fields[0])
+	if len(dateStr) != 6 || !isAllDigits(dateStr) {
+		return nil, fmt.Errorf("techfine HGEN: field 0 %q is not a 6-digit YYMMDD date — "+
+			"该帧不是发电量应答（错配帧比缺失更难排查）", dateStr)
+	}
+	timeStr := strings.TrimSpace(fields[1])
+	if len(timeStr) != 5 || timeStr[2] != ':' || !isAllDigits(timeStr[:2]) || !isAllDigits(timeStr[3:]) {
+		return nil, fmt.Errorf("techfine HGEN: field 1 %q is not an HH:MM timestamp — "+
+			"该帧不是发电量应答（错配帧比缺失更难排查）", timeStr)
+	}
 
 	daily, err := parseRequiredFloat(fields, 2, "daily_energy")
 	if err != nil {
@@ -1081,6 +1258,10 @@ func (d *TechfineInverterDriver) parseHGEN(fields []string) ([]SensorData, error
 		{Name: "monthly_energy", Value: monthly, Unit: "kWh"},
 		{Name: "yearly_energy", Value: yearly, Unit: "kWh"},
 		{Name: "total_energy", Value: total, Unit: "kWh"},
+		// 系统日期/时间以字符串型暴露（Value=0 + StringValue），既保留原始格式
+		// （YYMMDD / HH:MM），也不会干扰 clear_energy 回读对 Value>0.05 的清零校验。
+		{Name: "system_date", Value: 0, StringValue: dateStr, Unit: ""},
+		{Name: "system_time", Value: 0, StringValue: timeStr, Unit: ""},
 	}, nil
 }
 
@@ -1308,9 +1489,12 @@ func (d *TechfineInverterDriver) parseHIMSG1(fields []string) ([]SensorData, err
 //     PACKED-B 为 3 位串：输出频率标志/显示自动返回首页/充电优先。布局与厂商 PC 工具
 //     （zhuaibai/TQF-AllInOne 的 GB3024 HEEP1_ViewModel.cs）及 solarplug-esphome 的
 //     GB3024 归一化一致：输出模式在 fields[9]（不是 PACKED-A 内），fields[18]/[19] 为
-//     并网电流与并网功能（当前设置表未暴露）。末尾还有若干未知/型号字段，忽略。
+//     并网电流与并网功能（解析并暴露为 eeprom_grid_tie_current/eeprom_grid_tie_function）。
+//     末尾 fields[20] 未知/型号字段，忽略。
 //
-// 两种格式都输出同一组 22 个传感器；枚举值同时写入 Value 与 StringValue（供回读比较）。
+// 两种格式都输出同一组基础配置传感器；packed 21 字段格式额外产出 fields[18]/[19] 并网字段。
+// 工作模式/充电优先的数字码含义取决于 QPRTL 机型，当前无 per-device 机型上下文，
+// 因此只输出原始 Value，不写可能错误的 StringValue 枚举标签。
 // 字段数不足、字段格式或枚举越界一律报错，不猜测性补零。
 // 分支依据：packed 的 fields[3] 是多位配置串，V0.5 的 fields[3] 是单个 0/1 标志。
 func (d *TechfineInverterDriver) parseHEEP1(fields []string) ([]SensorData, error) {
@@ -1327,7 +1511,9 @@ func (d *TechfineInverterDriver) parseHEEP1Legacy(fields []string) ([]SensorData
 		return nil, fmt.Errorf("techfine HEEP1: need >=%d fields, got %d", minFields, len(fields))
 	}
 
-	workMode, workModeStr, err := techfineEnumField(fields, 0, "eeprom_work_mode", []string{"UTI", "SUB", "SBU"})
+	// 工作模式码的含义取决于 QPRTL 机型（A/C 与 B/D/F 不同），而当前解析路径没有
+	// per-device 机型上下文；这里只发布原始码，不给出可能错误的枚举标签。
+	workMode, err := techfineRawPriorityCode(fields, 0, "eeprom_work_mode")
 	if err != nil {
 		return nil, err
 	}
@@ -1367,7 +1553,8 @@ func (d *TechfineInverterDriver) parseHEEP1Legacy(fields []string) ([]SensorData
 	if freqFlag == 1 {
 		freqValue = 60.0
 	}
-	chargePriority, chargePriorityStr, err := techfineEnumField(fields, 9, "eeprom_charge_priority", []string{"CUT", "CSO", "SNU", "OSO"})
+	// 充电优先码同样取决于机型（A/C: 0..3=CUT/CSO/SNU/OSO；B/D/F: 0..3=CSO/SNU/OSO/SOR）。
+	chargePriority, err := techfineRawPriorityCode(fields, 9, "eeprom_charge_priority")
 	if err != nil {
 		return nil, err
 	}
@@ -1421,7 +1608,7 @@ func (d *TechfineInverterDriver) parseHEEP1Legacy(fields []string) ([]SensorData
 	}
 
 	return []SensorData{
-		{Name: "eeprom_work_mode", Value: workMode, StringValue: workModeStr},
+		{Name: "eeprom_work_mode", Value: workMode},
 		{Name: "eeprom_max_charge_current", Value: maxChargeCurrent, Unit: "A"},
 		{Name: "eeprom_grid_charge_current", Value: gridChargeCurrent, Unit: "A"},
 		{Name: "eeprom_grid_input_range", Value: gridRange, StringValue: gridRangeStr},
@@ -1430,7 +1617,7 @@ func (d *TechfineInverterDriver) parseHEEP1Legacy(fields []string) ([]SensorData
 		{Name: "eeprom_overtemp_restart", Value: overtempRestart},
 		{Name: "eeprom_output_voltage", Value: outputVoltage, Unit: "V"},
 		{Name: "eeprom_output_frequency", Value: freqValue, Unit: "Hz"},
-		{Name: "eeprom_charge_priority", Value: chargePriority, StringValue: chargePriorityStr},
+		{Name: "eeprom_charge_priority", Value: chargePriority},
 		{Name: "eeprom_buzzer", Value: buzzer},
 		{Name: "eeprom_lcd_backlight", Value: backlight},
 		{Name: "eeprom_overload_bypass", Value: overloadBypass},
@@ -1452,7 +1639,8 @@ func (d *TechfineInverterDriver) parseHEEP1Legacy(fields []string) ([]SensorData
 //
 //	(1 060 002 1021111 220 002 1 0 1 0 0 010 020 095 050 058.4 058.0 044.0 010 0 0\r
 //
-// 字段索引与含义见 parseHEEP1 顶部注释；N（重启延时）及末尾未知量不暴露为设置项。
+// 字段索引与含义见 parseHEEP1 顶部注释；fields[18] 并网电流、fields[19] 并网功能
+// （厂商工具字段，单位/编码待确认），fields[20] 尾部未知量不暴露为设置项。
 func (d *TechfineInverterDriver) parseHEEP1Packed(fields []string) ([]SensorData, error) {
 	if len(fields) < 21 {
 		return nil, fmt.Errorf("techfine HEEP1: need >=21 fields, got %d", len(fields))
@@ -1464,7 +1652,8 @@ func (d *TechfineInverterDriver) parseHEEP1Packed(fields []string) ([]SensorData
 		return nil, fmt.Errorf("techfine HEEP1: packed config %q is shorter than 3 digits", fields[5])
 	}
 
-	workMode, workModeStr, err := techfineEnumField(fields, 0, "eeprom_work_mode", []string{"UTI", "SUB", "SBU"})
+	// 原始优先级码：标签含义取决于 QPRTL 机型，当前无 per-device 机型上下文，不猜枚举。
+	workMode, err := techfineRawPriorityCode(fields, 0, "eeprom_work_mode")
 	if err != nil {
 		return nil, err
 	}
@@ -1508,7 +1697,7 @@ func (d *TechfineInverterDriver) parseHEEP1Packed(fields []string) ([]SensorData
 		freqValue = 60.0
 	}
 	// packedB[1] 为显示自动返回首页开关，当前设置表不提供该项。
-	chargePriority, chargePriorityStr, err := techfineEnumField(packedB, 2, "eeprom_charge_priority", []string{"CUT", "CSO", "SNU", "OSO"})
+	chargePriority, err := techfineRawPriorityCode(packedB, 2, "eeprom_charge_priority")
 	if err != nil {
 		return nil, err
 	}
@@ -1561,10 +1750,13 @@ func (d *TechfineInverterDriver) parseHEEP1Packed(fields []string) ([]SensorData
 	if err != nil {
 		return nil, err
 	}
-	// fields[18] 重启延时/恢复参数、fields[19:21] 未知，忽略。
-
-	return []SensorData{
-		{Name: "eeprom_work_mode", Value: workMode, StringValue: workModeStr},
+	// 字段 18/19 更正：旧注释把 fields[18] 写成"重启延时/恢复参数"、fields[19:21]
+	// 未知，与厂商 GB 工具 HEEP1_ViewModel 不符。实际 fields[18] 为并网电流
+	// （010，单位/编码待确认）、fields[19] 为并网功能（0/1）、fields[20] 尾部未知。
+	// 这些厂商扩展尾部不是核心设置；若某固件格式不同，只跳过这两个可选传感器，
+	// 不让整帧 HEEP1（及依赖它的设置回读）失败。
+	out := []SensorData{
+		{Name: "eeprom_work_mode", Value: workMode},
 		{Name: "eeprom_max_charge_current", Value: maxChargeCurrent, Unit: "A"},
 		{Name: "eeprom_grid_charge_current", Value: gridChargeCurrent, Unit: "A"},
 		{Name: "eeprom_grid_input_range", Value: gridRange, StringValue: gridRangeStr},
@@ -1573,7 +1765,7 @@ func (d *TechfineInverterDriver) parseHEEP1Packed(fields []string) ([]SensorData
 		{Name: "eeprom_overtemp_restart", Value: overtempRestart},
 		{Name: "eeprom_output_voltage", Value: outputVoltage, Unit: "V"},
 		{Name: "eeprom_output_frequency", Value: freqValue, Unit: "Hz"},
-		{Name: "eeprom_charge_priority", Value: chargePriority, StringValue: chargePriorityStr},
+		{Name: "eeprom_charge_priority", Value: chargePriority},
 		{Name: "eeprom_buzzer", Value: buzzer},
 		{Name: "eeprom_lcd_backlight", Value: backlight},
 		{Name: "eeprom_overload_bypass", Value: overloadBypass},
@@ -1586,7 +1778,16 @@ func (d *TechfineInverterDriver) parseHEEP1Packed(fields []string) ([]SensorData
 		{Name: "eeprom_charge_voltage", Value: chargeVoltage, Unit: "V"},
 		{Name: "eeprom_float_voltage", Value: floatVoltage, Unit: "V"},
 		{Name: "eeprom_low_voltage", Value: lowVoltage, Unit: "V"},
-	}, nil
+	}
+	if gridTieCurrent, err := parseRequiredFloat(fields, 18, "eeprom_grid_tie_current"); err == nil {
+		if err := checkRange(gridTieCurrent, 0, 1000, "eeprom_grid_tie_current"); err == nil {
+			out = append(out, SensorData{Name: "eeprom_grid_tie_current", Value: gridTieCurrent})
+		}
+	}
+	if gridTieFunction, err := techfineBoolField(fields, 19, "eeprom_grid_tie_function"); err == nil {
+		out = append(out, SensorData{Name: "eeprom_grid_tie_function", Value: gridTieFunction})
+	}
+	return out, nil
 }
 
 // techfineChars 把定长数字串拆成单字符字段，供 packed 配置串复用字段校验器。
@@ -1596,6 +1797,21 @@ func techfineChars(s string, n int) []string {
 		out[i] = s[i : i+1]
 	}
 	return out
+}
+
+// techfineRawPriorityCode 解析 HEEP1 的工作模式/充电优先原始码（0..3）。
+// 同一个数字在不同 QPRTL 机型上的含义不同（A/C 与 B/D/F 的码表不同），而当前解析
+// 路径没有 per-device 机型上下文，所以这里只校验范围并保留原始数值，不生成可能
+// 错误的枚举标签。机型标签必须等按设备隔离的机型状态接入后再解码。
+func techfineRawPriorityCode(fields []string, idx int, what string) (float64, error) {
+	value, err := parseRequiredFloat(fields, idx, what)
+	if err != nil {
+		return 0, err
+	}
+	if value != float64(int(value)) || value < 0 || value > 3 {
+		return 0, fmt.Errorf("techfine HEEP1: %s=%q is not a raw priority code in 0..3", what, safeField(fields, idx))
+	}
+	return value, nil
 }
 
 // techfineEnumField 解析一个取值受限的整数枚举字段，并返回原始数值与规范值。
@@ -1780,7 +1996,7 @@ func (d *TechfineInverterDriver) GetCommandTemplates() []CommandTemplate {
 	// 从注册表派生 —— 2026-10-21 前这里手抄了第 4 份命令表，注释却自称
 	// 「与 ControlActions()/VerifyControlAction() 使用同一张命令表，避免漂移」。
 	// 实测漂移已经发生（read_eeprom 的 MinSensors 写 15，parser 只产出 4）。
-	out := make([]CommandTemplate, 0, len(techfineCommands))
+	out := make([]CommandTemplate, 0, len(techfineCommands)+len(techfinePi30Commands))
 	for i := range techfineCommands {
 		c := &techfineCommands[i]
 		out = append(out, CommandTemplate{
@@ -1797,5 +2013,6 @@ func (d *TechfineInverterDriver) GetCommandTemplates() []CommandTemplate {
 			Description: c.Description,
 		})
 	}
+	out = append(out, techfinePi30CommandTemplates()...)
 	return out
 }
